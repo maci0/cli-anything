@@ -475,6 +475,8 @@ pub fn synthesize_from_har(
         });
     }
 
+    deduplicate_command_paths(&mut endpoints);
+
     if !observed_rate_limit {
         unknowns.push(ResidualUnknown {
             id: "unk_rate_limit".to_string(),
@@ -534,6 +536,8 @@ pub fn synthesize_from_openapi(
         .and_then(serde_json::Value::as_str)
         .unwrap_or(cli_name);
 
+    let auth = infer_openapi_auth_flow(&val, cli_name);
+
     let mut ledger = EvidenceLedger::new();
     let mut endpoints = Vec::new();
 
@@ -541,6 +545,7 @@ pub fn synthesize_from_openapi(
         let Some(methods) = item.as_object() else {
             continue;
         };
+        let path_params = item.get("parameters").and_then(serde_json::Value::as_array);
         for (method_raw, op) in methods {
             let method = method_raw.to_ascii_uppercase();
             if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
@@ -557,6 +562,7 @@ pub fn synthesize_from_openapi(
                 "PUT" | "DELETE" => Effects::Idempotent,
                 _ => Effects::NonIdempotent,
             };
+            let (params, media_type) = extract_openapi_params(&val, path_tpl, path_params, op);
             let rec = EvidenceRecord::new(
                 SourceKind::OpenApi,
                 format!("{source_name}#/paths/{path_tpl}/{method_raw}"),
@@ -577,13 +583,15 @@ pub fn synthesize_from_openapi(
                 destructive: method == "DELETE",
                 idempotency_header: None,
                 static_headers: Vec::new(),
-                params: Vec::new(),
+                params,
                 output_fields: Vec::new(),
-                media_type: None,
+                media_type,
                 evidence_ids: vec![ev_id],
             });
         }
     }
+
+    deduplicate_command_paths(&mut endpoints);
 
     Ok(SynthesisBundle {
         target: TargetSpec {
@@ -595,7 +603,7 @@ pub fn synthesize_from_openapi(
             policy,
             base_url,
             extra_origins: Vec::new(),
-            auth: AuthFlow::None,
+            auth,
             endpoints,
             unknowns: Vec::new(),
         },
@@ -779,6 +787,10 @@ fn is_dynamic_id_segment(seg: &str) -> bool {
     seg.len() == 36 && seg.chars().filter(|&c| c == '-').count() == 4
 }
 
+const RPC_TRAILING_VERBS: &[&str] = &[
+    "get", "list", "create", "update", "delete", "refresh", "search", "cancel", "submit",
+];
+
 pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
     let segs: Vec<&str> = path_template
         .split('/')
@@ -787,8 +799,24 @@ pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
         .filter(|s| *s != "api")
         .collect();
 
-    let resource = segs.last().copied().unwrap_or("root").replace('_', "-");
     let has_trailing_param = path_template.trim_end_matches('/').ends_with('}');
+
+    if !has_trailing_param
+        && segs.len() >= 2
+        && let Some(&last_seg) = segs.last()
+    {
+        let last_lower = last_seg.to_ascii_lowercase();
+        if RPC_TRAILING_VERBS.contains(&last_lower.as_str()) {
+            let resource = segs[..segs.len() - 1]
+                .iter()
+                .map(|s| s.replace('_', "-").to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("-");
+            return format!("{resource} {last_lower}");
+        }
+    }
+
+    let resource = segs.last().copied().unwrap_or("root").replace('_', "-");
     let verb = match (method, has_trailing_param) {
         ("GET", false) => "list",
         ("GET", true) => "get",
@@ -798,6 +826,329 @@ pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
         _ => "call",
     };
     format!("{resource} {verb}")
+}
+
+/// Deterministically disambiguates any colliding `command_path` values in `endpoints`
+/// so `SPEC009` duplicate command name errors are structurally impossible.
+pub(crate) fn deduplicate_command_paths(endpoints: &mut [EndpointSpec]) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for ep in endpoints.iter_mut() {
+        if seen.insert(ep.command_path.clone()) {
+            continue;
+        }
+        let (resource, verb) = match ep.command_path.rsplit_once(' ') {
+            Some((r, v)) => (r.to_string(), v.to_string()),
+            None => (ep.command_path.clone(), "call".to_string()),
+        };
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{resource}-{suffix} {verb}");
+            if seen.insert(candidate.clone()) {
+                ep.command_path = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+    }
+}
+
+fn resolve_openapi_ref<'a>(
+    root: &'a serde_json::Value,
+    node: &'a serde_json::Value,
+) -> &'a serde_json::Value {
+    let mut current = node;
+    for _ in 0..8 {
+        let Some(ref_str) = current.get("$ref").and_then(serde_json::Value::as_str) else {
+            break;
+        };
+        let Some(pointer) = ref_str.strip_prefix('#') else {
+            break;
+        };
+        let Some(target) = root.pointer(pointer) else {
+            break;
+        };
+        current = target;
+    }
+    current
+}
+
+fn to_kebab_flag(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push_str("--");
+    let mut prev_sep = true;
+    let mut prev_lower_or_digit = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower_or_digit && !prev_sep {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+            prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else if !prev_sep {
+            out.push('-');
+            prev_sep = true;
+            prev_lower_or_digit = false;
+        }
+    }
+    while out.ends_with('-') && out.len() > 2 {
+        out.pop();
+    }
+    if out == "--" {
+        "--param".to_string()
+    } else {
+        out
+    }
+}
+
+fn openapi_schema_type(root: &serde_json::Value, schema: Option<&serde_json::Value>) -> String {
+    let Some(s) = schema.map(|v| resolve_openapi_ref(root, v)) else {
+        return "string".to_string();
+    };
+    match s.get("type").and_then(serde_json::Value::as_str) {
+        Some("integer") => "integer".to_string(),
+        Some("number") => "number".to_string(),
+        Some("boolean") => "boolean".to_string(),
+        Some("array") => "array".to_string(),
+        Some("object") => "object".to_string(),
+        _ => "string".to_string(),
+    }
+}
+
+fn extract_openapi_params(
+    root: &serde_json::Value,
+    path_template: &str,
+    path_params: Option<&Vec<serde_json::Value>>,
+    op: &serde_json::Value,
+) -> (Vec<ParamSpec>, Option<String>) {
+    let mut params = Vec::new();
+    let mut seen_flags: BTreeSet<String> = BTreeSet::new();
+
+    let op_params = op.get("parameters").and_then(serde_json::Value::as_array);
+    let combined = path_params
+        .into_iter()
+        .flatten()
+        .chain(op_params.into_iter().flatten());
+
+    for raw_param in combined {
+        let param = resolve_openapi_ref(root, raw_param);
+        let Some(name) = param.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let location = match param.get("in").and_then(serde_json::Value::as_str) {
+            Some("path") => ParamLocation::Path,
+            Some("query") => ParamLocation::Query,
+            Some("header") => ParamLocation::Header,
+            Some("cookie") => ParamLocation::Cookie,
+            _ => continue,
+        };
+        let flag = to_kebab_flag(name);
+        if !seen_flags.insert(flag.clone()) {
+            continue;
+        }
+        let required = if location == ParamLocation::Path {
+            true
+        } else {
+            param
+                .get("required")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        let param_type = openapi_schema_type(root, param.get("schema"));
+        let description = param
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string);
+        params.push(ParamSpec {
+            name: name.to_string(),
+            cli_flag: flag,
+            location,
+            param_type,
+            required,
+            description,
+        });
+    }
+
+    // Ensure every `{param}` in the path template has a corresponding Path ParamSpec.
+    for seg in path_template.split('/') {
+        if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            let flag = to_kebab_flag(inner);
+            if seen_flags.insert(flag.clone()) {
+                params.push(ParamSpec {
+                    name: inner.to_string(),
+                    cli_flag: flag,
+                    location: ParamLocation::Path,
+                    param_type: "string".to_string(),
+                    required: true,
+                    description: Some(format!("Path parameter '{inner}'")),
+                });
+            }
+        }
+    }
+
+    let mut media_type = None;
+    if let Some(raw_body) = op.get("requestBody") {
+        let body = resolve_openapi_ref(root, raw_body);
+        if let Some(json_media) = body
+            .get("content")
+            .and_then(|c| c.get("application/json"))
+        {
+            media_type = Some("application/json".to_string());
+            if let Some(raw_schema) = json_media.get("schema") {
+                let schema = resolve_openapi_ref(root, raw_schema);
+                let required_props: BTreeSet<&str> = schema
+                    .get("required")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(props) = schema
+                    .get("properties")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (prop_name, raw_prop_schema) in props {
+                        let flag = to_kebab_flag(prop_name);
+                        if !seen_flags.insert(flag.clone()) {
+                            continue;
+                        }
+                        let prop_schema = resolve_openapi_ref(root, raw_prop_schema);
+                        let param_type = openapi_schema_type(root, Some(prop_schema));
+                        let description = prop_schema
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToString::to_string)
+                            .or_else(|| Some(format!("JSON request body field '{prop_name}'")));
+                        params.push(ParamSpec {
+                            name: prop_name.clone(),
+                            cli_flag: flag,
+                            location: ParamLocation::Body,
+                            param_type,
+                            required: required_props.contains(prop_name.as_str()),
+                            description,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    (params, media_type)
+}
+
+fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow {
+    let Some(schemes) = root
+        .get("components")
+        .and_then(|c| c.get("securitySchemes"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return AuthFlow::None;
+    };
+
+    let env_prefix = cli_name.to_ascii_uppercase().replace('-', "_");
+    // Prefer schemes referenced in top-level `security`, then fall back to sorted scheme keys.
+    let mut ordered_keys: Vec<&str> = Vec::new();
+    if let Some(sec_arr) = root.get("security").and_then(serde_json::Value::as_array) {
+        for req in sec_arr {
+            if let Some(obj) = req.as_object() {
+                for key in obj.keys() {
+                    if !ordered_keys.contains(&key.as_str()) {
+                        ordered_keys.push(key.as_str());
+                    }
+                }
+            }
+        }
+    }
+    for key in schemes.keys() {
+        if !ordered_keys.contains(&key.as_str()) {
+            ordered_keys.push(key.as_str());
+        }
+    }
+
+    for key in ordered_keys {
+        let Some(raw_scheme) = schemes.get(key) else {
+            continue;
+        };
+        let scheme = resolve_openapi_ref(root, raw_scheme);
+        let Some(kind) = scheme.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        match kind {
+            "http" => {
+                let http_scheme = scheme
+                    .get("scheme")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if http_scheme == "bearer" {
+                    return AuthFlow::BearerToken {
+                        env_var: format!("{env_prefix}_TOKEN"),
+                        refresh_url: None,
+                    };
+                }
+            }
+            "apiKey" => {
+                let placement = match scheme.get("in").and_then(serde_json::Value::as_str) {
+                    Some("header") => ParamLocation::Header,
+                    Some("query") => ParamLocation::Query,
+                    Some("cookie") => ParamLocation::Cookie,
+                    _ => ParamLocation::Header,
+                };
+                let name = scheme
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("X-API-Key")
+                    .to_string();
+                return AuthFlow::ApiKey {
+                    placement,
+                    name,
+                    env_var: format!("{env_prefix}_API_KEY"),
+                };
+            }
+            "oauth2" => {
+                if let Some(flows) = scheme.get("flows").and_then(serde_json::Value::as_object) {
+                    if let Some(auth_code) = flows
+                        .get("authorizationCode")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        let authorize_url = auth_code
+                            .get("authorizationUrl")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let token_url = auth_code
+                            .get("tokenUrl")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let scopes = auth_code
+                            .get("scopes")
+                            .and_then(serde_json::Value::as_object)
+                            .map(|m| m.keys().cloned().collect())
+                            .unwrap_or_default();
+                        return AuthFlow::OAuth2Pkce {
+                            authorize_url,
+                            token_url,
+                            scopes,
+                        };
+                    }
+                    let refresh_url = flows
+                        .values()
+                        .find_map(|f| f.get("tokenUrl").and_then(serde_json::Value::as_str))
+                        .map(ToString::to_string);
+                    return AuthFlow::BearerToken {
+                        env_var: format!("{env_prefix}_TOKEN"),
+                        refresh_url,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    AuthFlow::None
 }
 
 pub(crate) fn describe_verb(cmd: &str) -> &'static str {
@@ -2254,5 +2605,197 @@ emulator-5554\tdevice
             assert_eq!(err_unix.kind, ErrorKind::Usage, "expected Usage for '{bad}' on Unix");
         }
     }
+
+    #[test]
+    fn derive_command_path_preserves_rest_and_handles_rpc_verbs() {
+        // Existing REST behavior must remain 100% intact.
+        assert_eq!(derive_command_path("GET", "/v1/todos"), "todos list");
+        assert_eq!(derive_command_path("GET", "/v1/todos/{todo_id}"), "todos get");
+        assert_eq!(derive_command_path("POST", "/v1/todos"), "todos create");
+        assert_eq!(derive_command_path("PUT", "/v1/todos/{todo_id}"), "todos update");
+        assert_eq!(derive_command_path("DELETE", "/v1/todos/{todo_id}"), "todos delete");
+
+        // RPC-style trailing action verbs use preceding segments joined by '-'.
+        assert_eq!(derive_command_path("GET", "/products/get"), "products get");
+        assert_eq!(derive_command_path("GET", "/product/item/get"), "product-item get");
+        assert_eq!(derive_command_path("GET", "/order/items/get"), "order-items get");
+        assert_eq!(
+            derive_command_path("POST", "/product/price_quantity/update"),
+            "product-price-quantity update"
+        );
+        assert_eq!(derive_command_path("POST", "/auth/token/create"), "auth-token create");
+        assert_eq!(derive_command_path("POST", "/auth/token/refresh"), "auth-token refresh");
+    }
+
+    #[test]
+    fn deduplicate_command_paths_eliminates_collisions_deterministically() {
+        let openapi = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "Dup Test", "version": "1.0.0" },
+            "paths": {
+                "/v1/items": {
+                    "get": { "summary": "List v1 items" }
+                },
+                "/v2/items": {
+                    "get": { "summary": "List v2 items" }
+                }
+            }
+        }"#;
+        let bundle =
+            synthesize_from_openapi("dup-cli", "dup.openapi.json", openapi, PolicyMode::CleanRoom)
+                .unwrap();
+        let names: Vec<&str> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| e.command_path.as_str())
+            .collect();
+        assert_eq!(names, vec!["items list", "items-2 list"]);
+        let doc = cli_anything_ir::compile_target_to_clispec(&bundle.target);
+        let report = cli_anything_ir::validate_clispec(&doc);
+        assert!(report.valid, "findings: {:?}", report.findings);
+        assert_eq!(report.score, 100);
+    }
+
+    #[test]
+    fn synthesize_from_openapi_extracts_params_body_and_security_schemes() {
+        let openapi = r##"{
+            "openapi": "3.0.3",
+            "info": { "title": "Rich API", "version": "1.0.0" },
+            "servers": [{ "url": "https://api.rich.example" }],
+            "components": {
+                "securitySchemes": {
+                    "BearerAuth": { "type": "http", "scheme": "bearer" }
+                },
+                "schemas": {
+                    "CreateWidget": {
+                        "type": "object",
+                        "required": ["widgetName"],
+                        "properties": {
+                            "widgetName": { "type": "string", "description": "Widget display name" },
+                            "count": { "type": "integer" }
+                        }
+                    }
+                }
+            },
+            "paths": {
+                "/widgets/{widget_id}": {
+                    "parameters": [
+                        { "name": "widget_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "post": {
+                        "summary": "Create widget",
+                        "parameters": [
+                            { "name": "dryRun", "in": "query", "schema": { "type": "boolean" } },
+                            { "name": "X-Tenant-Id", "in": "header", "required": true, "schema": { "type": "string" } }
+                        ],
+                        "requestBody": {
+                            "required": true,
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/CreateWidget" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"##;
+        let bundle =
+            synthesize_from_openapi("rich-cli", "rich.openapi.json", openapi, PolicyMode::CleanRoom)
+                .unwrap();
+        assert_eq!(
+            bundle.target.auth,
+            AuthFlow::BearerToken {
+                env_var: "RICH_CLI_TOKEN".to_string(),
+                refresh_url: None,
+            }
+        );
+        assert_eq!(bundle.target.endpoints.len(), 1);
+        let ep = &bundle.target.endpoints[0];
+        assert_eq!(ep.media_type.as_deref(), Some("application/json"));
+        let by_flag: BTreeMap<&str, &ParamSpec> = ep
+            .params
+            .iter()
+            .map(|p| (p.cli_flag.as_str(), p))
+            .collect();
+        assert_eq!(by_flag["--widget-id"].location, ParamLocation::Path);
+        assert!(by_flag["--widget-id"].required);
+        assert_eq!(by_flag["--dry-run"].location, ParamLocation::Query);
+        assert_eq!(by_flag["--dry-run"].param_type, "boolean");
+        assert_eq!(by_flag["--x-tenant-id"].location, ParamLocation::Header);
+        assert!(by_flag["--x-tenant-id"].required);
+        assert_eq!(by_flag["--widget-name"].location, ParamLocation::Body);
+        assert!(by_flag["--widget-name"].required);
+        assert_eq!(by_flag["--count"].location, ParamLocation::Body);
+        assert_eq!(by_flag["--count"].param_type, "integer");
+        assert!(!by_flag["--count"].required);
+    }
+
+    #[test]
+    fn synthesize_lazada_open_platform_fixture_validates_clispec_100() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/lazada-open-platform.openapi.json");
+        let spec_json = std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", fixture_path.display()));
+        let bundle = synthesize_from_openapi(
+            "lazada-cli",
+            "fixtures/lazada-open-platform.openapi.json",
+            &spec_json,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+
+        assert_eq!(bundle.target.base_url, "https://api.lazada.sg/rest");
+        assert_eq!(bundle.target.endpoints.len(), 12);
+        assert!(matches!(
+            bundle.target.auth,
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Query,
+                ..
+            }
+        ));
+
+        // Verify distinct, clean RPC command paths and extracted parameters.
+        let by_cmd: BTreeMap<&str, &EndpointSpec> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| (e.command_path.as_str(), e))
+            .collect();
+        assert_eq!(by_cmd.len(), 12);
+        assert!(by_cmd.contains_key("products get"));
+        assert!(by_cmd.contains_key("product-item get"));
+        assert!(by_cmd.contains_key("product create"));
+        assert!(by_cmd.contains_key("product-price-quantity update"));
+        assert!(by_cmd.contains_key("orders get"));
+        assert!(by_cmd.contains_key("order get"));
+        assert!(by_cmd.contains_key("order-items get"));
+        assert!(by_cmd.contains_key("category-tree get"));
+        assert!(by_cmd.contains_key("brands get"));
+        assert!(by_cmd.contains_key("seller get"));
+        assert!(by_cmd.contains_key("auth-token create"));
+        assert!(by_cmd.contains_key("auth-token refresh"));
+
+        assert!(
+            by_cmd["brands get"]
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--start-row" && p.param_type == "integer" && p.required)
+        );
+        assert!(
+            by_cmd["product create"]
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--payload" && p.location == ParamLocation::Body && p.required)
+        );
+
+        let doc = cli_anything_ir::compile_target_to_clispec(&bundle.target);
+        let report = cli_anything_ir::validate_clispec(&doc);
+        assert!(report.valid, "clispec findings: {:?}", report.findings);
+        assert_eq!(report.score, 100);
+        assert!(report.findings.is_empty());
+    }
 }
+
 

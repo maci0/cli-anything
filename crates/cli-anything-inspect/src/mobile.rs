@@ -81,7 +81,13 @@ pub fn inspect_android_apk_bytes(
 ) -> Result<AndroidApkReport, ToolError> {
     enforce_policy("android-apk", policy)?;
 
-    let zip_entries = parse_zip_entries(source_name, apk_bytes)?;
+    let zip_entries = parse_zip_entries_filtered(source_name, apk_bytes, |name| {
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".dex")
+            || lower == "androidmanifest.xml"
+            || lower.ends_with("/androidmanifest.xml")
+            || is_scannable_text_entry(&lower)
+    })?;
     let mut entries = Vec::with_capacity(zip_entries.len());
     let mut endpoints = BTreeSet::new();
     let mut proto_files = Vec::new();
@@ -109,14 +115,23 @@ pub fn inspect_android_apk_bytes(
                 }
             } else if is_binary_axml(payload) {
                 for s in extract_axml_strings(payload) {
-                    collect_endpoints_from_text(&s, &mut endpoints);
+                    collect_urls_from_text(&s, &mut endpoints);
                 }
             } else if is_scannable_text_entry(&lower) {
+                let is_js = lower.ends_with(".js");
                 if let Ok(text) = std::str::from_utf8(payload) {
-                    collect_endpoints_from_text(text, &mut endpoints);
+                    if is_js {
+                        collect_endpoints_from_text(text, &mut endpoints);
+                    } else {
+                        collect_urls_from_text(text, &mut endpoints);
+                    }
                 } else {
                     let lossy = String::from_utf8_lossy(payload);
-                    collect_endpoints_from_text(&lossy, &mut endpoints);
+                    if is_js {
+                        collect_endpoints_from_text(&lossy, &mut endpoints);
+                    } else {
+                        collect_urls_from_text(&lossy, &mut endpoints);
+                    }
                 }
             }
         }
@@ -261,19 +276,29 @@ pub fn synthesize_from_apk_bytes(
 }
 
 fn extract_distinct_api_origins(endpoints: &[String]) -> (String, Vec<String>) {
-    let mut origins = BTreeSet::new();
+    let mut https_origins = BTreeSet::new();
+    let mut http_origins = BTreeSet::new();
     for raw in endpoints {
         if is_ignored_url(raw) {
             continue;
         }
         if let Ok(u) = url::Url::parse(raw)
-            && matches!(u.scheme(), "http" | "https")
             && u.host_str().is_some()
         {
-            origins.insert(u.origin().ascii_serialization());
+            match u.scheme() {
+                "https" => {
+                    https_origins.insert(u.origin().ascii_serialization());
+                }
+                "http" => {
+                    http_origins.insert(u.origin().ascii_serialization());
+                }
+                _ => {}
+            }
         }
     }
-    let mut iter = origins.into_iter();
+    let mut ordered: Vec<String> = https_origins.into_iter().collect();
+    ordered.extend(http_origins);
+    let mut iter = ordered.into_iter();
     let base_url = iter
         .next()
         .unwrap_or_else(|| "https://api.example.com".to_string());
@@ -283,6 +308,9 @@ fn extract_distinct_api_origins(endpoints: &[String]) -> (String, Vec<String>) {
 
 fn normalize_apk_endpoint_path(raw: &str) -> Option<String> {
     let path_raw = if raw.starts_with("http://") || raw.starts_with("https://") {
+        if is_ignored_url(raw) {
+            return None;
+        }
         let u = url::Url::parse(raw).ok()?;
         let p = u.path();
         if p.is_empty() || p == "/" {
@@ -311,7 +339,11 @@ fn normalize_apk_endpoint_path(raw: &str) -> Option<String> {
     if segs.is_empty() {
         return None;
     }
-    Some(format!("/{}", segs.join("/")))
+    let normalized = format!("/{}", segs.join("/"));
+    if is_non_api_static_path(&normalized) {
+        return None;
+    }
+    Some(normalized)
 }
 
 fn sanitize_command_token(raw: &str) -> String {
@@ -391,7 +423,10 @@ pub fn inspect_ios_ipa_bytes(
 ) -> Result<IosBundleReport, ToolError> {
     enforce_policy("ios-bundle", policy)?;
 
-    let zip_entries = parse_zip_entries(source_name, ipa_bytes)?;
+    let zip_entries = parse_zip_entries_filtered(source_name, ipa_bytes, |name| {
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".plist") || is_scannable_text_entry(&lower)
+    })?;
     let mut entries = Vec::with_capacity(zip_entries.len());
     let mut bundle_id: Option<String> = None;
     let mut url_schemes = BTreeSet::new();
@@ -407,7 +442,7 @@ pub fn inspect_ios_ipa_bytes(
                 if payload.starts_with(b"bplist00") {
                     if let Ok(strings) = parse_bplist00_strings(payload) {
                         for s in &strings {
-                            collect_endpoints_from_text(s, &mut endpoints);
+                            collect_urls_from_text(s, &mut endpoints);
                         }
                         extract_bplist00_info_metadata(
                             payload,
@@ -428,17 +463,21 @@ pub fn inspect_ios_ipa_bytes(
                     for domain in extract_plist_dict_keys_for_key(plist_xml, "NSExceptionDomains") {
                         ats_domains.insert(domain);
                     }
-                    collect_endpoints_from_text(plist_xml, &mut endpoints);
+                    collect_urls_from_text(plist_xml, &mut endpoints);
                 }
             } else if lower.ends_with(".plist") && payload.starts_with(b"bplist00") {
                 if let Ok(strings) = parse_bplist00_strings(payload) {
                     for s in &strings {
-                        collect_endpoints_from_text(s, &mut endpoints);
+                        collect_urls_from_text(s, &mut endpoints);
                     }
                 }
             } else if is_scannable_text_entry(&lower) || lower.ends_with(".plist") {
                 let text = String::from_utf8_lossy(payload);
-                collect_endpoints_from_text(&text, &mut endpoints);
+                if lower.ends_with(".js") {
+                    collect_endpoints_from_text(&text, &mut endpoints);
+                } else {
+                    collect_urls_from_text(&text, &mut endpoints);
+                }
             }
         }
     }
@@ -458,7 +497,16 @@ pub fn inspect_ios_ipa_bytes(
 /// STORED (method 0) entries yield a zero-copy borrowed slice; DEFLATE (method 8) entries are
 /// decompressed with a strict 16 MiB per-entry cap (`MAX_DECOMPRESSED_ENTRY_BYTES`).
 /// Uses Central Directory sizes so entries written with bit 3 data descriptors work cleanly.
+#[cfg(test)]
 fn parse_zip_entries<'a>(source_name: &str, bytes: &'a [u8]) -> Result<Vec<ZipEntry<'a>>, ToolError> {
+    parse_zip_entries_filtered(source_name, bytes, |_| true)
+}
+
+fn parse_zip_entries_filtered<'a>(
+    source_name: &str,
+    bytes: &'a [u8],
+    should_extract: impl Fn(&str) -> bool,
+) -> Result<Vec<ZipEntry<'a>>, ToolError> {
     if bytes.len() < 22 {
         return Err(ToolError::new(
             ErrorKind::Usage,
@@ -580,11 +628,12 @@ fn parse_zip_entries<'a>(source_name: &str, bytes: &'a [u8]) -> Result<Vec<ZipEn
             );
         }
 
-        let data = if let (Ok(loc), Ok(comp), Ok(uncomp)) = (
-            usize::try_from(local_offset),
-            usize::try_from(compressed_size),
-            usize::try_from(uncompressed_size),
-        ) {
+        let data = if should_extract(&name)
+            && let (Ok(loc), Ok(comp), Ok(uncomp)) = (
+                usize::try_from(local_offset),
+                usize::try_from(compressed_size),
+                usize::try_from(uncompressed_size),
+            ) {
             match method {
                 0 => {
                     let stored_size = if comp > 0 { comp } else { uncomp };
@@ -948,7 +997,33 @@ fn is_ignored_url(url_str: &str) -> bool {
                 | "www.w3.org"
                 | "ns.adobe.com"
                 | "schemas.xmlsoap.org"
-        ) {
+                | "apache.org"
+                | "www.apache.org"
+                | "xml.org"
+                | "www.xml.org"
+                | "www.allette.com.au"
+                | "purl.org"
+                | "xmlns.com"
+                | "creativecommons.org"
+                | "opensource.org"
+                | "developer.android.com"
+                | "developer.apple.com"
+                | "issuetracker.google.com"
+                | "play.google.com"
+                | "g.co"
+                | "kotlinlang.org"
+                | "dagger.dev"
+                | "aomedia.org"
+                | "dummy.placeholder"
+                | "github.com"
+                | "raw.githubusercontent.com"
+                | "gitlab.com"
+                | "bitbucket.org"
+        ) || h.ends_with(".github.io")
+        {
+            return true;
+        }
+        if is_non_api_static_path(u.path()) {
             return true;
         }
     }
@@ -956,7 +1031,35 @@ fn is_ignored_url(url_str: &str) -> bool {
     false
 }
 
-fn collect_endpoints_from_text(text: &str, out: &mut BTreeSet<String>) {
+fn is_non_api_static_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("/licenses")
+        || lower.contains("/license")
+        || lower.contains("/blob/")
+        || lower.contains("/raw/")
+        || lower.contains("/sax/features/")
+        || lower.contains("/sax/properties/")
+        || lower.contains("/xml/features/")
+    {
+        return true;
+    }
+    const STATIC_EXTS: &[&str] = &[
+        ".ttf", ".otf", ".woff", ".woff2", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
+        ".ico", ".pdf", ".md", ".txt", ".kt", ".java", ".swift", ".xml", ".xsd", ".dtd", ".html",
+        ".htm", ".css", ".zip", ".apk", ".jar", ".class",
+    ];
+    STATIC_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn quoted_api_path_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"["'](/(?:api|v[0-9]+)/[A-Za-z0-9_./{}:-]+)["']"#).ok()
+    })
+    .as_ref()
+}
+
+fn collect_urls_from_text(text: &str, out: &mut BTreeSet<String>) {
     if let Some(re) = url_regex() {
         for m in re.find_iter(text) {
             let url_str = m.as_str().trim_end_matches(['.', ',', ';', ')', ']', '"', '\'']);
@@ -966,6 +1069,22 @@ fn collect_endpoints_from_text(text: &str, out: &mut BTreeSet<String>) {
             out.insert(url_str.to_string());
         }
     }
+    if (text.contains("/api/") || text.contains("/v"))
+        && let Some(re) = quoted_api_path_regex()
+    {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                let path = m.as_str();
+                if !is_non_api_static_path(path) {
+                    out.insert(path.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn collect_endpoints_from_text(text: &str, out: &mut BTreeSet<String>) {
+    collect_urls_from_text(text, out);
     for route in extract_js_routes(text) {
         out.insert(route);
     }
@@ -975,31 +1094,69 @@ fn is_versioned_api_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/v") else {
         return false;
     };
+    is_versioned_api_tail(rest)
+}
+
+fn is_versioned_api_path_no_slash(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('v') else {
+        return false;
+    };
+    is_versioned_api_tail(rest)
+}
+
+fn is_versioned_api_tail(rest: &str) -> bool {
     let Some((ver, tail)) = rest.split_once('/') else {
         return false;
     };
-    !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) && !tail.is_empty()
+    !ver.is_empty()
+        && ver.len() <= 2
+        && ver.chars().all(|c| c.is_ascii_digit())
+        && tail
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '{')
 }
 
 fn collect_endpoints_from_dex_string(s: &str, out: &mut BTreeSet<String>) {
     if s.contains("http://") || s.contains("https://") {
-        collect_endpoints_from_text(s, out);
+        collect_urls_from_text(s, out);
     }
 
     let trimmed = s.trim();
-    if trimmed.starts_with('/') && trimmed.len() >= 4 && trimmed.len() <= 256 {
-        let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-        let is_api = path_only.starts_with("/api/")
-            || path_only == "/graphql"
-            || path_only.starts_with("/graphql/")
-            || is_versioned_api_path(path_only);
-        if is_api
-            && path_only.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '{' | '}' | ':' | '-')
-            })
-        {
-            out.insert(path_only.to_string());
-        }
+    if trimmed.len() < 4 || trimmed.len() > 256 {
+        return;
+    }
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if path_only.contains("..")
+        || !path_only.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '{' | '}' | ':' | '-')
+        })
+    {
+        return;
+    }
+
+    // Support both leading-slash routes ("/api/v1/...") and Retrofit-style relative routes
+    // ("api/v1/statuses/{id}", "oauth/token", "v1/users/{id}", "graphql").
+    let with_slash: Cow<'_, str> = if path_only.starts_with('/') {
+        Cow::Borrowed(path_only)
+    } else if path_only.starts_with("api/")
+        || path_only.starts_with("oauth/")
+        || path_only == "graphql"
+        || path_only.starts_with("graphql/")
+        || is_versioned_api_path_no_slash(path_only)
+    {
+        Cow::Owned(format!("/{path_only}"))
+    } else {
+        return;
+    };
+
+    let is_api = with_slash.starts_with("/api/")
+        || with_slash == "/graphql"
+        || with_slash.starts_with("/graphql/")
+        || with_slash.starts_with("/oauth/")
+        || is_versioned_api_path(&with_slash);
+    if is_api && !is_non_api_static_path(&with_slash) {
+        out.insert(with_slash.into_owned());
     }
 }
 
@@ -1783,5 +1940,98 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "assets/bomb.json");
         assert!(entries[0].data.is_none());
+    }
+
+    #[test]
+    fn dex_extracts_retrofit_relative_routes_and_filters_sdk_license_noise() {
+        let dex = build_synthetic_dex(
+            b"039",
+            &[
+                // Real Retrofit relative routes (no leading slash) + leading-slash duplicate
+                "api/v1/timelines/home",
+                "/api/v1/timelines/home",
+                "api/v1/announcements/{id}/reactions/{name}",
+                "api/v2/filters/{filterId}",
+                "oauth/token",
+                "v1/status/{id}",
+                // Real origins (HTTP should sort behind HTTPS)
+                "http://legacy.example.org",
+                "https://mastodon.social",
+                // Real-world SDK / XML / license / code-hosting noise found in compiled APKs
+                "http://apache.org/xml/features/disallow-doctype-decl",
+                "http://www.apache.org/licenses/LICENSE-2.0",
+                "http://xml.org/sax/features/namespaces",
+                "https://developer.android.com/guide/topics/media/issues/cleartext-not-permitted",
+                "https://issuetracker.google.com/issues/new",
+                "https://github.com/square/okhttp/blob/master/LICENSE.txt",
+                "https://raw.githubusercontent.com/googlefonts/noto-emoji/main/fonts/Noto.ttf",
+                "https://square.github.io/retrofit",
+                "https://dummy.placeholder",
+            ],
+        );
+        let apk = build_deflate_zip(
+            &[
+                ("classes.dex", &dex),
+                ("res/drawable/icon.png", b"\x89PNG\r\n\x1a\nfake-png-bytes"),
+            ],
+            false,
+        );
+
+        let report =
+            inspect_android_apk_bytes("tusky.apk", &apk, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.entries.contains(&"res/drawable/icon.png".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/timelines/home".to_string()));
+        assert!(
+            report
+                .endpoints
+                .contains(&"/api/v1/announcements/{id}/reactions/{name}".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/api/v2/filters/{filterId}".to_string())
+        );
+        assert!(report.endpoints.contains(&"/oauth/token".to_string()));
+        assert!(report.endpoints.contains(&"/v1/status/{id}".to_string()));
+        assert!(
+            !report.endpoints.iter().any(|e| {
+                e.contains("apache.org")
+                    || e.contains("xml.org")
+                    || e.contains("developer.android.com")
+                    || e.contains("issuetracker.google.com")
+                    || e.contains("github.com")
+                    || e.contains("github.io")
+                    || e.contains("dummy.placeholder")
+            }),
+            "unexpected noise endpoints leaked: {:?}",
+            report.endpoints
+        );
+
+        let bundle =
+            synthesize_from_apk_bytes("tusky-test", "tusky.apk", &apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        // HTTPS origin preferred over HTTP origin
+        assert_eq!(bundle.target.base_url, "https://mastodon.social");
+        assert_eq!(
+            bundle.target.extra_origins,
+            vec!["http://legacy.example.org".to_string()]
+        );
+        // Deduplicated: /api/v1/timelines/home + 4 other unique routes = 5 endpoints
+        assert_eq!(bundle.target.endpoints.len(), 5);
+        let reactions = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/api/v1/announcements/{id}/reactions/{name}")
+            .expect("multi-param route present");
+        let flags: Vec<&str> = reactions.params.iter().map(|p| p.cli_flag.as_str()).collect();
+        assert_eq!(flags, vec!["--id", "--name"]);
+
+        let clispec = compile_target_to_clispec(&bundle.target);
+        let conf = validate_clispec(&clispec);
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+        assert_eq!(conf.error_count, 0);
+        assert_eq!(conf.warning_count, 0);
     }
 }

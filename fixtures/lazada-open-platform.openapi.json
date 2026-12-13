@@ -1,0 +1,778 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Lazada Open Platform REST API (Singapore)",
+    "version": "1.0.0",
+    "description": "Official public REST API specification for Lazada Open Platform (Singapore regional endpoint). Covers product catalog, order management, categories, brands, seller profile, and OAuth token lifecycle."
+  },
+  "servers": [
+    {
+      "url": "https://api.lazada.sg/rest",
+      "description": "Lazada Open Platform Singapore (SG) production endpoint"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Products",
+      "description": "Seller product catalog and inventory management"
+    },
+    {
+      "name": "Orders",
+      "description": "Seller order retrieval and line items"
+    },
+    {
+      "name": "Catalog",
+      "description": "Lazada marketplace category tree and brand directory"
+    },
+    {
+      "name": "Seller",
+      "description": "Seller account profile"
+    },
+    {
+      "name": "Auth",
+      "description": "OAuth 2.0 access token creation and refresh"
+    }
+  ],
+  "security": [
+    {
+      "LazadaAppKey": [],
+      "LazadaAccessToken": []
+    }
+  ],
+  "paths": {
+    "/products/get": {
+      "get": {
+        "tags": ["Products"],
+        "operationId": "getProducts",
+        "summary": "List seller products",
+        "description": "Retrieve a paginated list of products belonging to the authenticated seller.",
+        "parameters": [
+          {
+            "name": "filter",
+            "in": "query",
+            "required": true,
+            "description": "Product status filter.",
+            "schema": {
+              "type": "string",
+              "enum": ["all", "live", "inactive", "deleted", "image-missing", "pending", "rejected", "sold-out"],
+              "default": "all"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Number of products to skip from the beginning of the list.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of products to return (up to 50).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated seller product list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductsListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/product/item/get": {
+      "get": {
+        "tags": ["Products"],
+        "operationId": "getProductItem",
+        "summary": "Get single product by item ID",
+        "description": "Retrieve detailed attributes and SKUs for a single seller product by item_id.",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "query",
+            "required": true,
+            "description": "Lazada unique item identifier.",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Single product item details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductItemResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/product/create": {
+      "post": {
+        "tags": ["Products"],
+        "operationId": "createProduct",
+        "summary": "Create a new seller product",
+        "description": "Create a new product listing with category, attributes, and SKU definitions.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProductRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Created product item and SKU identifiers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateProductResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/product/price_quantity/update": {
+      "post": {
+        "tags": ["Products"],
+        "operationId": "updateProductPriceQuantity",
+        "summary": "Update product SKU price and quantity",
+        "description": "Batch update price, sale price, and available stock quantity for one or more SKUs.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePriceQuantityRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Price and quantity update result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BaseResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/orders/get": {
+      "get": {
+        "tags": ["Orders"],
+        "operationId": "getOrders",
+        "summary": "List seller orders",
+        "description": "Retrieve a paginated list of seller orders filtered by creation timestamp and status.",
+        "parameters": [
+          {
+            "name": "created_after",
+            "in": "query",
+            "required": false,
+            "description": "ISO 8601 timestamp lower bound for order creation time (e.g. 2026-01-01T00:00:00+08:00).",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filter orders by fulfillment status.",
+            "schema": {
+              "type": "string",
+              "enum": ["unpaid", "pending", "canceled", "ready_to_ship", "delivered", "returned", "shipped", "failed"]
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Number of orders to skip.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of orders to return (up to 100).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated order list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrdersListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/order/get": {
+      "get": {
+        "tags": ["Orders"],
+        "operationId": "getOrder",
+        "summary": "Get single order by order ID",
+        "description": "Retrieve full order details for a single order_id.",
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "query",
+            "required": true,
+            "description": "Lazada unique order identifier.",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/order/items/get": {
+      "get": {
+        "tags": ["Orders"],
+        "operationId": "getOrderItems",
+        "summary": "Get order line items by order ID",
+        "description": "Retrieve all line items belonging to a specific seller order.",
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "query",
+            "required": true,
+            "description": "Lazada unique order identifier.",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order line items",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderItemsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/category/tree/get": {
+      "get": {
+        "tags": ["Catalog"],
+        "operationId": "getCategoryTree",
+        "summary": "Get Lazada category tree",
+        "description": "Retrieve the hierarchical list of all product categories available on Lazada Singapore.",
+        "parameters": [
+          {
+            "name": "language_code",
+            "in": "query",
+            "required": false,
+            "description": "Optional language code for localized category names (e.g. en_US).",
+            "schema": {
+              "type": "string",
+              "default": "en_US"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Category hierarchy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CategoryTreeResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/brands/get": {
+      "get": {
+        "tags": ["Catalog"],
+        "operationId": "getBrands",
+        "summary": "List marketplace brands",
+        "description": "Retrieve a paginated list of recognized brands on Lazada.",
+        "parameters": [
+          {
+            "name": "startRow",
+            "in": "query",
+            "required": true,
+            "description": "Starting row index for pagination.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": true,
+            "description": "Number of brand records to return per page (up to 200).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated brand directory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrandsListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/seller/get": {
+      "get": {
+        "tags": ["Seller"],
+        "operationId": "getSeller",
+        "summary": "Get authenticated seller profile",
+        "description": "Retrieve profile metadata for the currently authenticated Lazada seller account.",
+        "responses": {
+          "200": {
+            "description": "Seller profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SellerResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/token/create": {
+      "post": {
+        "tags": ["Auth"],
+        "operationId": "createAuthToken",
+        "summary": "Create OAuth access token",
+        "description": "Exchange an authorization code for a Lazada Open Platform access_token and refresh_token.",
+        "security": [
+          {
+            "LazadaAppKey": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAuthTokenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Issued OAuth access and refresh tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTokenResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/token/refresh": {
+      "post": {
+        "tags": ["Auth"],
+        "operationId": "refreshAuthToken",
+        "summary": "Refresh OAuth access token",
+        "description": "Refresh an expired Lazada Open Platform access_token using a valid refresh_token.",
+        "security": [
+          {
+            "LazadaAppKey": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshAuthTokenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Refreshed OAuth access and refresh tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTokenResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "LazadaAppKey": {
+        "type": "apiKey",
+        "in": "query",
+        "name": "app_key",
+        "description": "Lazada Open Platform application key paired with HMAC-SHA256 request signature."
+      },
+      "LazadaAccessToken": {
+        "type": "apiKey",
+        "in": "query",
+        "name": "access_token",
+        "description": "Seller OAuth 2.0 access token obtained from /auth/token/create."
+      }
+    },
+    "schemas": {
+      "BaseResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string", "example": "0" },
+          "request_id": { "type": "string" }
+        },
+        "required": ["code", "request_id"]
+      },
+      "ProductSku": {
+        "type": "object",
+        "properties": {
+          "SkuId": { "type": "integer", "format": "int64" },
+          "SellerSku": { "type": "string" },
+          "price": { "type": "number" },
+          "special_price": { "type": "number" },
+          "quantity": { "type": "integer" },
+          "Status": { "type": "string" }
+        }
+      },
+      "Product": {
+        "type": "object",
+        "properties": {
+          "item_id": { "type": "integer", "format": "int64" },
+          "primary_category": { "type": "integer" },
+          "status": { "type": "string" },
+          "attributes": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "skus": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ProductSku" }
+          }
+        }
+      },
+      "ProductsListResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "total_products": { "type": "integer" },
+              "products": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/Product" }
+              }
+            }
+          }
+        }
+      },
+      "ProductItemResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": { "$ref": "#/components/schemas/Product" }
+        }
+      },
+      "CreateProductRequest": {
+        "type": "object",
+        "required": ["payload"],
+        "properties": {
+          "payload": {
+            "type": "string",
+            "description": "XML or JSON product payload conforming to Lazada category schema."
+          }
+        }
+      },
+      "CreateProductResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "item_id": { "type": "integer", "format": "int64" },
+              "sku_list": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "shop_sku": { "type": "string" },
+                    "seller_sku": { "type": "string" },
+                    "sku_id": { "type": "integer", "format": "int64" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "UpdatePriceQuantityRequest": {
+        "type": "object",
+        "required": ["payload"],
+        "properties": {
+          "payload": {
+            "type": "string",
+            "description": "XML or JSON payload containing ItemId/SkuId/SellerSku price and quantity updates."
+          }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "properties": {
+          "order_id": { "type": "integer", "format": "int64" },
+          "order_number": { "type": "integer", "format": "int64" },
+          "created_at": { "type": "string" },
+          "updated_at": { "type": "string" },
+          "price": { "type": "string" },
+          "statuses": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "items_count": { "type": "integer" }
+        }
+      },
+      "OrdersListResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "count": { "type": "integer" },
+              "countTotal": { "type": "integer" },
+              "orders": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/Order" }
+              }
+            }
+          }
+        }
+      },
+      "OrderResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": { "$ref": "#/components/schemas/Order" }
+        }
+      },
+      "OrderItem": {
+        "type": "object",
+        "properties": {
+          "order_item_id": { "type": "integer", "format": "int64" },
+          "order_id": { "type": "integer", "format": "int64" },
+          "sku": { "type": "string" },
+          "name": { "type": "string" },
+          "status": { "type": "string" },
+          "item_price": { "type": "number" },
+          "paid_price": { "type": "number" }
+        }
+      },
+      "OrderItemsResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderItem" }
+          }
+        }
+      },
+      "CategoryNode": {
+        "type": "object",
+        "properties": {
+          "category_id": { "type": "integer" },
+          "name": { "type": "string" },
+          "leaf": { "type": "boolean" },
+          "var": { "type": "boolean" },
+          "children": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CategoryNode" }
+          }
+        }
+      },
+      "CategoryTreeResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CategoryNode" }
+          }
+        }
+      },
+      "Brand": {
+        "type": "object",
+        "properties": {
+          "brand_id": { "type": "integer" },
+          "name": { "type": "string" },
+          "name_en": { "type": "string" },
+          "global_identifier": { "type": "string" }
+        }
+      },
+      "BrandsListResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "start_row": { "type": "integer" },
+              "page_size": { "type": "integer" },
+              "total_record": { "type": "integer" },
+              "module": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/Brand" }
+              }
+            }
+          }
+        }
+      },
+      "SellerResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "seller_id": { "type": "integer", "format": "int64" },
+              "short_code": { "type": "string" },
+              "name": { "type": "string" },
+              "email": { "type": "string" },
+              "location": { "type": "string" },
+              "status": { "type": "string" },
+              "verified": { "type": "boolean" }
+            }
+          }
+        }
+      },
+      "CreateAuthTokenRequest": {
+        "type": "object",
+        "required": ["code"],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "OAuth authorization code returned after seller consent."
+          }
+        }
+      },
+      "RefreshAuthTokenRequest": {
+        "type": "object",
+        "required": ["refresh_token"],
+        "properties": {
+          "refresh_token": {
+            "type": "string",
+            "description": "Valid refresh token previously returned by /auth/token/create."
+          }
+        }
+      },
+      "AuthTokenResponse": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "request_id": { "type": "string" },
+          "access_token": { "type": "string" },
+          "refresh_token": { "type": "string" },
+          "expires_in": { "type": "integer" },
+          "refresh_expires_in": { "type": "integer" },
+          "country": { "type": "string" },
+          "account": { "type": "string" }
+        }
+      }
+    }
+  }
+}

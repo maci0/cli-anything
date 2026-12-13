@@ -551,6 +551,7 @@ struct Cli {{
 struct GlobalOpts {{
     format: runtime::ResolvedFormat,
     quiet: bool,
+    #[allow(dead_code)]
     no_input: bool,
     read_only: bool,
     max_bytes: usize,
@@ -3343,4 +3344,50 @@ fn escape_toml_string(s: &str) -> String {
         .replace('"', "\\\"")
         .replace('\n', " ")
         .replace('\r', "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cli_anything_ir::{PolicyMode, TargetKind, compile_target_to_clispec};
+
+    #[test]
+    fn generated_main_suppresses_dead_code_warning_for_read_only_apk_targets() {
+        let target = TargetSpec {
+            schema_version: 1,
+            cli_name: "apk-readonly".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Static Android APK CLI".to_string(),
+            kind: TargetKind::Android,
+            policy: PolicyMode::AuthorizedDeep,
+            base_url: "https://mastodon.social".to_string(),
+            extra_origins: Vec::new(),
+            auth: AuthFlow::None,
+            endpoints: vec![EndpointSpec {
+                command_path: "timelines list".to_string(),
+                description: "List timelines".to_string(),
+                method: "GET".to_string(),
+                path_template: "/api/v1/timelines/home".to_string(),
+                effects: Effects::ReadOnly,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                destructive: false,
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params: Vec::new(),
+                output_fields: Vec::new(),
+                media_type: None,
+                evidence_ids: Vec::new(),
+            }],
+            unknowns: Vec::new(),
+        };
+        let base_spec = compile_target_to_clispec(&target);
+        let spec = enrich_clispec(&target, &base_spec);
+        let main_rs = render_generated_main_rs(&target, &spec);
+        assert!(
+            main_rs.contains("#[allow(dead_code)]\n    no_input: bool,"),
+            "GlobalOpts.no_input must suppress dead_code for targets with zero destructive commands"
+        );
+    }
 }
