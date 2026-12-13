@@ -27,6 +27,7 @@ pub mod selftest;
 pub mod shadow;
 pub mod signing;
 pub mod stream;
+pub mod symbolic;
 
 pub use binary_codecs::{decode_cbor, decode_msgpack, encode_cbor, encode_msgpack};
 pub use cassette::{CassetteCaseMeta, CassetteLockfile, load_cassette_jsonl, save_cassette_jsonl};
@@ -61,3 +62,8 @@ pub use selftest::{MutationCheck, SelftestReport, run_wire_selftest};
 pub use shadow::{ShadowMismatch, ShadowReport, run_shadow_compare};
 pub use signing::{hmac_sha256, sign_aws_sigv4_headers, sign_hmac_sha256_hex};
 pub use stream::{decode_ws_frame, encode_ws_text_frame, parse_sse_frames, render_sse_frames};
+pub use symbolic::{
+    NumericFamily, NumericFormula, RecoveredRule, RecoveredRuleKind, ResolutionTier,
+    StringTransform, StringTransformKind, infer_numeric_formula, infer_string_transform,
+    recover_exchange_rules,
+};

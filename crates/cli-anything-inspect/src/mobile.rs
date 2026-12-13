@@ -418,7 +418,15 @@ fn unique_apk_command_path(
 ) -> String {
     let base = derive_command_path(method, path_template);
     let (raw_res, verb) = base.split_once(' ').unwrap_or((base.as_str(), "call"));
-    let resource = sanitize_command_token(raw_res);
+    let sanitized_res = sanitize_command_token(raw_res);
+    let resource = if matches!(
+        sanitized_res.as_str(),
+        "schema" | "doctor" | "completions" | "mcp-serve" | "auth"
+    ) {
+        format!("api-{sanitized_res}")
+    } else {
+        sanitized_res
+    };
     let verb_clean = sanitize_command_token(verb);
 
     let candidate = format!("{resource} {verb_clean}");
@@ -482,7 +490,76 @@ fn extract_path_params(path_template: &str) -> Vec<ParamSpec> {
     params
 }
 
+/// Maximum number of bytes scanned from an iOS Mach-O executable (16 MiB).
+const MAX_MACHO_SCAN_BYTES: usize = MAX_DECOMPRESSED_ENTRY_BYTES;
+
+fn is_ios_app_executable_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(after_payload) = lower.strip_prefix("payload/") else {
+        return false;
+    };
+    let Some((_app_dir, rel)) = after_payload.split_once(".app/") else {
+        return false;
+    };
+    if rel.is_empty() || rel.contains('/') || rel.contains('.') {
+        return false;
+    }
+    !matches!(rel, "pkginfo" | "coderesources")
+}
+
+fn is_macho_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    matches!(
+        magic,
+        0xfeed_face
+            | 0xcefa_edfe
+            | 0xfeed_facf
+            | 0xcffa_edfe
+            | 0xcafe_babe
+            | 0xbeba_feca
+            | 0xcafe_babf
+            | 0xbfba_feca
+    )
+}
+
+/// Scans a Mach-O executable (bounded to `MAX_MACHO_SCAN_BYTES`) for contiguous printable
+/// ASCII/UTF-8 strings containing API URLs or REST paths using strict host/noise filters.
+fn extract_macho_api_endpoints(bytes: &[u8], out: &mut BTreeSet<String>) {
+    if !is_macho_magic(bytes) {
+        return;
+    }
+    let bounded = &bytes[..bytes.len().min(MAX_MACHO_SCAN_BYTES)];
+    let mut start: Option<usize> = None;
+
+    for (idx, &b) in bounded.iter().enumerate() {
+        let printable = (0x20..=0x7e).contains(&b);
+        if printable {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take()
+            && idx - s >= 4
+            && let Ok(text) = std::str::from_utf8(&bounded[s..idx])
+        {
+            collect_endpoints_from_dex_string(text, out);
+        }
+    }
+    if let Some(s) = start
+        && bounded.len() - s >= 4
+        && let Ok(text) = std::str::from_utf8(&bounded[s..])
+    {
+        collect_endpoints_from_dex_string(text, out);
+    }
+}
+
 /// Inspects raw iOS IPA bytes (ZIP archive) under `AuthorizedDeep` policy.
+///
+/// Decompresses STORED and DEFLATE `Info.plist` (XML and `bplist00`), text/JS resources,
+/// and scans the main Mach-O executable (`Payload/*.app/<exec>`, bounded at 16 MiB) for
+/// printable API URLs and REST paths.
 pub fn inspect_ios_ipa_bytes(
     source_name: &str,
     ipa_bytes: &[u8],
@@ -490,10 +567,17 @@ pub fn inspect_ios_ipa_bytes(
 ) -> Result<IosBundleReport, ToolError> {
     enforce_policy("ios-bundle", policy)?;
 
-    let zip_entries = parse_zip_entries_filtered(source_name, ipa_bytes, |name| {
-        let lower = name.to_ascii_lowercase();
-        lower.ends_with(".plist") || is_scannable_text_entry(&lower)
-    })?;
+    let zip_entries = parse_zip_entries_with_options(
+        source_name,
+        ipa_bytes,
+        |name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".plist")
+                || is_scannable_text_entry(&lower)
+                || is_ios_app_executable_entry(name)
+        },
+        is_ios_app_executable_entry,
+    )?;
     let mut entries = Vec::with_capacity(zip_entries.len());
     let mut bundle_id: Option<String> = None;
     let mut url_schemes = BTreeSet::new();
@@ -505,7 +589,9 @@ pub fn inspect_ios_ipa_bytes(
         let lower = entry.name.to_ascii_lowercase();
 
         if let Some(payload) = entry.data.as_deref() {
-            if lower == "info.plist" || lower.ends_with(".app/info.plist") {
+            if is_ios_app_executable_entry(&entry.name) && is_macho_magic(payload) {
+                extract_macho_api_endpoints(payload, &mut endpoints);
+            } else if lower == "info.plist" || lower.ends_with(".app/info.plist") {
                 if payload.starts_with(b"bplist00") {
                     if let Ok(strings) = parse_bplist00_strings(payload) {
                         for s in &strings {
@@ -558,6 +644,154 @@ pub fn inspect_ios_ipa_bytes(
     })
 }
 
+/// Synthesizes a deterministic [`TargetSpec`] and [`EvidenceLedger`] from raw iOS IPA bytes.
+///
+/// Strictly enforces `AuthorizedDeep` policy (refusing `CleanRoom` with [`ErrorKind::PolicyDenied`])
+/// and guarantees unique, collision-free `clispec` v0.3 command paths scoring 100/100.
+pub fn synthesize_from_ipa_bytes(
+    cli_name: &str,
+    source_name: &str,
+    ipa_bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let report = inspect_ios_ipa_bytes(source_name, ipa_bytes, policy)?;
+
+    let mut origin_candidates = report.endpoints.clone();
+    for domain in &report.ats_domains {
+        let lower_dom = domain.trim().to_ascii_lowercase();
+        if is_valid_api_host(&lower_dom) {
+            let candidate = format!("https://{lower_dom}");
+            if !is_ignored_url(&candidate) {
+                origin_candidates.push(candidate);
+            }
+        }
+    }
+
+    if report.endpoints.is_empty() && origin_candidates.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("no API endpoints or ATS domains discovered in IPA '{source_name}'"),
+        )
+        .with_hint(
+            "Verify the IPA contains Info.plist or a Mach-O executable with API endpoints, or supply an authorized HAR capture",
+        ));
+    }
+
+    let (base_url, extra_origins) = extract_distinct_api_origins(&origin_candidates);
+
+    let mut path_templates = BTreeSet::new();
+    for raw in &report.endpoints {
+        if let Some(norm) = normalize_apk_endpoint_path(raw) {
+            path_templates.insert(norm);
+        }
+    }
+    if path_templates.is_empty() {
+        path_templates.insert("/".to_string());
+    }
+
+    let mut ledger = EvidenceLedger::new();
+    let mut endpoints = Vec::with_capacity(path_templates.len());
+    let mut seen_commands: BTreeSet<String> = [
+        "schema".to_string(),
+        "doctor".to_string(),
+        "completions".to_string(),
+        "auth status".to_string(),
+    ]
+    .into_iter()
+    .collect();
+
+    for path_template in path_templates {
+        let method = if path_template == "/graphql" || path_template.starts_with("/graphql/") {
+            "POST"
+        } else {
+            "GET"
+        };
+        let command_path = unique_apk_command_path(method, &path_template, &mut seen_commands);
+        let effects = if method == "POST" {
+            Effects::NonIdempotent
+        } else {
+            Effects::ReadOnly
+        };
+        let params = extract_path_params(&path_template);
+
+        let rec = EvidenceRecord::new(
+            SourceKind::IpaPlist,
+            format!("{source_name}#{method}:{path_template}"),
+            format!("{method} {path_template} -> {command_path}"),
+            Confidence::Medium,
+            serde_json::json!({
+                "method": method,
+                "path_template": path_template,
+                "command_path": command_path,
+                "source": "static_ipa",
+                "bundle_id": report.bundle_id,
+            }),
+        );
+        let ev_id = ledger.insert(rec);
+
+        endpoints.push(EndpointSpec {
+            command_path: command_path.clone(),
+            description: format!("{} {}", describe_verb(&command_path), path_template),
+            method: method.to_string(),
+            path_template,
+            effects,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            destructive: false,
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params,
+            output_fields: Vec::new(),
+            media_type: None,
+            evidence_ids: vec![ev_id],
+        });
+    }
+
+    let mut unknowns = vec![ResidualUnknown {
+        id: "unk_ipa_wire_capture".to_string(),
+        kind: "runtime_wire_capture".to_string(),
+        question: "Static iOS IPA endpoints require an authorized runtime capture to verify live wire headers, auth flows, and response schemas.".to_string(),
+        suggested_action: "Record an authorized iOS Simulator dev-CA proxy or HAR capture against a debug build (never bypass SSL pinning or App Attest).".to_string(),
+        resolved: false,
+    }];
+    if !report.ats_domains.is_empty() {
+        unknowns.push(ResidualUnknown {
+            id: "unk_ipa_ats_domains".to_string(),
+            kind: "ats_exception_domains".to_string(),
+            question: format!(
+                "Info.plist declares {} App Transport Security exception domain(s); verify TLS requirements.",
+                report.ats_domains.len()
+            ),
+            suggested_action: "Use an authorized debug/staging build or official API credentials; do not bypass SSL pinning.".to_string(),
+            resolved: false,
+        });
+    }
+
+    let description = match &report.bundle_id {
+        Some(bid) => format!("Static iOS IPA CLI ({bid}) synthesized for {base_url}"),
+        None => format!("Static iOS IPA CLI synthesized for {base_url}"),
+    };
+
+    Ok(SynthesisBundle {
+        target: TargetSpec {
+            schema_version: 1,
+            cli_name: cli_name.to_string(),
+            version: "0.1.0".to_string(),
+            description,
+            kind: TargetKind::Ios,
+            policy,
+            base_url,
+            extra_origins,
+            auth: AuthFlow::None,
+            endpoints,
+            unknowns,
+        },
+        scrubbed_exchanges: Vec::new(),
+        ledger,
+    })
+}
+
 /// Parses a ZIP archive's EOCD (including ZIP64), Central Directory, and Local File Headers
 /// in pure Rust.
 ///
@@ -573,6 +807,15 @@ fn parse_zip_entries_filtered<'a>(
     source_name: &str,
     bytes: &'a [u8],
     should_extract: impl Fn(&str) -> bool,
+) -> Result<Vec<ZipEntry<'a>>, ToolError> {
+    parse_zip_entries_with_options(source_name, bytes, should_extract, |_| false)
+}
+
+fn parse_zip_entries_with_options<'a>(
+    source_name: &str,
+    bytes: &'a [u8],
+    should_extract: impl Fn(&str) -> bool,
+    allow_prefix_cap: impl Fn(&str) -> bool,
 ) -> Result<Vec<ZipEntry<'a>>, ToolError> {
     if bytes.len() < 22 {
         return Err(ToolError::new(
@@ -701,13 +944,26 @@ fn parse_zip_entries_filtered<'a>(
                 usize::try_from(compressed_size),
                 usize::try_from(uncompressed_size),
             ) {
+            let prefix_cap = allow_prefix_cap(&name);
             match method {
                 0 => {
                     let stored_size = if comp > 0 { comp } else { uncomp };
-                    extract_local_raw_slice(bytes, loc, stored_size).map(Cow::Borrowed)
+                    extract_local_raw_slice(bytes, loc, stored_size).map(|slice| {
+                        if prefix_cap && slice.len() > MAX_DECOMPRESSED_ENTRY_BYTES {
+                            Cow::Borrowed(&slice[..MAX_DECOMPRESSED_ENTRY_BYTES])
+                        } else {
+                            Cow::Borrowed(slice)
+                        }
+                    })
                 }
                 8 => extract_local_raw_slice(bytes, loc, comp)
-                    .and_then(inflate_entry_bounded)
+                    .and_then(|raw| {
+                        if prefix_cap {
+                            inflate_entry_prefix(raw, MAX_DECOMPRESSED_ENTRY_BYTES)
+                        } else {
+                            inflate_entry_bounded(raw)
+                        }
+                    })
                     .map(Cow::Owned),
                 _ => None,
             }
@@ -792,6 +1048,17 @@ fn inflate_entry_bounded(compressed: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     if buf.len() > MAX_DECOMPRESSED_ENTRY_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
+fn inflate_entry_prefix(compressed: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let decoder = DeflateDecoder::new(compressed);
+    let mut limited = decoder.take(max_bytes as u64);
+    let mut buf = Vec::new();
+    let res = limited.read_to_end(&mut buf);
+    if buf.is_empty() && res.is_err() {
         return None;
     }
     Some(buf)
@@ -1240,6 +1507,23 @@ fn is_ignored_url(url_str: &str) -> bool {
             | "icu.unicode.org"
             | "www.json.org"
             | "acra.ch"
+            | "dev.w3.org"
+            | "unlicense.org"
+            | "default.url"
+            | "crbug.com"
+            | "kotl.in"
+            | "r.android.com"
+            | "docs.sentry.io"
+            | "sentry.io"
+            | "firebase.google.com"
+            | "ocsp.apple.com"
+            | "crl.apple.com"
+            | "certs.apple.com"
+            | "timestamp.apple.com"
+            | "timestamp.digicert.com"
+            | "docs.rs"
+            | "via.placeholder.com"
+            | "json-schema.org"
     ) || h.starts_with("127.")
         || h.ends_with(".github.io")
         || h.ends_with(".googlesource.com")
@@ -1281,7 +1565,8 @@ fn is_non_api_static_path(path: &str) -> bool {
     const STATIC_EXTS: &[&str] = &[
         ".ttf", ".otf", ".woff", ".woff2", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
         ".ico", ".pdf", ".md", ".txt", ".kt", ".java", ".swift", ".xml", ".xsd", ".dtd", ".html",
-        ".htm", ".css", ".zip", ".apk", ".jar", ".class",
+        ".htm", ".css", ".zip", ".apk", ".jar", ".class", ".der", ".crl", ".plist", ".dmg",
+        ".trustcache", ".crt", ".cer", ".pem",
     ];
     STATIC_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
@@ -1289,7 +1574,7 @@ fn is_non_api_static_path(path: &str) -> bool {
 fn quoted_api_path_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"["'](/(?:api|v[0-9]+)/[A-Za-z0-9_./{}:-]+)["']"#).ok()
+        Regex::new(r#"["'](/(?:api|rest|v[0-9]+)/[A-Za-z0-9_./{}:-]+)["']"#).ok()
     })
     .as_ref()
 }
@@ -1304,7 +1589,7 @@ fn collect_urls_from_text(text: &str, out: &mut BTreeSet<String>) {
             out.insert(url_str.to_string());
         }
     }
-    if (text.contains("/api/") || text.contains("/v"))
+    if (text.contains("/api/") || text.contains("/rest/") || text.contains("/v"))
         && let Some(re) = quoted_api_path_regex()
     {
         for cap in re.captures_iter(text) {
@@ -1352,6 +1637,42 @@ fn is_versioned_api_tail(rest: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '{')
 }
 
+/// Detects OpenAPI / Retrofit / Ktor parameterized REST route templates such as
+/// `/Items/{itemId}/PlaybackInfo` or `/Audio/{itemId}/universal` that do not start with `/api/`.
+fn is_parameterized_rest_path(path: &str) -> bool {
+    if !path.starts_with('/') || !path.contains('{') || !path.contains('}') {
+        return false;
+    }
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return false;
+    }
+    let first = segs[0];
+    if first.is_empty()
+        || !first.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let mut has_named_param = false;
+    for seg in &segs {
+        let Some(cleaned) = normalize_template_braces(seg) else {
+            return false;
+        };
+        if let Some(open) = cleaned.find('{')
+            && let Some(close) = cleaned[open + 1..].find('}')
+        {
+            let inner = &cleaned[open + 1..open + 1 + close];
+            if inner.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
+                has_named_param = true;
+            }
+        }
+    }
+    has_named_param
+}
+
 /// Upper bound on DEX string length scanned for embedded URLs; skips multi-kilobyte
 /// static compression dictionaries (e.g., Brotli `DictionaryData`) that contain random
 /// `http://` word concatenations.
@@ -1375,11 +1696,13 @@ fn collect_endpoints_from_dex_string(s: &str, out: &mut BTreeSet<String>) {
         return;
     }
 
-    // Support both leading-slash routes ("/api/v1/...") and Retrofit-style relative routes
-    // ("api/v1/statuses/{id}", "oauth/token", "v1/users/{id}", "graphql").
+    // Support both leading-slash routes ("/api/v1/...", "/rest/...", "/Items/{itemId}") and
+    // Retrofit-style relative routes ("api/v1/statuses/{id}", "rest/...", "oauth/token",
+    // "v1/users/{id}", "graphql").
     let with_slash: Cow<'_, str> = if path_only.starts_with('/') {
         Cow::Borrowed(path_only)
     } else if path_only.starts_with("api/")
+        || path_only.starts_with("rest/")
         || path_only.starts_with("oauth/")
         || path_only == "graphql"
         || path_only.starts_with("graphql/")
@@ -1391,10 +1714,12 @@ fn collect_endpoints_from_dex_string(s: &str, out: &mut BTreeSet<String>) {
     };
 
     let is_api = with_slash.starts_with("/api/")
+        || with_slash.starts_with("/rest/")
         || with_slash == "/graphql"
         || with_slash.starts_with("/graphql/")
         || with_slash.starts_with("/oauth/")
-        || is_versioned_api_path(&with_slash);
+        || is_versioned_api_path(&with_slash)
+        || is_parameterized_rest_path(&with_slash);
     if is_api && !is_non_api_static_path(&with_slash) {
         out.insert(with_slash.into_owned());
     }
@@ -2437,6 +2762,280 @@ mod tests {
         assert_eq!(bundle.target.base_url, "https://beem.dev");
         assert_eq!(bundle.target.endpoints.len(), 1);
         assert_eq!(bundle.target.endpoints[0].path_template, "/");
+        let conf = validate_clispec(&compile_target_to_clispec(&bundle.target));
+        assert_eq!(conf.score, 100);
+        assert_eq!(conf.error_count, 0);
+        assert_eq!(conf.warning_count, 0);
+    }
+
+    fn push_bplist_ascii(buf: &mut Vec<u8>, offsets: &mut Vec<u32>, s: &str) -> u8 {
+        let idx = offsets.len() as u8;
+        offsets.push(buf.len() as u32);
+        let len = s.len();
+        if len < 15 {
+            buf.push(0x50 | (len as u8));
+        } else {
+            buf.push(0x5f);
+            buf.push(0x10); // 1-byte int
+            buf.push(len as u8);
+        }
+        buf.extend_from_slice(s.as_bytes());
+        idx
+    }
+
+    fn build_synthetic_info_bplist00(bundle_id: &str, url_scheme: &str, ats_domain: &str) -> Vec<u8> {
+        let mut buf = b"bplist00".to_vec();
+        let mut offsets: Vec<u32> = Vec::new();
+
+        // Reserve object 0 = root dict placeholder? No, we can put root dict as last object!
+        let k_bid = push_bplist_ascii(&mut buf, &mut offsets, "CFBundleIdentifier");
+        let v_bid = push_bplist_ascii(&mut buf, &mut offsets, bundle_id);
+        let k_url_types = push_bplist_ascii(&mut buf, &mut offsets, "CFBundleURLTypes");
+        let k_url_schemes = push_bplist_ascii(&mut buf, &mut offsets, "CFBundleURLSchemes");
+        let v_scheme = push_bplist_ascii(&mut buf, &mut offsets, url_scheme);
+        let k_ats = push_bplist_ascii(&mut buf, &mut offsets, "NSAppTransportSecurity");
+        let k_exc = push_bplist_ascii(&mut buf, &mut offsets, "NSExceptionDomains");
+        let k_dom = push_bplist_ascii(&mut buf, &mut offsets, ats_domain);
+
+        // Array of schemes: [v_scheme]
+        let schemes_arr = offsets.len() as u8;
+        offsets.push(buf.len() as u32);
+        buf.push(0xa1);
+        buf.push(v_scheme);
+
+        // Dict { CFBundleURLSchemes: schemes_arr }
+        let url_type_dict = offsets.len() as u8;
+        offsets.push(buf.len() as u32);
+        buf.push(0xd1);
+        buf.push(k_url_schemes);
+        buf.push(schemes_arr);
+
+        // Array [url_type_dict]
+        let url_types_arr = offsets.len() as u8;
+        offsets.push(buf.len() as u32);
+        buf.push(0xa1);
+        buf.push(url_type_dict);
+
+        // Empty dict for ATS domain value
+        let empty_dict = offsets.len() as u8;
+        offsets.push(buf.len() as u32);
+        buf.push(0xd0);
+
+        // Dict { ats_domain: empty_dict }
+        let exc_dict = offsets.len() as u8;
+        offsets.push(buf.len() as u32);
+        buf.push(0xd1);
+        buf.push(k_dom);
+        buf.push(empty_dict);
+
+        // Dict { NSExceptionDomains: exc_dict }
+        let ats_dict = offsets.len() as u8;
+        offsets.push(buf.len() as u32);
+        buf.push(0xd1);
+        buf.push(k_exc);
+        buf.push(exc_dict);
+
+        // Root dict { CFBundleIdentifier, CFBundleURLTypes, NSAppTransportSecurity }
+        let root_idx = offsets.len() as u64;
+        offsets.push(buf.len() as u32);
+        buf.push(0xd3);
+        buf.extend_from_slice(&[k_bid, k_url_types, k_ats]);
+        buf.extend_from_slice(&[v_bid, url_types_arr, ats_dict]);
+
+        let offset_table_offset = buf.len() as u64;
+        for off in &offsets {
+            buf.extend_from_slice(&off.to_be_bytes());
+        }
+
+        // 32-byte bplist00 trailer
+        buf.extend_from_slice(&[0u8; 6]);
+        buf.push(4); // offset_int_size = 4
+        buf.push(1); // object_ref_size = 1
+        buf.extend_from_slice(&(offsets.len() as u64).to_be_bytes());
+        buf.extend_from_slice(&root_idx.to_be_bytes());
+        buf.extend_from_slice(&offset_table_offset.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn deflate_ipa_with_bplist_and_macho_synthesizes_100_clispec_and_enforces_policy() {
+        let info_bplist = build_synthetic_info_bplist00(
+            "com.acme.ios.demo",
+            "acmedemo",
+            "ats.acme-ios.example",
+        );
+
+        // Synthetic 64-bit little-endian Mach-O binary (0xcffaedfe) with NUL-delimited C strings
+        let mut macho = vec![0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00, 0x00, 0x00];
+        for s in [
+            "https://api.acme-ios.example/v1/feed",
+            "/api/v2/users/{userId}",
+            "/rest/v1/catalog",
+            "/api/v1/schema",
+            "/graphql",
+            // Noise that must be filtered out:
+            "http://ocsp.apple.com/ocsp03-wwdrg303",
+            "http://certs.apple.com/wwdrg3.der",
+            "https://docs.rs/getrandom",
+            "http://json-schema.org/schema",
+            "http://not-a-host",
+        ] {
+            macho.extend_from_slice(s.as_bytes());
+            macho.push(0);
+        }
+
+        let ipa = build_deflate_zip(
+            &[
+                ("Payload/DemoApp.app/Info.plist", &info_bplist),
+                ("Payload/DemoApp.app/DemoApp", &macho),
+                ("Payload/DemoApp.app/PkgInfo", b"APPL????"),
+            ],
+            true,
+        );
+
+        // 1. CleanRoom must refuse both inspect and synthesize
+        assert_eq!(
+            inspect_ios_ipa_bytes("demo.ipa", &ipa, PolicyMode::CleanRoom)
+                .unwrap_err()
+                .kind,
+            ErrorKind::PolicyDenied
+        );
+        assert_eq!(
+            synthesize_from_ipa_bytes("demo-ios", "demo.ipa", &ipa, PolicyMode::CleanRoom)
+                .unwrap_err()
+                .kind,
+            ErrorKind::PolicyDenied
+        );
+
+        // 2. AuthorizedDeep extracts binary Info.plist metadata + Mach-O API endpoints and filters noise
+        let report = inspect_ios_ipa_bytes("demo.ipa", &ipa, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.bundle_id.as_deref(), Some("com.acme.ios.demo"));
+        assert_eq!(report.url_schemes, vec!["acmedemo".to_string()]);
+        assert_eq!(report.ats_domains, vec!["ats.acme-ios.example".to_string()]);
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://api.acme-ios.example/v1/feed".to_string())
+        );
+        assert!(report.endpoints.contains(&"/api/v2/users/{userId}".to_string()));
+        assert!(report.endpoints.contains(&"/rest/v1/catalog".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/schema".to_string()));
+        assert!(report.endpoints.contains(&"/graphql".to_string()));
+        assert!(
+            !report.endpoints.iter().any(|e| {
+                e.contains("ocsp.apple.com")
+                    || e.contains("certs.apple.com")
+                    || e.contains("docs.rs")
+                    || e.contains("json-schema.org")
+                    || e.contains("not-a-host")
+            }),
+            "unexpected noise leaked from Mach-O scan: {:?}",
+            report.endpoints
+        );
+
+        // 3. synthesize_from_ipa_bytes produces TargetKind::Ios, SourceKind::IpaPlist, 100/100 clispec
+        let bundle1 =
+            synthesize_from_ipa_bytes("demo-ios", "demo.ipa", &ipa, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(bundle1.target.kind, TargetKind::Ios);
+        assert_eq!(bundle1.target.policy, PolicyMode::AuthorizedDeep);
+        assert_eq!(bundle1.target.base_url, "https://api.acme-ios.example");
+        assert!(
+            bundle1
+                .target
+                .extra_origins
+                .contains(&"https://ats.acme-ios.example".to_string())
+        );
+        let ledger_jsonl = bundle1.ledger.to_jsonl().unwrap();
+        assert!(!ledger_jsonl.is_empty());
+        assert!(
+            ledger_jsonl
+                .lines()
+                .all(|line| line.contains("\"source_kind\":\"ipa_plist\"")),
+            "expected all ledger records to have source_kind=ipa_plist: {ledger_jsonl}"
+        );
+        assert!(
+            bundle1
+                .target
+                .unknowns
+                .iter()
+                .any(|u| u.id == "unk_ipa_wire_capture")
+        );
+        assert!(
+            bundle1
+                .target
+                .unknowns
+                .iter()
+                .any(|u| u.id == "unk_ipa_ats_domains")
+        );
+
+        // Reserved top-level built-in `schema` is prefixed to `api-schema` so it is never shadowed
+        let cmds: BTreeSet<&str> = bundle1
+            .target
+            .endpoints
+            .iter()
+            .map(|e| e.command_path.as_str())
+            .collect();
+        assert_eq!(cmds.len(), bundle1.target.endpoints.len());
+        assert!(cmds.contains("api-schema list"));
+        assert!(!cmds.contains("schema list"));
+
+        let clispec = compile_target_to_clispec(&bundle1.target);
+        let conf = validate_clispec(&clispec);
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+        assert_eq!(conf.error_count, 0);
+        assert_eq!(conf.warning_count, 0);
+
+        // 4. Determinism: byte-identical TargetSpec JSON across two runs
+        let bundle2 =
+            synthesize_from_ipa_bytes("demo-ios", "demo.ipa", &ipa, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(
+            serde_json::to_string_pretty(&bundle1.target).unwrap(),
+            serde_json::to_string_pretty(&bundle2.target).unwrap()
+        );
+    }
+
+    #[test]
+    fn dex_extracts_parameterized_rest_templates_and_filters_real_world_sdk_noise() {
+        let dex = build_synthetic_dex(
+            b"039",
+            &[
+                "https://media.acme-tv.example",
+                "/Items/{itemId}/PlaybackInfo",
+                "/Audio/{itemId}/universal",
+                "/Videos/{itemId}/stream.{container}",
+                // Regex pattern & SDK/doc noise must be filtered
+                "/([a-f0-9]{32}|[a-f0-9-]{36})/",
+                "https://crbug.com/3610053",
+                "http://dev.w3.org/csswg/css-color",
+                "http://unlicense.org",
+                "https://default.url",
+                "https://kotl.in/issue",
+                "https://r.android.com/redirect",
+                "https://docs.sentry.io/platforms/android/",
+            ],
+        );
+        let apk = build_deflate_zip(&[("classes.dex", &dex)], false);
+
+        let bundle =
+            synthesize_from_apk_bytes("media-cli", "media.apk", &apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(bundle.target.base_url, "https://media.acme-tv.example");
+        assert!(bundle.target.extra_origins.is_empty());
+
+        let paths: BTreeSet<&str> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| e.path_template.as_str())
+            .collect();
+        assert!(paths.contains("/Items/{itemId}/PlaybackInfo"));
+        assert!(paths.contains("/Audio/{itemId}/universal"));
+        assert!(paths.contains("/Videos/{itemId}/stream.{container}"));
+        assert_eq!(paths.len(), 3);
+
         let conf = validate_clispec(&compile_target_to_clispec(&bundle.target));
         assert_eq!(conf.score, 100);
         assert_eq!(conf.error_count, 0);

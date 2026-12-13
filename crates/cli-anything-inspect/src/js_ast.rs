@@ -3,15 +3,15 @@
 use cli_anything_evidence::{ErrorKind, ToolError};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BinaryOperator, CallExpression, ChainElement, ClassBody,
-    ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, FunctionBody,
-    JSXAttributeItem, JSXAttributeValue, JSXChild, JSXElement, JSXExpression, ObjectPropertyKind,
-    PropertyKey, Statement, TemplateLiteral,
+    Argument, ArrayExpressionElement, BinaryOperator, BindingPatternKind, CallExpression,
+    ChainElement, ClassBody, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression,
+    FunctionBody, JSXAttributeItem, JSXAttributeValue, JSXChild, JSXElement, JSXExpression,
+    ObjectPropertyKind, PropertyKey, Statement, TemplateLiteral, VariableDeclaration,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A statically extracted HTTP/tRPC endpoint call site from a JS/TS/JSX/TSX AST.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +63,10 @@ pub fn extract_js_ast_endpoints(
 struct AstEndpointExtractor {
     candidates: Vec<JsEndpointCandidate>,
     seen: BTreeSet<(String, String, String)>,
+    /// Deterministic map of statically known URL/path string constants (`const API_BASE = "/api/v2"`).
+    string_consts: BTreeMap<String, String>,
+    /// Deterministic map of HTTP client instances created with a `baseURL` or `prefixUrl`.
+    client_base_urls: BTreeMap<String, String>,
 }
 
 impl AstEndpointExtractor {
@@ -83,6 +87,27 @@ impl AstEndpointExtractor {
                 path: normalized_path,
                 call_site,
             });
+        }
+    }
+
+    fn walk_variable_declaration(&mut self, decl: &VariableDeclaration<'_>) {
+        for item in &decl.declarations {
+            if let Some(init) = &item.init {
+                if let BindingPatternKind::BindingIdentifier(ident) = &item.id.kind {
+                    let var_name = ident.name.as_str().to_string();
+                    if let Some(val) = extract_url_or_path_expr(init, &self.string_consts) {
+                        let trimmed = val.trim();
+                        if looks_like_url_or_path(trimmed) && !trimmed.contains('{') {
+                            self.string_consts.insert(var_name.clone(), trimmed.to_string());
+                        }
+                    } else if let Some(base_url) =
+                        extract_client_create_base_url(init, &self.string_consts)
+                    {
+                        self.client_base_urls.insert(var_name, base_url);
+                    }
+                }
+                self.walk_expression(init);
+            }
         }
     }
 
@@ -173,13 +198,7 @@ impl AstEndpointExtractor {
                 self.walk_expression(&s.object);
                 self.walk_statement(&s.body);
             }
-            Statement::VariableDeclaration(d) => {
-                for decl in &d.declarations {
-                    if let Some(init) = &decl.init {
-                        self.walk_expression(init);
-                    }
-                }
-            }
+            Statement::VariableDeclaration(d) => self.walk_variable_declaration(d),
             Statement::FunctionDeclaration(f) => {
                 if let Some(body) = &f.body {
                     self.walk_function_body(body);
@@ -214,13 +233,7 @@ impl AstEndpointExtractor {
 
     fn walk_declaration(&mut self, decl: &Declaration<'_>) {
         match decl {
-            Declaration::VariableDeclaration(d) => {
-                for item in &d.declarations {
-                    if let Some(init) = &item.init {
-                        self.walk_expression(init);
-                    }
-                }
-            }
+            Declaration::VariableDeclaration(d) => self.walk_variable_declaration(d),
             Declaration::FunctionDeclaration(f) => {
                 if let Some(body) = &f.body {
                     self.walk_function_body(body);
@@ -449,18 +462,15 @@ impl AstEndpointExtractor {
         let is_member_fetch = !is_global_fetch && chain.last() == Some(&"fetch");
         if is_global_fetch || is_member_fetch {
             if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
-                && let Some(path) = extract_url_or_path_expr(first_arg)
+                && let Some(path) = extract_url_or_path_expr(first_arg, &self.string_consts)
             {
                 let trimmed = path.trim();
-                let looks_like_url = trimmed.starts_with('/')
-                    || trimmed.starts_with("http://")
-                    || trimmed.starts_with("https://");
-                if is_global_fetch || looks_like_url {
+                if is_global_fetch || looks_like_url_or_path(trimmed) {
                     let method = call
                         .arguments
                         .get(1)
                         .and_then(Argument::as_expression)
-                        .and_then(|e| extract_object_string_prop(e, "method"))
+                        .and_then(|e| extract_object_string_prop(e, "method", &self.string_consts))
                         .unwrap_or_else(|| "GET".to_string());
                     self.record(method, path, chain.join("."));
                 }
@@ -473,8 +483,8 @@ impl AstEndpointExtractor {
             && chain.last() == Some(&"open")
             && let Some(method_expr) = call.arguments.first().and_then(Argument::as_expression)
             && let Some(url_expr) = call.arguments.get(1).and_then(Argument::as_expression)
-            && let Some(method_raw) = extract_url_or_path_expr(method_expr)
-            && let Some(path) = extract_url_or_path_expr(url_expr)
+            && let Some(method_raw) = extract_url_or_path_expr(method_expr, &self.string_consts)
+            && let Some(path) = extract_url_or_path_expr(url_expr, &self.string_consts)
         {
             let verb = method_raw.trim().to_ascii_uppercase();
             if matches!(
@@ -486,31 +496,58 @@ impl AstEndpointExtractor {
             }
         }
 
-        // 2. axios({ url, method }) single-argument config call
-        if chain.as_slice() == ["axios"] {
+        // 2. axios({ url, method }) or configured client({ url, method }) single-argument config call
+        if chain.len() == 1
+            && (chain[0] == "axios" || self.client_base_urls.contains_key(chain[0]))
+        {
             if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
-                && let Some(path) = extract_object_string_prop(first_arg, "url")
+                && let Some(raw_path) = extract_object_string_prop(first_arg, "url", &self.string_consts)
             {
-                let method = extract_object_string_prop(first_arg, "method")
+                let path = match self.client_base_urls.get(chain[0]) {
+                    Some(base) => join_base_and_path(base, &raw_path),
+                    None => raw_path,
+                };
+                let method = extract_object_string_prop(first_arg, "method", &self.string_consts)
                     .unwrap_or_else(|| "GET".to_string());
-                self.record(method, path, "axios".to_string());
+                self.record(method, path, chain[0].to_string());
             }
             return;
         }
 
-        // 3. axios.get/post/put/patch/delete(...) and ky.get/post/put/patch/delete(...)
-        if chain.len() >= 2 {
-            let client = chain[chain.len() - 2];
-            let verb = chain[chain.len() - 1];
-            if matches!(client, "axios" | "ky")
-                && matches!(verb, "get" | "post" | "put" | "patch" | "delete" | "head" | "options")
+        // 3. HTTP client verb calls:
+        //    - axios/ky/baseURL-client `.get/post/put/patch/delete/head/options(...)`
+        //    - Any minified/custom receiver `.get/post/put/patch/delete(...)` when arg0 looks like a URL/path
+        //    - Verb-prefixed HTTP helpers like `(0, o.postEndpoint)("/api/...")`, `getCachedEndpoint(...)`,
+        //      `patchEndpoint(...)`, `deleteEndpoint(...)` when arg0 looks like a URL/path.
+        if let Some(terminal) = chain.last().copied() {
+            let client_opt = if chain.len() >= 2 {
+                Some(chain[chain.len() - 2])
+            } else {
+                None
+            };
+            let known_base = client_opt.and_then(|c| self.client_base_urls.get(c));
+            let is_known_client =
+                matches!(client_opt, Some("axios" | "ky")) || known_base.is_some();
+
+            let verb_opt = if client_opt.is_some() {
+                exact_http_verb(terminal).or_else(|| prefixed_http_helper_verb(terminal))
+            } else {
+                prefixed_http_helper_verb(terminal)
+            };
+
+            if let Some(http_verb) = verb_opt
+                && let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
+                && let Some(raw_path) = extract_url_or_path_expr(first_arg, &self.string_consts)
             {
-                if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
-                    && let Some(path) = extract_url_or_path_expr(first_arg)
-                {
-                    self.record(verb.to_ascii_uppercase(), path, chain.join("."));
+                let trimmed = raw_path.trim();
+                if is_known_client || looks_like_url_or_path(trimmed) {
+                    let resolved_path = match known_base {
+                        Some(base) => join_base_and_path(base, trimmed),
+                        None => raw_path,
+                    };
+                    self.record(http_verb.to_string(), resolved_path, chain.join("."));
+                    return;
                 }
-                return;
             }
         }
 
@@ -536,6 +573,89 @@ impl AstEndpointExtractor {
     }
 }
 
+fn exact_http_verb(name: &str) -> Option<&'static str> {
+    match name {
+        "get" => Some("GET"),
+        "post" => Some("POST"),
+        "put" => Some("PUT"),
+        "patch" => Some("PATCH"),
+        "delete" | "del" => Some("DELETE"),
+        "head" => Some("HEAD"),
+        "options" => Some("OPTIONS"),
+        _ => None,
+    }
+}
+
+fn prefixed_http_helper_verb(name: &str) -> Option<&'static str> {
+    for (prefix, verb) in [
+        ("get", "GET"),
+        ("post", "POST"),
+        ("put", "PUT"),
+        ("patch", "PATCH"),
+        ("delete", "DELETE"),
+    ] {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && let Some(first_ch) = rest.chars().next()
+            && (first_ch.is_ascii_uppercase() || first_ch == '_')
+        {
+            return Some(verb);
+        }
+    }
+    None
+}
+
+fn looks_like_url_or_path(raw: &str) -> bool {
+    raw.starts_with('/') || raw.starts_with("http://") || raw.starts_with("https://")
+}
+
+fn join_base_and_path(base: &str, path: &str) -> String {
+    let trimmed_path = path.trim();
+    if trimmed_path.starts_with("http://") || trimmed_path.starts_with("https://") {
+        return trimmed_path.to_string();
+    }
+    let clean_base = base.trim().trim_end_matches('/');
+    let clean_path = trimmed_path.trim_start_matches('/');
+    if clean_base.is_empty() {
+        format!("/{clean_path}")
+    } else if clean_path.is_empty() {
+        clean_base.to_string()
+    } else {
+        format!("{clean_base}/{clean_path}")
+    }
+}
+
+fn extract_client_create_base_url(
+    expr: &Expression<'_>,
+    consts: &BTreeMap<String, String>,
+) -> Option<String> {
+    match expr {
+        Expression::CallExpression(call) => {
+            let chain = flatten_member_chain(&call.callee)?;
+            if matches!(chain.last().copied(), Some("create" | "extend"))
+                && let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
+            {
+                let base = extract_object_string_prop(first_arg, "baseURL", consts)
+                    .or_else(|| extract_object_string_prop(first_arg, "baseUrl", consts))
+                    .or_else(|| extract_object_string_prop(first_arg, "prefixUrl", consts))?;
+                let trimmed = base.trim();
+                if looks_like_url_or_path(trimmed) {
+                    return Some(trimmed.to_string());
+                }
+            }
+            None
+        }
+        Expression::ParenthesizedExpression(p) => {
+            extract_client_create_base_url(&p.expression, consts)
+        }
+        Expression::TSAsExpression(t) => extract_client_create_base_url(&t.expression, consts),
+        Expression::TSSatisfiesExpression(t) => {
+            extract_client_create_base_url(&t.expression, consts)
+        }
+        Expression::TSNonNullExpression(t) => extract_client_create_base_url(&t.expression, consts),
+        _ => None,
+    }
+}
+
 fn flatten_member_chain<'a>(expr: &'a Expression<'a>) -> Option<Vec<&'a str>> {
     match expr {
         Expression::Identifier(id) => Some(vec![id.name.as_str()]),
@@ -554,25 +674,32 @@ fn flatten_member_chain<'a>(expr: &'a Expression<'a>) -> Option<Vec<&'a str>> {
     }
 }
 
-fn extract_url_or_path_expr(expr: &Expression<'_>) -> Option<String> {
+fn extract_url_or_path_expr(
+    expr: &Expression<'_>,
+    consts: &BTreeMap<String, String>,
+) -> Option<String> {
     match expr {
         Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
-        Expression::TemplateLiteral(t) => Some(render_template_literal(t)),
+        Expression::Identifier(id) => consts.get(id.name.as_str()).cloned(),
+        Expression::TemplateLiteral(t) => Some(render_template_literal(t, consts)),
         Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
-            render_concat_url_expr(expr)
+            render_concat_url_expr(expr, consts)
         }
-        Expression::ParenthesizedExpression(p) => extract_url_or_path_expr(&p.expression),
-        Expression::TSAsExpression(t) => extract_url_or_path_expr(&t.expression),
-        Expression::TSSatisfiesExpression(t) => extract_url_or_path_expr(&t.expression),
-        Expression::TSNonNullExpression(t) => extract_url_or_path_expr(&t.expression),
+        Expression::ParenthesizedExpression(p) => extract_url_or_path_expr(&p.expression, consts),
+        Expression::TSAsExpression(t) => extract_url_or_path_expr(&t.expression, consts),
+        Expression::TSSatisfiesExpression(t) => extract_url_or_path_expr(&t.expression, consts),
+        Expression::TSNonNullExpression(t) => extract_url_or_path_expr(&t.expression, consts),
         _ => None,
     }
 }
 
-fn render_concat_url_expr(expr: &Expression<'_>) -> Option<String> {
+fn render_concat_url_expr(
+    expr: &Expression<'_>,
+    consts: &BTreeMap<String, String>,
+) -> Option<String> {
     let mut parts = Vec::new();
     let mut has_literal = false;
-    collect_concat_parts(expr, &mut parts, &mut has_literal);
+    collect_concat_parts(expr, consts, &mut parts, &mut has_literal);
     if !has_literal {
         return None;
     }
@@ -584,22 +711,35 @@ fn render_concat_url_expr(expr: &Expression<'_>) -> Option<String> {
     }
 }
 
-fn collect_concat_parts(expr: &Expression<'_>, out: &mut Vec<String>, has_literal: &mut bool) {
+fn collect_concat_parts(
+    expr: &Expression<'_>,
+    consts: &BTreeMap<String, String>,
+    out: &mut Vec<String>,
+    has_literal: &mut bool,
+) {
     match expr {
         Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
-            collect_concat_parts(&b.left, out, has_literal);
-            collect_concat_parts(&b.right, out, has_literal);
+            collect_concat_parts(&b.left, consts, out, has_literal);
+            collect_concat_parts(&b.right, consts, out, has_literal);
         }
         Expression::StringLiteral(s) => {
             *has_literal = true;
             out.push(s.value.as_str().to_string());
         }
+        Expression::Identifier(id) => {
+            if let Some(val) = consts.get(id.name.as_str()) {
+                *has_literal = true;
+                out.push(val.clone());
+            } else {
+                out.push(format!("{{{}}}", id.name.as_str()));
+            }
+        }
         Expression::TemplateLiteral(t) => {
             *has_literal = true;
-            out.push(render_template_literal(t));
+            out.push(render_template_literal(t, consts));
         }
         Expression::ParenthesizedExpression(p) => {
-            collect_concat_parts(&p.expression, out, has_literal);
+            collect_concat_parts(&p.expression, consts, out, has_literal);
         }
         other => {
             let name = extract_placeholder_name(other);
@@ -608,7 +748,7 @@ fn collect_concat_parts(expr: &Expression<'_>, out: &mut Vec<String>, has_litera
     }
 }
 
-fn render_template_literal(tpl: &TemplateLiteral<'_>) -> String {
+fn render_template_literal(tpl: &TemplateLiteral<'_>, consts: &BTreeMap<String, String>) -> String {
     let mut out = String::new();
     for (idx, quasi) in tpl.quasis.iter().enumerate() {
         let segment = quasi
@@ -619,10 +759,16 @@ fn render_template_literal(tpl: &TemplateLiteral<'_>) -> String {
             .unwrap_or_else(|| quasi.value.raw.as_str());
         out.push_str(segment);
         if let Some(expr) = tpl.expressions.get(idx) {
-            let param_name = extract_placeholder_name(expr);
-            out.push('{');
-            out.push_str(&param_name);
-            out.push('}');
+            if let Expression::Identifier(id) = expr
+                && let Some(val) = consts.get(id.name.as_str())
+            {
+                out.push_str(val);
+            } else {
+                let param_name = extract_placeholder_name(expr);
+                out.push('{');
+                out.push_str(&param_name);
+                out.push('}');
+            }
         }
     }
     out
@@ -645,7 +791,11 @@ fn extract_placeholder_name(expr: &Expression<'_>) -> String {
     }
 }
 
-fn extract_object_string_prop(expr: &Expression<'_>, key_name: &str) -> Option<String> {
+fn extract_object_string_prop(
+    expr: &Expression<'_>,
+    key_name: &str,
+    consts: &BTreeMap<String, String>,
+) -> Option<String> {
     match expr {
         Expression::ObjectExpression(obj) => {
             for prop in &obj.properties {
@@ -656,15 +806,21 @@ fn extract_object_string_prop(expr: &Expression<'_>, key_name: &str) -> Option<S
                         _ => false,
                     };
                     if matches_key {
-                        return extract_url_or_path_expr(&p.value);
+                        return extract_url_or_path_expr(&p.value, consts);
                     }
                 }
             }
             None
         }
-        Expression::ParenthesizedExpression(p) => extract_object_string_prop(&p.expression, key_name),
-        Expression::TSAsExpression(t) => extract_object_string_prop(&t.expression, key_name),
-        Expression::TSSatisfiesExpression(t) => extract_object_string_prop(&t.expression, key_name),
+        Expression::ParenthesizedExpression(p) => {
+            extract_object_string_prop(&p.expression, key_name, consts)
+        }
+        Expression::TSAsExpression(t) => {
+            extract_object_string_prop(&t.expression, key_name, consts)
+        }
+        Expression::TSSatisfiesExpression(t) => {
+            extract_object_string_prop(&t.expression, key_name, consts)
+        }
         _ => None,
     }
 }

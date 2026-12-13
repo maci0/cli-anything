@@ -15,8 +15,10 @@ pub mod web_frontend;
 
 pub use cdp::{HydrationExtraction, extract_web_hydration};
 pub use desktop::{
-    AsarReport, PersistedFormatReport, inspect_electron_asar_bytes, inspect_persisted_format_bytes,
-    introspect_live_dbus, synthesize_from_dbus_xml, synthesize_from_sdef_xml,
+    AsarReport, MacosAppReport, NativeBinaryReport, PersistedFormatReport,
+    detect_native_binary_format, inspect_electron_asar_bytes, inspect_macos_app_zip_bytes,
+    inspect_native_binary_bytes, inspect_persisted_format_bytes, introspect_live_dbus,
+    synthesize_from_dbus_xml, synthesize_from_native_binary_bytes, synthesize_from_sdef_xml,
 };
 pub use fuse::{FusionConflict, FusionResult, fuse_specs};
 pub use graphql::{parse_apq_manifest, synthesize_from_graphql_sdl};
@@ -29,6 +31,7 @@ pub use mobile::{
     AndroidApkReport, DeviceCapturePlan, IosBundleReport, extract_dex_strings,
     inspect_android_apk_bytes, inspect_ios_ipa_bytes, parse_bplist00_strings,
     plan_adb_debug_capture, plan_ios_simctl_capture, synthesize_from_apk_bytes,
+    synthesize_from_ipa_bytes,
 };
 pub use taint::{TaintEdge, analyze_dataflow_taint};
 pub use web_frontend::{
@@ -90,6 +93,8 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Ios, "ios-bundle")
     } else if lower.ends_with(".asar") {
         (TargetKind::Desktop, "electron-asar")
+    } else if lower.ends_with(".zip") {
+        (TargetKind::Desktop, "macos-app-zip")
     } else if lower.ends_with(".sdef") {
         (TargetKind::Desktop, "sdef-xml")
     } else if lower.ends_with(".xml") {
@@ -114,7 +119,15 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
 
 /// Enforces Clean-Room vs Authorized-Deep policy boundaries before inspecting sensitive targets.
 pub fn enforce_policy(format: &str, policy: PolicyMode) -> Result<(), ToolError> {
-    let requires_deep = matches!(format, "android-apk" | "ios-bundle" | "electron-asar" | "js-bundle");
+    let requires_deep = matches!(
+        format,
+        "android-apk"
+            | "ios-bundle"
+            | "electron-asar"
+            | "macos-app-zip"
+            | "native-binary"
+            | "js-bundle"
+    );
     if requires_deep && policy == PolicyMode::CleanRoom {
         return Err(ToolError::new(
             ErrorKind::PolicyDenied,
@@ -248,6 +261,68 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                     resolved: false,
                 }],
             });
+        }
+        "macos-app-zip" => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read target '{}': {e}", path.display()),
+                )
+            })?;
+            let report = inspect_macos_app_zip_bytes(&path_str, &bytes, policy)?;
+            let origins = extract_origins_from_urls(&report.api_routes);
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: origins,
+                discovered_endpoints: report.sdef_commands.len()
+                    + report.ipc_channels.len()
+                    + report.api_routes.len(),
+                auth_detected: AuthFlow::None,
+                evidence_count: report.entries_count,
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_macos_app_runtime".to_string(),
+                    kind: "desktop_runtime_schema".to_string(),
+                    question: "Static macOS .app.zip inspection discovered bundle metadata and routes without live runtime schemas.".to_string(),
+                    suggested_action: "Verify commands and payload contracts against an authorized macOS installation or HAR capture.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
+        "local-path" => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read target '{}': {e}", path.display()),
+                )
+            })?;
+            if detect_native_binary_format(&bytes).is_some() {
+                enforce_policy("native-binary", policy)?;
+                let report = inspect_native_binary_bytes(&path_str, &bytes, policy)?;
+                return Ok(InspectionSummary {
+                    input: path_str,
+                    detected_kind: kind,
+                    format: format!("native-{}", report.format),
+                    policy_used: policy,
+                    discovered_origins: report.origins,
+                    discovered_endpoints: report.endpoints.len(),
+                    auth_detected: AuthFlow::None,
+                    evidence_count: report.endpoints.len(),
+                    residual_unknowns: vec![ResidualUnknown {
+                        id: "unk_native_binary_wire_capture".to_string(),
+                        kind: "runtime_wire_capture".to_string(),
+                        question: "Static native binary inspection discovered candidate endpoints without live wire responses.".to_string(),
+                        suggested_action: "Record an authorized HAR or proxy capture to verify auth and schemas.".to_string(),
+                        resolved: false,
+                    }],
+                });
+            }
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("unsupported inspection format '{format}'; provide a HAR 1.2, OpenAPI JSON, GraphQL SDL, D-Bus XML, .sdef, JS, APK, IPA, ASAR, macOS .app.zip, or native ELF/PE/Mach-O binary"),
+            ));
         }
         _ => {}
     }

@@ -2,9 +2,11 @@
 
 > Canonical agent rules file. If `CLAUDE.md` exists, keep it a symlink to `AGENTS.md`, never a copy.
 
-## Determinism-First Mandate
-- Every core stage MUST be deterministic pure Rust with zero LLM calls and zero network access in core tests: parsing, protocol framing, route/schema/auth synthesis, AST/package extraction, codegen, `SKILL.md` compilation, offline replay, wire diffing, scoring, `skill-lint`, drift detection, checkpointing, locking, and verification gates.
-- Optional coding-agent refinement (`refine --agent`) is strictly bounded behind deterministic verification gates.
+## Determinism-First Mandate (3-Tier Resolution Hierarchy)
+Follow `Deterministic -> Symbolic Regression -> Bounded Agents`:
+- **Tier 1 (Pure Deterministic Engines)**: Every core stage MUST be deterministic pure Rust with zero LLM calls and zero network access in core tests: parsing, protocol framing, route/schema/auth synthesis, AST/package extraction, codegen, `SKILL.md` compilation, offline replay, wire diffing, scoring, `skill-lint`, drift detection, checkpointing, locking, and verification gates.
+- **Tier 2 (Deterministic Symbolic Regression)**: `cli-anything-wire::symbolic` recovers exact numeric formulas (pagination/backoff/scaling) and string/hash transforms verified on 100% of captured cases with zero LLM calls, returning `None` on unexplainable data.
+- **Tier 3 (Bounded Coding Agents)**: Optional `refine --agent --rounds N` is invoked ONLY when Tiers 1 & 2 leave unresolved `ResidualUnknown`s and is always gated by Tier 1 verifiers.
 - NEVER weaken, skip, or redefine a quality gate, lint floor, or planted-fault test to make a check pass; fix the underlying code.
 
 ## Layout & Layering

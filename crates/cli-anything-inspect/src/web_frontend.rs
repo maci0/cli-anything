@@ -41,7 +41,7 @@ pub struct WebFrontendOptions {
 impl Default for WebFrontendOptions {
     fn default() -> Self {
         Self {
-            max_bundles: 12,
+            max_bundles: 32,
             max_bundle_bytes: 4 * 1024 * 1024,
             timeout_secs: 15,
             probe_get: false,
@@ -310,10 +310,12 @@ pub fn extract_script_urls(entry_url: &str, html: &str) -> Vec<String> {
         }
     }
 
-    // 2. <link ... rel="modulepreload" ... href="..."> (any attribute order)
+    // 2. <link ... rel="modulepreload" ... href="..."> or <link ... rel="preload" as="script" ... href="...">
     if let Ok(link_re) = Regex::new(r#"(?is)<link\b([^>]*)>"#)
         && let Ok(rel_re) =
             Regex::new(r#"(?is)\brel\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#)
+        && let Ok(as_re) =
+            Regex::new(r#"(?is)\bas\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#)
         && let Ok(href_re) =
             Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#)
     {
@@ -321,15 +323,22 @@ pub fn extract_script_urls(entry_url: &str, html: &str) -> Vec<String> {
             let Some(attrs) = cap.get(1).map(|m| m.as_str()) else {
                 continue;
             };
-            let is_modulepreload = rel_re
+            let rel_val = rel_re
                 .captures(attrs)
                 .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
-                .is_some_and(|m| {
-                    m.as_str()
-                        .split_whitespace()
-                        .any(|tok| tok.eq_ignore_ascii_case("modulepreload"))
-                });
-            if !is_modulepreload {
+                .map(|m| m.as_str());
+            let is_modulepreload = rel_val.is_some_and(|val| {
+                val.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("modulepreload"))
+            });
+            let is_script_preload = rel_val.is_some_and(|val| {
+                val.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("preload"))
+            }) && as_re
+                .captures(attrs)
+                .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+                .is_some_and(|m| m.as_str().trim().eq_ignore_ascii_case("script"));
+            if !is_modulepreload && !is_script_preload {
                 continue;
             }
             if let Some(href_cap) = href_re.captures(attrs)
@@ -419,6 +428,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     api_origins.insert(entry_origin.clone());
 
     let mut endpoint_map: BTreeMap<(String, String), JsEndpointCandidate> = BTreeMap::new();
+    let mut ast_resolved_paths: BTreeSet<String> = BTreeSet::new();
 
     // Seed with hydration-discovered routes.
     for route in &hydration.api_routes {
@@ -485,6 +495,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                     if let Some(origin) = origin_opt {
                         api_origins.insert(origin);
                     }
+                    ast_resolved_paths.insert(clean_path.clone());
                     record_candidate(
                         &mut endpoint_map,
                         cand.method,
@@ -496,12 +507,21 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         }
 
         // (b) Minified-bundle fallback string/route extraction.
+        // Skip low-confidence `string_literal` GET guesses for paths whose HTTP verb(s)
+        // were already resolved accurately from AST call sites.
         for cand in extract_minified_bundle_endpoints(&resp.body, &entry_origin, &entry_host) {
             if let Some((origin_opt, clean_path)) =
                 normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
             {
                 if let Some(origin) = origin_opt {
                     api_origins.insert(origin);
+                }
+                if matches!(
+                    cand.call_site.as_str(),
+                    "string_literal" | "template_literal" | "absolute_url" | "api_origin_url"
+                ) && ast_resolved_paths.contains(&clean_path)
+                {
+                    continue;
                 }
                 record_candidate(
                     &mut endpoint_map,
@@ -858,9 +878,10 @@ fn normalize_and_filter_api_candidate(
         return None;
     }
 
-    // Reject obvious static asset / bundler / source-map / icon directories.
+    // Reject obvious static asset / bundler / source-map / icon directories and Next.js internal keys.
     if lower.starts_with("/_app/")
         || lower.starts_with("/_next/static/")
+        || lower.starts_with("/_next/image")
         || lower.starts_with("/static/")
         || lower.starts_with("/assets/")
         || lower.starts_with("/public/")
@@ -870,6 +891,10 @@ fn normalize_and_filter_api_candidate(
         || lower.starts_with("/css/")
         || lower.starts_with("/js/")
         || lower.starts_with("/node_modules/")
+        || matches!(
+            lower.as_str(),
+            "/_next" | "/_head" | "/_error" | "/_document" | "/_app"
+        )
     {
         return None;
     }
@@ -1501,5 +1526,72 @@ const cross="https://api.acme.test/v1/status";
         )
         .unwrap_err();
         assert_eq!(cf_err.kind, ErrorKind::BotChallengeRequired);
+    }
+
+    #[test]
+    fn turbopack_indirect_helpers_baseurl_consts_and_preload_scripts_are_deterministic() {
+        let mut fetcher = MockWebFetcher::new();
+        // Include >12 scripts plus a <link rel="preload" as="script"> chunk to verify default max_bundles
+        // does not silently drop late-alphabetical Next.js/Turbopack application chunks.
+        let mut html = String::from("<html><head>");
+        for idx in 0..14 {
+            html.push_str(&format!(
+                r#"<script src="/_next/static/chunks/{idx:02}_vendor.js"></script>"#
+            ));
+            fetcher.insert_ok(
+                &format!("https://app.test/_next/static/chunks/{idx:02}_vendor.js"),
+                "application/javascript",
+                "console.log('vendor');",
+            );
+        }
+        html.push_str(
+            r#"<link rel="preload" as="script" href="/_next/static/chunks/zz_api_client.js"/></head><body></body></html>"#,
+        );
+        fetcher.insert_ok("https://app.test/", "text/html", &html);
+
+        let api_chunk = r#"
+            const API_BASE = "/api/v2";
+            const client = axios.create({ baseURL: "/api/v2" });
+            async function createExercise(t) { return await (0, o.postEndpoint)("/api/v2/exercises", t); }
+            async function updateExercise(t, e) { return await (0, o.patchEndpoint)(`/api/v2/exercises/${t}`, e); }
+            async function removeExercise(t) { return await (0, o.deleteEndpoint)(`/api/v2/exercises/${t}`); }
+            async function listEquipment() { return await (0, o.getCachedEndpoint)("/api/v2/equipment-types", "eq", 86400); }
+            async function getProfile() { return await fetch(`${API_BASE}/profile`); }
+            async function listLogs() { return await client.get("/logs"); }
+            const routerCache = new Map();
+            routerCache.get("/_head");
+            routerCache.get("/_next");
+        "#;
+        fetcher.insert_ok(
+            "https://app.test/_next/static/chunks/zz_api_client.js",
+            "application/javascript",
+            api_chunk,
+        );
+
+        let report = inspect_web_frontend_with(
+            "https://app.test/",
+            &WebFrontendOptions::default(),
+            &fetcher,
+        )
+        .unwrap();
+
+        let pairs: BTreeSet<(String, String)> = report
+            .endpoints
+            .iter()
+            .map(|e| (e.method.clone(), e.path.clone()))
+            .collect();
+
+        assert!(pairs.contains(&("POST".to_string(), "/api/v2/exercises".to_string())));
+        assert!(pairs.contains(&("PATCH".to_string(), "/api/v2/exercises/{t}".to_string())));
+        assert!(pairs.contains(&("DELETE".to_string(), "/api/v2/exercises/{t}".to_string())));
+        assert!(pairs.contains(&("GET".to_string(), "/api/v2/equipment-types".to_string())));
+        assert!(pairs.contains(&("GET".to_string(), "/api/v2/profile".to_string())));
+        assert!(pairs.contains(&("GET".to_string(), "/api/v2/logs".to_string())));
+
+        // AST-resolved write-only paths must NOT be polluted by phantom fallback `GET`s.
+        assert!(!pairs.contains(&("GET".to_string(), "/api/v2/exercises".to_string())));
+        assert!(!pairs.contains(&("GET".to_string(), "/api/v2/exercises/{t}".to_string())));
+        // Next.js internal framework keys must be filtered out.
+        assert!(!pairs.iter().any(|(_, p)| p == "/_head" || p == "/_next"));
     }
 }

@@ -5,9 +5,11 @@ use cli_anything_inspect::desktop::{
     synthesize_from_asar_bytes, synthesize_from_macos_app_zip_bytes,
 };
 use cli_anything_inspect::{
-    SynthesisBundle, WebFrontendOptions, classify_input, enforce_policy, synthesize_from_apk_bytes,
-    synthesize_from_dbus_xml, synthesize_from_graphql_sdl, synthesize_from_har,
-    synthesize_from_openapi, synthesize_from_sdef_xml, synthesize_from_web_url,
+    SynthesisBundle, WebFrontendOptions, classify_input, detect_native_binary_format,
+    enforce_policy, synthesize_from_apk_bytes, synthesize_from_dbus_xml,
+    synthesize_from_graphql_sdl, synthesize_from_har, synthesize_from_ipa_bytes,
+    synthesize_from_native_binary_bytes, synthesize_from_openapi, synthesize_from_sdef_xml,
+    synthesize_from_web_url,
 };
 use cli_anything_ir::{
     AuthFlow, PolicyMode, TargetKind, TargetSpec, WireBody, WireExchange,
@@ -144,7 +146,6 @@ pub fn synthesize_workspace_with_probe_get(
             .to_string()
     };
 
-    let lower_input = input_str.to_ascii_lowercase();
     let (bundle, resolved_format): (SynthesisBundle, &str) = match format {
         "live-web-url" => {
             let opts = WebFrontendOptions {
@@ -168,6 +169,18 @@ pub fn synthesize_workspace_with_probe_get(
                 "android-apk",
             )
         }
+        "ios-bundle" => {
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_ipa_bytes(cli_name, &source_name, &bytes, policy)?,
+                "ios-bundle",
+            )
+        }
         "electron-asar" => {
             let bytes = fs::read(input_path).map_err(|e| {
                 ToolError::new(
@@ -178,6 +191,18 @@ pub fn synthesize_workspace_with_probe_get(
             (
                 synthesize_from_asar_bytes(cli_name, &source_name, &bytes, policy)?,
                 "electron-asar",
+            )
+        }
+        "macos-app-zip" => {
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_macos_app_zip_bytes(cli_name, &source_name, &bytes, policy)?,
+                "macos-app-zip",
             )
         }
         "sdef-xml" => {
@@ -246,26 +271,43 @@ pub fn synthesize_workspace_with_probe_get(
                 "openapi-3",
             )
         }
-        "local-path" if lower_input.ends_with(".zip") => {
+        "local-path" => {
             let bytes = fs::read(input_path).map_err(|e| {
                 ToolError::new(
                     ErrorKind::NotFound,
                     format!("cannot read synthesis input '{}': {e}", input_path.display()),
                 )
             })?;
-            (
-                synthesize_from_macos_app_zip_bytes(cli_name, &source_name, &bytes, policy)?,
-                "macos-app-zip",
-            )
+            if let Some(native_fmt) = detect_native_binary_format(&bytes) {
+                enforce_policy("native-binary", policy)?;
+                let resolved = match native_fmt {
+                    "elf" => "native-elf",
+                    "pe" => "native-pe",
+                    "macho" => "native-macho",
+                    _ => "native-binary",
+                };
+                (
+                    synthesize_from_native_binary_bytes(cli_name, &source_name, &bytes, policy)?,
+                    resolved,
+                )
+            } else {
+                return Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "format '{format}' is not yet supported for workspace synthesis; supply a https:// URL, .har, OpenAPI .json, .graphql/.gql, .apk, .ipa, .asar, .sdef, D-Bus .xml, macOS .app.zip, or native ELF/PE/Mach-O binary"
+                    ),
+                )
+                .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a live https:// URL, HAR 1.2, OpenAPI 3.x JSON, GraphQL SDL, Android .apk, iOS .ipa, Electron .asar, macOS .sdef/.app.zip, D-Bus .xml, or native ELF/PE/Mach-O binary input"));
+            }
         }
         _ => {
             return Err(ToolError::new(
                 ErrorKind::Usage,
                 format!(
-                    "format '{format}' is not yet supported for workspace synthesis; supply a https:// URL, .har, OpenAPI .json, .graphql/.gql, .apk, .asar, .sdef, D-Bus .xml, or macOS .app.zip file"
+                    "format '{format}' is not yet supported for workspace synthesis; supply a https:// URL, .har, OpenAPI .json, .graphql/.gql, .apk, .ipa, .asar, .sdef, D-Bus .xml, macOS .app.zip, or native ELF/PE/Mach-O binary"
                 ),
             )
-            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a live https:// URL, HAR 1.2, OpenAPI 3.x JSON, GraphQL SDL, Android .apk, Electron .asar, macOS .sdef/.app.zip, or D-Bus .xml input"));
+            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a live https:// URL, HAR 1.2, OpenAPI 3.x JSON, GraphQL SDL, Android .apk, iOS .ipa, Electron .asar, macOS .sdef/.app.zip, D-Bus .xml, or native ELF/PE/Mach-O binary input"));
         }
     };
 
