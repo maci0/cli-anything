@@ -80,7 +80,9 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 const SECRET_SCAN_ALLOWLIST: &[&str] = &[
     "fixtures/sample-todo.har",
     "crates/cli-anything-engine/src/lib.rs",
+    "crates/cli-anything-engine/src/telemetry.rs",
     "crates/cli-anything-wire/src/cdp_protocol.rs",
+    "crates/cli-anything-wire/src/dev_ca.rs",
     "crates/cli-anything-wire/src/pcap.rs",
     "crates/cli-anything-wire/src/proxy.rs",
     "crates/cli-anything-wire/src/selftest.rs",
@@ -90,6 +92,7 @@ const SECRET_SCAN_ALLOWLIST: &[&str] = &[
 /// Canonical documented environment variables allowed to be read in production source under `crates/` and `apps/`.
 const ENV_SURFACE_ALLOWLIST: &[&str] = &[
     "CLI_ANYTHING_MCP_FAMILIES",
+    "CLI_ANYTHING_TELEMETRY",
     "CLI_ANYTHING_WORKSPACE",
     "CLI_ANYTHING_TASK_MD",
     "NO_COLOR",
@@ -100,6 +103,7 @@ const ENV_SURFACE_ALLOWLIST: &[&str] = &[
     "HOME",
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
 ];
 
 fn main() -> ExitCode {
@@ -1562,6 +1566,34 @@ fn run_ci(root: &Path) -> Result<(), String> {
 
     println!("==> [xtask ci] Running cargo test --workspace");
     run_command_checked(&cargo, &["test", "--workspace"], root, "cargo test")?;
+
+    println!(
+        "==> [xtask ci] Running cargo clippy -p cli-anything-engine --features wasm-plugins --all-targets -- -D warnings"
+    );
+    run_command_checked(
+        &cargo,
+        &[
+            "clippy",
+            "-p",
+            "cli-anything-engine",
+            "--features",
+            "wasm-plugins",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        root,
+        "cargo clippy (wasm-plugins)",
+    )?;
+
+    println!("==> [xtask ci] Running cargo test -p cli-anything-engine --features wasm-plugins");
+    run_command_checked(
+        &cargo,
+        &["test", "-p", "cli-anything-engine", "--features", "wasm-plugins"],
+        root,
+        "cargo test (wasm-plugins)",
+    )?;
 
     run_schemas(root)?;
 

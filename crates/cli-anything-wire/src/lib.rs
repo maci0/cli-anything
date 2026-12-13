@@ -10,11 +10,14 @@
 
 pub mod binary_codecs;
 pub mod cassette;
+pub mod cdp_live;
 pub mod cdp_protocol;
+pub mod dev_ca;
 pub mod diff;
 pub mod drift;
 pub mod har;
 pub mod http2;
+pub mod http3;
 pub mod pcap;
 pub mod proto;
 pub mod proxy;
@@ -27,7 +30,9 @@ pub mod stream;
 
 pub use binary_codecs::{decode_cbor, decode_msgpack, encode_cbor, encode_msgpack};
 pub use cassette::{CassetteCaseMeta, CassetteLockfile, load_cassette_jsonl, save_cassette_jsonl};
+pub use cdp_live::{CdpTarget, capture_cdp_websocket, discover_cdp_targets};
 pub use cdp_protocol::parse_cdp_events;
+pub use dev_ca::{DevCaBundle, LeafCertBundle, generate_dev_ca, sign_leaf_cert};
 pub use diff::{
     NormalizerConfig, WireDiffCategory, WireDiffFinding, WireDiffReport,
     detect_double_run_wildcards, diff_exchanges,
@@ -37,6 +42,12 @@ pub use har::{HarImportOptions, parse_har_1_2};
 pub use http2::{
     HTTP2_FRAME_SETTINGS, Http2Frame, Http2Settings, decode_http2_frame, decode_settings_frame,
     encode_http2_frame, encode_settings_frame, validate_pseudo_header_order,
+};
+pub use http3::{
+    HTTP3_FRAME_DATA, HTTP3_FRAME_HEADERS, HTTP3_FRAME_SETTINGS, Http3Frame, Http3Settings,
+    QUIC_VARINT_MAX, decode_http3_frame, decode_http3_settings, decode_qpack_headers,
+    decode_quic_varint, encode_http3_frame, encode_http3_settings, encode_qpack_headers,
+    encode_quic_varint,
 };
 pub use pcap::{build_synthetic_pcap_for_http, parse_pcap_bytes};
 pub use proto::{

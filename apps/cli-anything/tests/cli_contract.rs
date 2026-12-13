@@ -673,6 +673,53 @@ fn cdp_proxy_agent_refine_chaos_plugins_verify_and_registry_build() {
     ]);
     assert_stderr_error_envelope(&proxy_ro, "policy_denied", 10);
 
+    // 8. Capture browser --read-only guard
+    let browser_ws = tmp.join("browser-ws");
+    let browser_ro = run_cli(&[
+        "--read-only",
+        "capture",
+        "browser",
+        "ws://127.0.0.1:9222/devtools/page/test",
+        "--name",
+        "browser-cli",
+        "--out",
+        browser_ws.to_str().unwrap(),
+    ]);
+    assert_stderr_error_envelope(&browser_ro, "policy_denied", 10);
+
+    // 9. Capture dev-ca + --read-only guard
+    let dev_ca_ws = tmp.join("dev-ca-ws");
+    let dev_ca_ro = run_cli(&[
+        "--read-only",
+        "capture",
+        "dev-ca",
+        dev_ca_ws.to_str().unwrap(),
+    ]);
+    assert_stderr_error_envelope(&dev_ca_ro, "policy_denied", 10);
+    assert!(!dev_ca_ws.join("state/dev-ca.crt").exists());
+
+    let dev_ca_ok = run_cli(&[
+        "capture",
+        "dev-ca",
+        dev_ca_ws.to_str().unwrap(),
+        "--common-name",
+        "cli-anything Test Dev CA",
+    ]);
+    assert_eq!(
+        dev_ca_ok.status.code(),
+        Some(0),
+        "capture dev-ca stderr: {}",
+        String::from_utf8_lossy(&dev_ca_ok.stderr)
+    );
+    let dev_ca_val = parse_stdout_json(&dev_ca_ok);
+    assert_eq!(dev_ca_val["common_name"], "cli-anything Test Dev CA");
+    let cert_path = PathBuf::from(dev_ca_val["cert_path"].as_str().unwrap());
+    let key_path = PathBuf::from(dev_ca_val["key_path"].as_str().unwrap());
+    assert!(cert_path.is_file(), "expected dev-ca.crt at {}", cert_path.display());
+    assert!(key_path.is_file(), "expected dev-ca.key at {}", key_path.display());
+    let cert_pem = fs::read_to_string(&cert_path).unwrap();
+    assert!(cert_pem.contains("BEGIN CERTIFICATE"));
+
     let _ = fs::remove_dir_all(&tmp);
 }
 

@@ -420,6 +420,32 @@ enum CaptureAction {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Attach to a live Chrome DevTools Protocol (CDP) WebSocket URL and capture traffic into a scrubbed workspace
+    Browser {
+        /// Live CDP WebSocket URL (e.g. ws://127.0.0.1:9222/devtools/page/...)
+        ws_url: String,
+        /// Generated CLI binary name
+        #[arg(long)]
+        name: String,
+        /// Output workspace directory
+        #[arg(long)]
+        out: PathBuf,
+        /// Maximum CDP events to capture before closing
+        #[arg(long, default_value_t = 50)]
+        max_events: usize,
+        /// Maximum capture timeout in milliseconds
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+    },
+    /// Generate a local development CA certificate and 0o600 private key in a workspace
+    #[command(name = "dev-ca")]
+    DevCa {
+        /// Workspace directory where state/dev-ca.crt and state/dev-ca.key will be written
+        ws_dir: PathBuf,
+        /// Common Name (CN) for the generated development CA certificate
+        #[arg(long, default_value = "cli-anything Dev CA")]
+        common_name: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -935,6 +961,41 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
                     &out,
                 )?;
                 write_rendered(&mut stdout, &result, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            CaptureAction::Browser {
+                ws_url,
+                name,
+                out,
+                max_events,
+                timeout_ms,
+            } => {
+                enforce_not_read_only(cli.read_only, "capture browser")?;
+                let result = cli_anything_engine::capture_browser_cdp_session(
+                    &ws_url,
+                    max_events,
+                    timeout_ms,
+                    &name,
+                    &out,
+                )?;
+                write_rendered(&mut stdout, &result, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            CaptureAction::DevCa {
+                ws_dir,
+                common_name,
+            } => {
+                enforce_not_read_only(cli.read_only, "capture dev-ca")?;
+                let cert_path =
+                    cli_anything_engine::generate_workspace_dev_ca(&ws_dir, &common_name)?;
+                let key_path = ws_dir.join("state/dev-ca.key");
+                let payload = serde_json::json!({
+                    "workspace_dir": ws_dir,
+                    "common_name": common_name,
+                    "cert_path": cert_path,
+                    "key_path": key_path,
+                });
+                write_rendered(&mut stdout, &payload, resolved, ansi)?;
                 Ok(ExitCode::SUCCESS)
             }
         },

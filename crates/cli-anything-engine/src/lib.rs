@@ -13,7 +13,9 @@ pub mod safefile;
 pub mod scorer;
 pub mod setup;
 pub mod skill_eval;
+pub mod telemetry;
 pub mod tools;
+pub mod wasm_host;
 pub mod workspace;
 
 pub use cli_anything_codegen::{DistArtifacts, GeneratedArtifacts, SkillBudget, SkillLintReport};
@@ -41,10 +43,15 @@ pub use safefile::{
 pub use scorer::{BinaryScorecard, RuntimeProbeResult, score_binary};
 pub use setup::{SetupAction, SetupReport, setup_agent_skill};
 pub use skill_eval::{SkillEvalCaseResult, SkillEvalReport, run_workspace_skill_eval};
+pub use telemetry::{
+    DEFAULT_SERVICE_NAME, MetricSample, TELEMETRY_ENV_VAR, TelemetryCollector, TelemetryConfig,
+};
 pub use tools::{ToolMeta, all_tools, find_tool, tools_for_families};
+pub use wasm_host::{WasmExecConfig, WasmExecResult, execute_wasm_i32_fn};
 pub use workspace::{
-    ObligationItem, ObligationsReport, SynthesizeResult, WorkspaceConfig, capture_proxy_session,
-    generate_for_workspace, import_cdp_log_to_workspace, import_pcap_to_workspace,
+    ObligationItem, ObligationsReport, SynthesizeResult, WorkspaceConfig,
+    capture_browser_cdp_session, capture_proxy_session, generate_for_workspace,
+    generate_workspace_dev_ca, import_cdp_log_to_workspace, import_pcap_to_workspace,
     synthesize_workspace, workspace_obligations,
 };
 
@@ -1112,5 +1119,46 @@ mod tests {
         assert_eq!(parsed["entries"][1]["name"], "zeta-cli");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_workspace_dev_ca_writes_cert_and_0600_key() {
+        let ws = temp_ws("dev_ca");
+        let cert_path = generate_workspace_dev_ca(&ws, "cli-anything-local-dev").unwrap();
+        assert_eq!(cert_path, ws.join("state/dev-ca.crt"));
+        assert!(cert_path.is_file());
+
+        let key_path = ws.join("state/dev-ca.key");
+        assert!(key_path.is_file());
+
+        let cert_pem = fs::read_to_string(&cert_path).unwrap();
+        let key_pem = fs::read_to_string(&key_path).unwrap();
+        assert!(cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(key_pem.contains("BEGIN PRIVATE KEY"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(key_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn capture_browser_cdp_session_rejects_invalid_name_and_scheme() {
+        let ws = temp_ws("cdp_live_err");
+        let bad_name =
+            capture_browser_cdp_session("ws://127.0.0.1:9222/devtools/page/1", 5, 100, "../bad", &ws)
+                .unwrap_err();
+        assert_eq!(bad_name.kind, ErrorKind::Usage);
+
+        let bad_scheme =
+            capture_browser_cdp_session("http://127.0.0.1:9222/json", 5, 100, "good-cli", &ws)
+                .unwrap_err();
+        assert_eq!(bad_scheme.kind, ErrorKind::Usage);
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

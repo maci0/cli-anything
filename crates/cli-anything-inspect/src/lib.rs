@@ -7,6 +7,8 @@ pub mod cdp;
 pub mod desktop;
 pub mod fuse;
 pub mod graphql;
+pub mod ipc_pipes;
+pub mod js_ast;
 pub mod mobile;
 pub mod taint;
 
@@ -17,6 +19,11 @@ pub use desktop::{
 };
 pub use fuse::{FusionConflict, FusionResult, fuse_specs};
 pub use graphql::{parse_apq_manifest, synthesize_from_graphql_sdl};
+pub use ipc_pipes::{
+    DiscoveredDevice, NamedPipeSpec, list_adb_devices, list_ios_simulators, normalize_ipc_endpoint,
+    parse_adb_devices_output, parse_ios_simulators_json,
+};
+pub use js_ast::{JsEndpointCandidate, extract_js_ast_endpoints};
 pub use mobile::{
     AndroidApkReport, DeviceCapturePlan, IosBundleReport, inspect_android_apk_bytes,
     inspect_ios_ipa_bytes, parse_bplist00_strings, plan_adb_debug_capture,
@@ -81,7 +88,12 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Desktop, "dbus-xml")
     } else if lower.ends_with(".graphql") || lower.ends_with(".gql") {
         (TargetKind::Spec, "graphql-sdl")
-    } else if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".ts") {
+    } else if lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".jsx")
+    {
         (TargetKind::Web, "js-bundle")
     } else if lower.ends_with(".json") || lower.ends_with(".yaml") || lower.ends_with(".yml") {
         (TargetKind::Spec, "openapi-or-json")
@@ -296,7 +308,12 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             })
         }
         "js-bundle" => {
-            let routes = extract_js_routes(&raw);
+            let mut routes: BTreeSet<String> = extract_js_routes(&raw).into_iter().collect();
+            if let Ok(ast_endpoints) = extract_js_ast_endpoints(&raw, &path_str) {
+                for ep in ast_endpoints {
+                    routes.insert(ep.path);
+                }
+            }
             Ok(InspectionSummary {
                 input: path_str,
                 detected_kind: kind,
@@ -587,10 +604,18 @@ pub fn synthesize_from_openapi(
     })
 }
 
-/// Pure-Rust static JS/TS route scanner extracting candidate `fetch`/`axios`/API paths,
-/// JS template literals with `${expr}` interpolation, and tRPC router procedure calls.
+/// Pure-Rust static JS/TS route scanner extracting candidate `fetch`/`axios`/`ky`/API paths,
+/// JS template literals with `${expr}` interpolation, and tRPC router procedure calls via `oxc_parser` AST
+/// plus regex fallback for partial snippets.
 pub fn extract_js_routes(source: &str) -> Vec<String> {
     let mut routes = BTreeSet::new();
+
+    // 0. Real oxc_parser AST extraction across JS/TS/JSX/TSX call sites.
+    if let Ok(ast_endpoints) = extract_js_ast_endpoints(source, "bundle.tsx") {
+        for ep in ast_endpoints {
+            routes.insert(ep.path);
+        }
+    }
 
     // 1. Standard single- and double-quoted API paths.
     if let Ok(re) = Regex::new(r#"["'](/(?:api|v[0-9]+)/[A-Za-z0-9_./{}:-]+)["']"#) {
@@ -2043,4 +2068,191 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn oxc_ast_extracts_fetch_axios_ky_template_literals_and_trpc_from_tsx() {
+        let tsx = r#"
+            import React from "react";
+
+            interface Props {
+                id: string;
+                orderId: number;
+            }
+
+            export async function loadAll(id: string, orderId: number): Promise<void> {
+                await fetch("/api/todos", { method: "POST", body: "{}" });
+                await fetch(`/api/v1/users/${id}`);
+                await axios.post("/api/orders", { total: 42 });
+                await axios.delete(`/api/orders/${orderId}`);
+                await ky.get("/api/health");
+                await ky.patch(`/api/items/${id}?draft=false`);
+                await trpc.todos.list.query();
+                await trpc.todos.create.mutate({ title: "ship" });
+            }
+
+            export const TodoButton = ({ id }: Props) => (
+                <button onClick={() => fetch(`/api/v1/todos/${id}/archive`, { method: "PUT" })}>
+                    Archive
+                </button>
+            );
+        "#;
+
+        let endpoints = extract_js_ast_endpoints(tsx, "TodoButton.tsx").unwrap();
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "POST".to_string(),
+            path: "/api/todos".to_string(),
+            call_site: "fetch".to_string(),
+        }));
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "GET".to_string(),
+            path: "/api/v1/users/{id}".to_string(),
+            call_site: "fetch".to_string(),
+        }));
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "POST".to_string(),
+            path: "/api/orders".to_string(),
+            call_site: "axios.post".to_string(),
+        }));
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "DELETE".to_string(),
+            path: "/api/orders/{orderId}".to_string(),
+            call_site: "axios.delete".to_string(),
+        }));
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "GET".to_string(),
+            path: "/api/health".to_string(),
+            call_site: "ky.get".to_string(),
+        }));
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "PATCH".to_string(),
+            path: "/api/items/{id}".to_string(),
+            call_site: "ky.patch".to_string(),
+        }));
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "GET".to_string(),
+            path: "/trpc/todos.list".to_string(),
+            call_site: "trpc.todos.list.query".to_string(),
+        }));
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "POST".to_string(),
+            path: "/trpc/todos.create".to_string(),
+            call_site: "trpc.todos.create.mutate".to_string(),
+        }));
+        assert!(endpoints.contains(&JsEndpointCandidate {
+            method: "PUT".to_string(),
+            path: "/api/v1/todos/{id}/archive".to_string(),
+            call_site: "fetch".to_string(),
+        }));
+    }
+
+    #[test]
+    fn inspect_path_supports_tsx_with_policy_enforcement() {
+        let dir = std::env::temp_dir().join(format!(
+            "cli-anything-tsx-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tsx_path = dir.join("app.tsx");
+        std::fs::write(
+            &tsx_path,
+            r#"export const App = () => <div onClick={() => ky.post("/api/ping")} />;"#,
+        )
+        .unwrap();
+
+        let denied = inspect_path(&tsx_path, PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(denied.kind, ErrorKind::PolicyDenied);
+
+        let summary = inspect_path(&tsx_path, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(summary.format, "js-bundle");
+        assert!(summary.discovered_endpoints >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_pipes_enforces_clean_room_and_parses_device_outputs() {
+        let adb_denied = list_adb_devices(PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(adb_denied.kind, ErrorKind::PolicyDenied);
+
+        let ios_denied = list_ios_simulators(PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(ios_denied.kind, ErrorKind::PolicyDenied);
+
+        // In environments without adb/xcrun installed, AuthorizedDeep returns clean NotFound.
+        if let Err(err) = list_adb_devices(PolicyMode::AuthorizedDeep) {
+            assert_eq!(err.kind, ErrorKind::NotFound);
+        }
+        if let Err(err) = list_ios_simulators(PolicyMode::AuthorizedDeep) {
+            assert_eq!(err.kind, ErrorKind::NotFound);
+        }
+
+        let adb_stdout = "\
+* daemon not running; starting now at tcp:5037
+* daemon started successfully
+List of devices attached
+emulator-5554\tdevice
+0123456789ABCDEF\tunauthorized
+";
+        let android_devices = parse_adb_devices_output(adb_stdout);
+        assert_eq!(
+            android_devices,
+            vec![
+                DiscoveredDevice {
+                    id: "emulator-5554".to_string(),
+                    state: "device".to_string(),
+                    platform: "android".to_string(),
+                },
+                DiscoveredDevice {
+                    id: "0123456789ABCDEF".to_string(),
+                    state: "unauthorized".to_string(),
+                    platform: "android".to_string(),
+                },
+            ]
+        );
+
+        let simctl_json = r#"{
+            "devices": {
+                "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+                    { "udid": "1111-2222-3333", "name": "iPhone 16", "state": "Booted" },
+                    { "udid": "4444-5555-6666", "name": "iPad Pro", "state": "Shutdown" }
+                ]
+            }
+        }"#;
+        let ios_devices = parse_ios_simulators_json(simctl_json).unwrap();
+        assert_eq!(
+            ios_devices,
+            vec![
+                DiscoveredDevice {
+                    id: "1111-2222-3333".to_string(),
+                    state: "Booted".to_string(),
+                    platform: "ios".to_string(),
+                },
+                DiscoveredDevice {
+                    id: "4444-5555-6666".to_string(),
+                    state: "Shutdown".to_string(),
+                    platform: "ios".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_ipc_endpoint_handles_windows_unix_and_rejects_traversal() {
+        let win = normalize_ipc_endpoint("cli-anything-daemon", true).unwrap();
+        assert_eq!(win.path, r"\\.\pipe\cli-anything-daemon");
+        assert_eq!(win.platform, "windows");
+        assert!(!win.framing.is_empty());
+
+        let unix = normalize_ipc_endpoint("cli-anything-daemon", false).unwrap();
+        assert!(unix.path.ends_with("/cli-anything-daemon.sock"));
+        assert_eq!(unix.platform, "unix");
+        assert!(!unix.framing.is_empty());
+
+        for bad in ["../escape", "..\\escape", "dir/name", "dir\\name", "", "bad name"] {
+            let err_win = normalize_ipc_endpoint(bad, true).unwrap_err();
+            assert_eq!(err_win.kind, ErrorKind::Usage, "expected Usage for '{bad}' on Windows");
+            let err_unix = normalize_ipc_endpoint(bad, false).unwrap_err();
+            assert_eq!(err_unix.kind, ErrorKind::Usage, "expected Usage for '{bad}' on Unix");
+        }
+    }
 }
+

@@ -46,6 +46,8 @@ pub fn own_clispec() -> CliSpecDocument {
             capture_pcap_command(),
             capture_cdp_command(),
             capture_proxy_command(),
+            capture_browser_command(),
+            capture_dev_ca_command(),
             selftest_command(),
             mcp_command(),
             completions_command(),
@@ -1319,6 +1321,102 @@ fn capture_proxy_command() -> CommandSpec {
     )
 }
 
+fn capture_browser_command() -> CommandSpec {
+    data_cmd(
+        "capture browser",
+        "Attach to a live Chrome DevTools Protocol (CDP) WebSocket URL and capture traffic into a scrubbed workspace",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "ws_url",
+                None,
+                "string",
+                true,
+                None,
+                "Live CDP WebSocket URL (e.g. ws://127.0.0.1:9222/devtools/page/...)",
+            ),
+            arg(
+                "--name",
+                None,
+                "string",
+                true,
+                None,
+                "Generated CLI binary name",
+            ),
+            arg(
+                "--out",
+                None,
+                "string",
+                true,
+                None,
+                "Output workspace directory",
+            ),
+            arg(
+                "--max-events",
+                None,
+                "integer",
+                false,
+                Some(serde_json::json!(50)),
+                "Maximum CDP events to capture before closing",
+            ),
+            arg(
+                "--timeout-ms",
+                None,
+                "integer",
+                false,
+                Some(serde_json::json!(5000)),
+                "Maximum capture timeout in milliseconds",
+            ),
+        ],
+        vec![
+            scalar_field("workspace_dir", FieldType::String),
+            scalar_field("cli_name", FieldType::String),
+            scalar_field("endpoints", FieldType::Integer),
+            scalar_field("cassettes_written", FieldType::Integer),
+            scalar_field("redactions", FieldType::Integer),
+            scalar_field("evidence_count", FieldType::Integer),
+            scalar_field("unknowns", FieldType::Integer),
+            scalar_field("clispec_score", FieldType::Integer),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "network", "conflict", "internal"],
+    )
+}
+
+fn capture_dev_ca_command() -> CommandSpec {
+    data_cmd(
+        "capture dev-ca",
+        "Generate a local development CA certificate and 0o600 private key in a workspace",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "ws_dir",
+                None,
+                "string",
+                true,
+                None,
+                "Workspace directory where state/dev-ca.crt and state/dev-ca.key will be written",
+            ),
+            arg(
+                "--common-name",
+                None,
+                "string",
+                false,
+                Some(serde_json::json!("cli-anything Dev CA")),
+                "Common Name (CN) for the generated development CA certificate",
+            ),
+        ],
+        vec![
+            scalar_field("workspace_dir", FieldType::String),
+            scalar_field("common_name", FieldType::String),
+            scalar_field("cert_path", FieldType::String),
+            scalar_field("key_path", FieldType::String),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "internal"],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn own_clispec_declares_all_thirty_one_subcommands() {
+    fn own_clispec_declares_all_thirty_three_subcommands() {
         let doc = own_clispec();
         let expected = [
             "schema",
@@ -1365,6 +1463,8 @@ mod tests {
             "capture pcap",
             "capture cdp",
             "capture proxy",
+            "capture browser",
+            "capture dev-ca",
             "selftest",
             "mcp",
             "completions",

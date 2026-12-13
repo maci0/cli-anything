@@ -33,6 +33,11 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 flate2 = "1"
+oxc_allocator = "0.61"
+oxc_ast = "0.61"
+oxc_parser = "0.61"
+oxc_span = "0.61"
+rcgen = "0.13"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
@@ -40,6 +45,7 @@ sha2 = "0.10"
 thiserror = "2"
 toml = "0.8"
 url = "2"
+wasmi = "0.40"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -37,6 +37,13 @@ const ALL_TOOLS: &[ToolMeta] = &[
         requires_deep: false,
     },
     ToolMeta {
+        id: "capture_browser",
+        family: "capture",
+        description: "Attach to a live Chrome DevTools Protocol (CDP) WebSocket URL, capture traffic, and synthesize a scrubbed .cli-anything workspace",
+        effects: Effects::Idempotent,
+        requires_deep: false,
+    },
+    ToolMeta {
         id: "replay",
         family: "wire",
         description: "Replay workspace cassettes over local TCP and verify wire-level request/response parity",
@@ -174,6 +181,13 @@ const ALL_TOOLS: &[ToolMeta] = &[
         family: "workspace",
         description: "Install a generated agent SKILL.md and references into cross-agent client directories",
         effects: Effects::Idempotent,
+        requires_deep: false,
+    },
+    ToolMeta {
+        id: "telemetry_export",
+        family: "workspace",
+        description: "Export opt-in Prometheus or OTLP/HTTP JSON telemetry snapshot (zero telemetry by default)",
+        effects: Effects::ReadOnly,
         requires_deep: false,
     },
     ToolMeta {

@@ -5,13 +5,14 @@
 //! and `cli-anything-evidence` context-budget protection.
 
 use cli_anything_engine::{
-    add_workspace_rule, all_tools, build_registry_index, diff_cassette_files, doctor_report,
-    find_tool, generate_for_workspace, generate_workspace_dist, import_cdp_log_to_workspace,
-    inspect_target, lint_skill_file, list_workspace_plugins, list_workspace_rules,
-    refine_with_agent, refine_workspace, replay_workspace_cassettes, replay_workspace_chaos,
-    run_full_selftest, run_workspace_drift, run_workspace_gate, run_workspace_shadow,
-    run_workspace_skill_eval, score_binary, score_clispec_file, setup_agent_skill,
-    synthesize_workspace, tools_for_families, verify_workspace_plugins, workspace_obligations,
+    TelemetryCollector, add_workspace_rule, all_tools, build_registry_index,
+    capture_browser_cdp_session, diff_cassette_files, doctor_report, find_tool,
+    generate_for_workspace, generate_workspace_dist, import_cdp_log_to_workspace, inspect_target,
+    lint_skill_file, list_workspace_plugins, list_workspace_rules, refine_with_agent,
+    refine_workspace, replay_workspace_cassettes, replay_workspace_chaos, run_full_selftest,
+    run_workspace_drift, run_workspace_gate, run_workspace_shadow, run_workspace_skill_eval,
+    score_binary, score_clispec_file, setup_agent_skill, synthesize_workspace, tools_for_families,
+    verify_workspace_plugins, workspace_obligations,
 };
 use cli_anything_evidence::{
     BudgetedResult, Confidence, DEFAULT_RESULT_BUDGET_BYTES, DeliveryDetail, ErrorKind,
@@ -383,6 +384,51 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
                 Path::new(out_dir),
             )?)
         }
+        "capture_browser" => {
+            let ws_url = required_str(args, &["ws_url", "url"])?;
+            let cli_name = required_str(args, &["cli_name", "name"])?;
+            let out_dir = required_str(args, &["out_dir", "out", "workspace", "ws_dir"])?;
+            let max_events = args
+                .get("max_events")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(50);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000);
+            serialize_result(capture_browser_cdp_session(
+                ws_url,
+                max_events,
+                timeout_ms,
+                cli_name,
+                Path::new(out_dir),
+            )?)
+        }
+        "telemetry_export" => {
+            let format = optional_str(args, &["format"]).unwrap_or("otlp");
+            let collector = TelemetryCollector::from_env();
+            if format.eq_ignore_ascii_case("prometheus") || format.eq_ignore_ascii_case("prom") {
+                Ok(json!({
+                    "enabled": collector.is_enabled(),
+                    "format": "prometheus",
+                    "content": collector.export_prometheus()
+                }))
+            } else if format.eq_ignore_ascii_case("otlp") || format.eq_ignore_ascii_case("json") {
+                Ok(json!({
+                    "enabled": collector.is_enabled(),
+                    "format": "otlp",
+                    "otlp": collector.export_otlp_json()
+                }))
+            } else {
+                Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "unsupported telemetry format '{format}'; expected 'otlp' or 'prometheus'"
+                    ),
+                ))
+            }
+        }
         "refine_agent" => {
             let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
             let agent_cmd = required_str(args, &["agent_cmd", "cmd", "command"])?;
@@ -594,6 +640,23 @@ fn tool_input_schema(id: &str) -> Value {
                 "cdp_path": { "type": "string", "description": "Path to CDP NDJSON capture log" },
                 "cli_name": { "type": "string", "description": "Target CLI binary name" },
                 "out_dir": { "type": "string", "description": "Destination .cli-anything workspace directory" }
+            }
+        }),
+        "capture_browser" => json!({
+            "type": "object",
+            "required": ["ws_url", "cli_name", "out_dir"],
+            "properties": {
+                "ws_url": { "type": "string", "description": "Live Chrome DevTools Protocol WebSocket URL (ws://...)" },
+                "cli_name": { "type": "string", "description": "Target CLI binary name" },
+                "out_dir": { "type": "string", "description": "Destination .cli-anything workspace directory" },
+                "max_events": { "type": "integer", "minimum": 1, "default": 50 },
+                "timeout_ms": { "type": "integer", "minimum": 1, "default": 5000 }
+            }
+        }),
+        "telemetry_export" => json!({
+            "type": "object",
+            "properties": {
+                "format": { "type": "string", "enum": ["otlp", "prometheus"], "default": "otlp" }
             }
         }),
         "refine_agent" => json!({
@@ -1281,6 +1344,69 @@ mod tests {
             json!(["acme-todo", "cdp-tasks"])
         );
         assert!(reg_out.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_telemetry_export_and_capture_browser_dispatch_cleanly() {
+        let dir = temp_dir("telemetry_browser_mcp");
+
+        // 1. telemetry_export (default OTLP, zero telemetry by default)
+        let otlp_req = json!({
+            "jsonrpc": "2.0", "id": 50, "method": "tools/call",
+            "params": { "name": "telemetry_export", "arguments": {} }
+        });
+        let otlp_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&otlp_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(otlp_resp["result"]["isError"], false);
+        assert_eq!(otlp_resp["result"]["structuredContent"]["format"], "otlp");
+        assert_eq!(
+            otlp_resp["result"]["structuredContent"]["otlp"]["resourceMetrics"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 2. telemetry_export (prometheus)
+        let prom_req = json!({
+            "jsonrpc": "2.0", "id": 51, "method": "tools/call",
+            "params": { "name": "telemetry_export", "arguments": { "format": "prometheus" } }
+        });
+        let prom_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&prom_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(prom_resp["result"]["isError"], false);
+        assert_eq!(
+            prom_resp["result"]["structuredContent"]["format"],
+            "prometheus"
+        );
+        assert_eq!(prom_resp["result"]["structuredContent"]["content"], "");
+
+        // 3. capture_browser rejects non-ws scheme with structured usage error
+        let browser_req = json!({
+            "jsonrpc": "2.0", "id": 52, "method": "tools/call",
+            "params": {
+                "name": "capture_browser",
+                "arguments": {
+                    "ws_url": "http://127.0.0.1:9222/json",
+                    "cli_name": "browser-cli",
+                    "out_dir": dir.join("browser-ws").to_string_lossy(),
+                    "max_events": 10,
+                    "timeout_ms": 200
+                }
+            }
+        });
+        let browser_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&browser_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(browser_resp["result"]["isError"], true);
+        assert_eq!(
+            browser_resp["result"]["structuredContent"]["error"]["kind"],
+            "usage"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

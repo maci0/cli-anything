@@ -9,8 +9,8 @@ use cli_anything_ir::{
     compile_target_to_clispec, validate_clispec,
 };
 use cli_anything_wire::{
-    CaptureProxy, CassetteCaseMeta, CassetteLockfile, Redactor, parse_cdp_events, parse_pcap_bytes,
-    scan_for_unredacted_secrets,
+    CaptureProxy, CassetteCaseMeta, CassetteLockfile, Redactor, capture_cdp_websocket,
+    generate_dev_ca, parse_cdp_events, parse_pcap_bytes, scan_for_unredacted_secrets,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -253,6 +253,60 @@ pub fn import_cdp_log_to_workspace(
         source_name,
         "cdp-ndjson",
     )
+}
+
+/// Connects to a live Chrome DevTools Protocol (CDP) WebSocket URL via
+/// [`cli_anything_wire::capture_cdp_websocket`], scrubs all secrets in memory,
+/// synthesizes a canonical `TargetSpec` + `clispec` v0.3, and persists a complete
+/// `.cli-anything` workspace.
+pub fn capture_browser_cdp_session(
+    ws_url: &str,
+    max_events: usize,
+    timeout_ms: u64,
+    cli_name: &str,
+    out_dir: &Path,
+) -> Result<SynthesizeResult, ToolError> {
+    validate_cli_name(cli_name)?;
+
+    let mut exchanges = capture_cdp_websocket(ws_url, max_events, timeout_ms)?;
+    if exchanges.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("no HTTP/WebSocket exchanges captured from live CDP WebSocket '{ws_url}'"),
+        ));
+    }
+
+    let mut redactor = Redactor::new();
+    for ex in &mut exchanges {
+        redactor.scrub_exchange(ex);
+    }
+
+    let synthetic_har = exchanges_to_har_json(&exchanges)?;
+    let mut bundle =
+        synthesize_from_har(cli_name, "cdp-live", &synthetic_har, PolicyMode::CleanRoom)?;
+    bundle.scrubbed_exchanges = exchanges;
+
+    persist_workspace_bundle(
+        bundle,
+        cli_name,
+        out_dir,
+        PolicyMode::CleanRoom,
+        "cdp-live".to_string(),
+        "cdp-live",
+    )
+}
+
+/// Generates a local development Certificate Authority via [`cli_anything_wire::generate_dev_ca`]
+/// and persists `state/dev-ca.crt` and `0o600` `state/dev-ca.key` atomically under `ws_dir`.
+///
+/// Returns the path to `state/dev-ca.crt`.
+pub fn generate_workspace_dev_ca(ws_dir: &Path, common_name: &str) -> Result<PathBuf, ToolError> {
+    let ca = generate_dev_ca(common_name)?;
+    let cert_path = ws_dir.join("state/dev-ca.crt");
+    let key_path = ws_dir.join("state/dev-ca.key");
+    atomic_write_checked(&cert_path, ca.ca_cert_pem.as_bytes(), false)?;
+    atomic_write_checked(&key_path, ca.ca_key_pem.as_bytes(), true)?;
+    Ok(cert_path)
 }
 
 /// Default bounded timeout for [`capture_proxy_session`] while waiting for proxied traffic.
