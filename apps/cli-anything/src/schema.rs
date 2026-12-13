@@ -224,14 +224,21 @@ fn inspect_command() -> CommandSpec {
             ),
         ],
         None,
-        &["usage", "not_found", "policy_denied", "internal"],
+        &[
+            "usage",
+            "not_found",
+            "policy_denied",
+            "bot_challenge_required",
+            "network",
+            "internal",
+        ],
     )
 }
 
 fn synthesize_command() -> CommandSpec {
     data_cmd(
         "synthesize",
-        "Scrub capture/spec into redacted cassettes, evidence ledger, TargetSpec IR, and clispec workspace",
+        "Scrub capture/spec or live web URL into redacted cassettes, evidence ledger, TargetSpec IR, and clispec workspace",
         Effects::Idempotent,
         vec![
             arg(
@@ -240,7 +247,7 @@ fn synthesize_command() -> CommandSpec {
                 "string",
                 true,
                 None,
-                "Input HAR 1.2 capture or OpenAPI JSON specification",
+                "Input HAR 1.2 capture, OpenAPI JSON specification, or live http(s):// web URL",
             ),
             arg(
                 "--name",
@@ -266,6 +273,14 @@ fn synthesize_command() -> CommandSpec {
                 Some(serde_json::json!("clean-room")),
                 "Inspection policy mode: clean-room or authorized-deep",
             ),
+            arg(
+                "--probe-get",
+                None,
+                "boolean",
+                false,
+                Some(serde_json::json!(false)),
+                "Safely probe up to 6 parameter-free GET endpoints on live web URLs to infer JSON schemas and cassettes",
+            ),
         ],
         vec![
             scalar_field("workspace_dir", FieldType::String),
@@ -278,7 +293,15 @@ fn synthesize_command() -> CommandSpec {
             scalar_field("clispec_score", FieldType::Integer),
         ],
         None,
-        &["usage", "not_found", "policy_denied", "conflict", "internal"],
+        &[
+            "usage",
+            "not_found",
+            "policy_denied",
+            "bot_challenge_required",
+            "network",
+            "conflict",
+            "internal",
+        ],
     )
 }
 

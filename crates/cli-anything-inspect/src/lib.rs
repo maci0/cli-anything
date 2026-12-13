@@ -11,6 +11,7 @@ pub mod ipc_pipes;
 pub mod js_ast;
 pub mod mobile;
 pub mod taint;
+pub mod web_frontend;
 
 pub use cdp::{HydrationExtraction, extract_web_hydration};
 pub use desktop::{
@@ -30,6 +31,11 @@ pub use mobile::{
     plan_adb_debug_capture, plan_ios_simctl_capture, synthesize_from_apk_bytes,
 };
 pub use taint::{TaintEdge, analyze_dataflow_taint};
+pub use web_frontend::{
+    CurlWebFetcher, WebFetcher, WebFrontendOptions, WebFrontendReport, WebResponse,
+    extract_script_urls, inspect_web_frontend, inspect_web_frontend_with, synthesize_from_web_url,
+    synthesize_from_web_url_with,
+};
 
 use cli_anything_evidence::{
     Confidence, CoverageSummary, ErrorKind, EvidenceLedger, EvidenceRecord, ResidualUnknown,
@@ -74,7 +80,9 @@ pub struct SynthesisBundle {
 /// Classifies a target path or URL and identifies the appropriate inspection adapter.
 pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
     let lower = input.to_ascii_lowercase();
-    if lower.ends_with(".har") {
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        (TargetKind::Web, "live-web-url")
+    } else if lower.ends_with(".har") {
         (TargetKind::Web, "har-1.2")
     } else if lower.ends_with(".apk") {
         (TargetKind::Android, "android-apk")
@@ -99,8 +107,6 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Web, "web-html")
     } else if lower.ends_with(".json") || lower.ends_with(".yaml") || lower.ends_with(".yml") {
         (TargetKind::Spec, "openapi-or-json")
-    } else if lower.starts_with("http://") || lower.starts_with("https://") {
-        (TargetKind::Web, "live-web-url")
     } else {
         (TargetKind::Desktop, "local-path")
     }
@@ -121,14 +127,37 @@ pub fn enforce_policy(format: &str, policy: PolicyMode) -> Result<(), ToolError>
     Ok(())
 }
 
-/// Inspects a file on disk and returns a structured inventory summary.
+/// Inspects a file on disk or live `http(s)://` web URL and returns a structured inventory summary.
 pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary, ToolError> {
     let path_str = path.to_string_lossy().into_owned();
     let (kind, format) = classify_input(&path_str);
     enforce_policy(format, policy)?;
 
-    // Binary formats must be read as raw bytes rather than UTF-8 text.
+    // Live URLs and binary formats do not read UTF-8 text from local disk.
     match format {
+        "live-web-url" => {
+            let report = inspect_web_frontend(&path_str, &WebFrontendOptions::default())?;
+            let evidence_count = report.endpoints.len()
+                + report.bundles_fetched.len()
+                + report.hydration.json_ld_types.len();
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: report.api_origins,
+                discovered_endpoints: report.endpoints.len(),
+                auth_detected: AuthFlow::None,
+                evidence_count,
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_web_frontend_wire_capture".to_string(),
+                    kind: "runtime_wire_capture".to_string(),
+                    question: "Live web frontend inspection discovered candidate endpoints from HTML/JS bundles without recorded wire cassettes.".to_string(),
+                    suggested_action: "Run `cli-anything synthesize <url> --name <cli> --out <ws> --probe-get` for safe read-only GET schema probing or supply an authorized HAR 1.2 capture.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
         "android-apk" => {
             let bytes = std::fs::read(path).map_err(|e| {
                 ToolError::new(
@@ -1002,7 +1031,7 @@ fn resolve_openapi_ref<'a>(
     current
 }
 
-fn to_kebab_flag(name: &str) -> String {
+pub(crate) fn to_kebab_flag(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
     out.push_str("--");
     let mut prev_sep = true;
@@ -1473,7 +1502,7 @@ pub(crate) fn describe_verb(cmd: &str) -> &'static str {
     }
 }
 
-fn infer_cardinality_and_pagination(
+pub(crate) fn infer_cardinality_and_pagination(
     method: &str,
     has_id_param: bool,
     group: &[&WireExchange],
@@ -1503,6 +1532,11 @@ fn infer_cardinality_and_pagination(
             } else if let Some(obj) = value.as_object() {
                 if obj.get("items").is_some_and(serde_json::Value::is_array)
                     || obj.get("data").is_some_and(serde_json::Value::is_array)
+                    || obj.get("hits").is_some_and(serde_json::Value::is_array)
+                    || obj.get("results").is_some_and(serde_json::Value::is_array)
+                    || obj.get("records").is_some_and(serde_json::Value::is_array)
+                    || obj.get("entries").is_some_and(serde_json::Value::is_array)
+                    || obj.get("docs").is_some_and(serde_json::Value::is_array)
                 {
                     looks_like_collection = true;
                 }
@@ -1664,7 +1698,7 @@ fn extract_static_headers(group: &[&WireExchange]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn infer_output_fields(group: &[&WireExchange]) -> Vec<OutputField> {
+pub(crate) fn infer_output_fields(group: &[&WireExchange]) -> Vec<OutputField> {
     let mut field_map: BTreeMap<String, OutputField> = BTreeMap::new();
     for ex in group {
         if let WireBody::Json { value, .. } = &ex.response.body {

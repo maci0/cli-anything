@@ -3,10 +3,10 @@
 use cli_anything_evidence::{ErrorKind, ToolError};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, CallExpression, ChainElement, ClassBody, ClassElement,
-    Declaration, ExportDefaultDeclarationKind, Expression, FunctionBody, JSXAttributeItem,
-    JSXAttributeValue, JSXChild, JSXElement, JSXExpression, ObjectPropertyKind, PropertyKey,
-    Statement, TemplateLiteral,
+    Argument, ArrayExpressionElement, BinaryOperator, CallExpression, ChainElement, ClassBody,
+    ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, FunctionBody,
+    JSXAttributeItem, JSXAttributeValue, JSXChild, JSXElement, JSXExpression, ObjectPropertyKind,
+    PropertyKey, Statement, TemplateLiteral,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -22,16 +22,27 @@ pub struct JsEndpointCandidate {
 }
 
 /// Parses JavaScript, TypeScript, JSX, or TSX source into an `oxc` AST and recursively extracts
-/// `fetch`, `axios`, `ky`, and tRPC endpoint candidates.
+/// `fetch`, `XMLHttpRequest.open`, `axios`, `ky`, and tRPC endpoint candidates.
 pub fn extract_js_ast_endpoints(
     source: &str,
     filename: &str,
 ) -> Result<Vec<JsEndpointCandidate>, ToolError> {
     let allocator = Allocator::default();
-    let source_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::tsx());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let base_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::tsx());
+    let primary_type = base_type.with_module(true);
+    let parsed = Parser::new(&allocator, source, primary_type).parse();
 
-    if parsed.panicked {
+    if !parsed.panicked {
+        let mut extractor = AstEndpointExtractor::default();
+        extractor.walk_statements(&parsed.program.body);
+        return Ok(extractor.candidates);
+    }
+
+    // Retry as non-module classic script (handles legacy IIFE bundles with `with` statements, etc.).
+    let fallback_allocator = Allocator::default();
+    let fallback_type = base_type.with_module(false);
+    let fallback_parsed = Parser::new(&fallback_allocator, source, fallback_type).parse();
+    if fallback_parsed.panicked {
         let first_err = parsed
             .errors
             .first()
@@ -44,7 +55,7 @@ pub fn extract_js_ast_endpoints(
     }
 
     let mut extractor = AstEndpointExtractor::default();
-    extractor.walk_statements(&parsed.program.body);
+    extractor.walk_statements(&fallback_parsed.program.body);
     Ok(extractor.candidates)
 }
 
@@ -431,23 +442,48 @@ impl AstEndpointExtractor {
             return;
         };
 
-        // 1. fetch(url, init?) or window.fetch / globalThis.fetch
-        let is_fetch = chain.as_slice() == ["fetch"]
+        // 1. fetch(url, init?), window.fetch, globalThis.fetch, or member *.fetch(url, init?)
+        let is_global_fetch = chain.as_slice() == ["fetch"]
             || chain.as_slice() == ["window", "fetch"]
             || chain.as_slice() == ["globalThis", "fetch"];
-        if is_fetch {
+        let is_member_fetch = !is_global_fetch && chain.last() == Some(&"fetch");
+        if is_global_fetch || is_member_fetch {
             if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
                 && let Some(path) = extract_url_or_path_expr(first_arg)
             {
-                let method = call
-                    .arguments
-                    .get(1)
-                    .and_then(Argument::as_expression)
-                    .and_then(|e| extract_object_string_prop(e, "method"))
-                    .unwrap_or_else(|| "GET".to_string());
-                self.record(method, path, chain.join("."));
+                let trimmed = path.trim();
+                let looks_like_url = trimmed.starts_with('/')
+                    || trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://");
+                if is_global_fetch || looks_like_url {
+                    let method = call
+                        .arguments
+                        .get(1)
+                        .and_then(Argument::as_expression)
+                        .and_then(|e| extract_object_string_prop(e, "method"))
+                        .unwrap_or_else(|| "GET".to_string());
+                    self.record(method, path, chain.join("."));
+                }
             }
             return;
+        }
+
+        // 1b. XMLHttpRequest: xhr.open("GET", "/api/...")
+        if chain.len() >= 2
+            && chain.last() == Some(&"open")
+            && let Some(method_expr) = call.arguments.first().and_then(Argument::as_expression)
+            && let Some(url_expr) = call.arguments.get(1).and_then(Argument::as_expression)
+            && let Some(method_raw) = extract_url_or_path_expr(method_expr)
+            && let Some(path) = extract_url_or_path_expr(url_expr)
+        {
+            let verb = method_raw.trim().to_ascii_uppercase();
+            if matches!(
+                verb.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            ) {
+                self.record(verb, path, chain.join("."));
+                return;
+            }
         }
 
         // 2. axios({ url, method }) single-argument config call
@@ -503,12 +539,14 @@ impl AstEndpointExtractor {
 fn flatten_member_chain<'a>(expr: &'a Expression<'a>) -> Option<Vec<&'a str>> {
     match expr {
         Expression::Identifier(id) => Some(vec![id.name.as_str()]),
+        Expression::ThisExpression(_) => Some(vec!["this"]),
         Expression::StaticMemberExpression(m) => {
             let mut parts = flatten_member_chain(&m.object)?;
             parts.push(m.property.name.as_str());
             Some(parts)
         }
         Expression::ParenthesizedExpression(p) => flatten_member_chain(&p.expression),
+        Expression::SequenceExpression(s) => s.expressions.last().and_then(flatten_member_chain),
         Expression::TSNonNullExpression(t) => flatten_member_chain(&t.expression),
         Expression::TSAsExpression(t) => flatten_member_chain(&t.expression),
         Expression::TSInstantiationExpression(t) => flatten_member_chain(&t.expression),
@@ -520,11 +558,53 @@ fn extract_url_or_path_expr(expr: &Expression<'_>) -> Option<String> {
     match expr {
         Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
         Expression::TemplateLiteral(t) => Some(render_template_literal(t)),
+        Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+            render_concat_url_expr(expr)
+        }
         Expression::ParenthesizedExpression(p) => extract_url_or_path_expr(&p.expression),
         Expression::TSAsExpression(t) => extract_url_or_path_expr(&t.expression),
         Expression::TSSatisfiesExpression(t) => extract_url_or_path_expr(&t.expression),
         Expression::TSNonNullExpression(t) => extract_url_or_path_expr(&t.expression),
         _ => None,
+    }
+}
+
+fn render_concat_url_expr(expr: &Expression<'_>) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut has_literal = false;
+    collect_concat_parts(expr, &mut parts, &mut has_literal);
+    if !has_literal {
+        return None;
+    }
+    let joined = parts.concat();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn collect_concat_parts(expr: &Expression<'_>, out: &mut Vec<String>, has_literal: &mut bool) {
+    match expr {
+        Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
+            collect_concat_parts(&b.left, out, has_literal);
+            collect_concat_parts(&b.right, out, has_literal);
+        }
+        Expression::StringLiteral(s) => {
+            *has_literal = true;
+            out.push(s.value.as_str().to_string());
+        }
+        Expression::TemplateLiteral(t) => {
+            *has_literal = true;
+            out.push(render_template_literal(t));
+        }
+        Expression::ParenthesizedExpression(p) => {
+            collect_concat_parts(&p.expression, out, has_literal);
+        }
+        other => {
+            let name = extract_placeholder_name(other);
+            out.push(format!("{{{name}}}"));
+        }
     }
 }
 

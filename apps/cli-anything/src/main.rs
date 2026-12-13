@@ -114,9 +114,9 @@ enum Commands {
         policy: PolicyArg,
     },
 
-    /// Scrub capture/spec into redacted cassettes, evidence ledger, TargetSpec IR, and clispec workspace
+    /// Scrub capture/spec or live web URL into redacted cassettes, evidence ledger, TargetSpec IR, and clispec workspace
     Synthesize {
-        /// Input HAR 1.2 capture or OpenAPI JSON specification
+        /// Input HAR 1.2 capture, OpenAPI JSON specification, or live http(s):// web URL
         input: PathBuf,
         /// Generated CLI binary name
         #[arg(long)]
@@ -127,6 +127,9 @@ enum Commands {
         /// Authorization policy mode
         #[arg(long, value_enum, default_value_t = PolicyArg::CleanRoom)]
         policy: PolicyArg,
+        /// Safely probe up to 6 parameter-free GET endpoints on live web URLs to infer JSON schemas and cassettes
+        #[arg(long)]
+        probe_get: bool,
     },
 
     /// Generate standalone Rust CLI, minimal SKILL.md, usage.kdl, opencli.json, and tests from workspace
@@ -567,10 +570,16 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
             name,
             out,
             policy,
+            probe_get,
         } => {
             enforce_not_read_only(cli.read_only, "synthesize")?;
-            let result =
-                cli_anything_engine::synthesize_workspace(&input, &name, &out, policy.into())?;
+            let result = cli_anything_engine::workspace::synthesize_workspace_with_probe_get(
+                &input,
+                &name,
+                &out,
+                policy.into(),
+                probe_get,
+            )?;
             write_rendered(&mut stdout, &result, resolved, ansi)?;
             Ok(ExitCode::SUCCESS)
         }

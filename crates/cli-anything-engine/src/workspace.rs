@@ -5,9 +5,9 @@ use cli_anything_inspect::desktop::{
     synthesize_from_asar_bytes, synthesize_from_macos_app_zip_bytes,
 };
 use cli_anything_inspect::{
-    SynthesisBundle, classify_input, enforce_policy, synthesize_from_apk_bytes,
+    SynthesisBundle, WebFrontendOptions, classify_input, enforce_policy, synthesize_from_apk_bytes,
     synthesize_from_dbus_xml, synthesize_from_graphql_sdl, synthesize_from_har,
-    synthesize_from_openapi, synthesize_from_sdef_xml,
+    synthesize_from_openapi, synthesize_from_sdef_xml, synthesize_from_web_url,
 };
 use cli_anything_ir::{
     AuthFlow, PolicyMode, TargetKind, TargetSpec, WireBody, WireExchange,
@@ -104,15 +104,27 @@ fn validate_cli_name(cli_name: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Inspects/synthesizes a HAR 1.2 capture, OpenAPI JSON spec, GraphQL SDL, Android APK,
-/// Electron `.asar`, macOS `.sdef` / `.app.zip`, or Linux D-Bus XML into a deterministic,
-/// tamper-evident `.cli-anything` workspace layout, verifying zero unredacted secrets before
-/// any artifact hits disk.
+/// Inspects/synthesizes a HAR 1.2 capture, OpenAPI JSON spec, GraphQL SDL, live `http(s)://`
+/// web URL, Android APK, Electron `.asar`, macOS `.sdef` / `.app.zip`, or Linux D-Bus XML into
+/// a deterministic, tamper-evident `.cli-anything` workspace layout, verifying zero unredacted
+/// secrets before any artifact hits disk.
 pub fn synthesize_workspace(
     input_path: &Path,
     cli_name: &str,
     out_dir: &Path,
     policy: PolicyMode,
+) -> Result<SynthesizeResult, ToolError> {
+    synthesize_workspace_with_probe_get(input_path, cli_name, out_dir, policy, false)
+}
+
+/// Variant of [`synthesize_workspace`] that optionally enables safe read-only `GET` probing
+/// when synthesizing from a live `http(s)://` web URL.
+pub fn synthesize_workspace_with_probe_get(
+    input_path: &Path,
+    cli_name: &str,
+    out_dir: &Path,
+    policy: PolicyMode,
+    probe_get: bool,
 ) -> Result<SynthesizeResult, ToolError> {
     validate_cli_name(cli_name)?;
 
@@ -120,16 +132,30 @@ pub fn synthesize_workspace(
     let (_kind, format) = classify_input(&input_str);
     enforce_policy(format, policy)?;
 
-    // Store only the input file basename in provenance so workspace artifacts remain
-    // machine-independent and never leak local filesystem paths.
-    let source_name = input_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("input")
-        .to_string();
+    // Store only the input file basename (or canonical URL for live web inputs) in provenance
+    // so workspace artifacts remain machine-independent and never leak local filesystem paths.
+    let source_name = if format == "live-web-url" {
+        input_str.to_string()
+    } else {
+        input_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("input")
+            .to_string()
+    };
 
     let lower_input = input_str.to_ascii_lowercase();
     let (bundle, resolved_format): (SynthesisBundle, &str) = match format {
+        "live-web-url" => {
+            let opts = WebFrontendOptions {
+                probe_get,
+                ..WebFrontendOptions::default()
+            };
+            (
+                synthesize_from_web_url(cli_name, &input_str, &opts, policy)?,
+                "live-web-url",
+            )
+        }
         "android-apk" => {
             let bytes = fs::read(input_path).map_err(|e| {
                 ToolError::new(
@@ -236,10 +262,10 @@ pub fn synthesize_workspace(
             return Err(ToolError::new(
                 ErrorKind::Usage,
                 format!(
-                    "format '{format}' is not yet supported for workspace synthesis; supply a .har, OpenAPI .json, .graphql/.gql, .apk, .asar, .sdef, D-Bus .xml, or macOS .app.zip file"
+                    "format '{format}' is not yet supported for workspace synthesis; supply a https:// URL, .har, OpenAPI .json, .graphql/.gql, .apk, .asar, .sdef, D-Bus .xml, or macOS .app.zip file"
                 ),
             )
-            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a HAR 1.2, OpenAPI 3.x JSON, GraphQL SDL, Android .apk, Electron .asar, macOS .sdef/.app.zip, or D-Bus .xml input"));
+            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a live https:// URL, HAR 1.2, OpenAPI 3.x JSON, GraphQL SDL, Android .apk, Electron .asar, macOS .sdef/.app.zip, or D-Bus .xml input"));
         }
     };
 
