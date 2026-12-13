@@ -1,0 +1,2271 @@
+use crate::skill::env_var_prefix;
+use cli_anything_ir::{
+    AuthFlow, Cardinality, CliSpecDocument, Effects, EndpointSpec, OutputKind, PaginationStyle,
+    ParamLocation, TargetSpec,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+const RESERVED_GLOBAL_FLAGS: &[&str] = &[
+    "output",
+    "json",
+    "quiet",
+    "no-input",
+    "read-only",
+    "help",
+    "version",
+];
+
+/// Sanitizes a CLI name into a valid Cargo package & binary name.
+pub(crate) fn sanitize_crate_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "generated-cli".to_string()
+    } else if trimmed
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_digit)
+    {
+        format!("cli-{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
+/// Renders a standalone `generated/Cargo.toml` (Edition 2024, `[workspace]`, `unsafe_code = "forbid"`).
+pub(crate) fn render_generated_cargo_toml(target: &TargetSpec) -> String {
+    let pkg_name = sanitize_crate_name(&target.cli_name);
+    let version = if target.version.trim().is_empty() {
+        "0.1.0"
+    } else {
+        target.version.trim()
+    };
+    let desc = escape_toml_string(&target.description);
+
+    format!(
+        r#"[package]
+name = "{pkg_name}"
+version = "{version}"
+edition = "2024"
+description = "{desc}"
+
+[workspace]
+
+[dependencies]
+clap = {{ version = "4", features = ["derive"] }}
+serde = {{ version = "1", features = ["derive"] }}
+serde_json = {{ version = "1", features = ["preserve_order", "float_roundtrip"] }}
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = {{ level = "warn", priority = -1 }}
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+"#
+    )
+}
+
+#[derive(Debug, Default)]
+struct CmdNode<'a> {
+    leaf: Option<&'a EndpointSpec>,
+    children: BTreeMap<String, CmdNode<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustArgType {
+    StringReq,
+    StringOpt,
+    I64Req,
+    I64Opt,
+    F64Req,
+    F64Opt,
+    BoolReq,
+    BoolOpt,
+    BoolFlag,
+}
+
+#[derive(Debug, Clone)]
+enum BindingKind {
+    Param {
+        wire_name: String,
+        location: ParamLocation,
+    },
+    Fields,
+    DryRun,
+    Yes,
+    IdempotencyKey,
+}
+
+#[derive(Debug, Clone)]
+struct FieldBinding {
+    field_ident: String,
+    clap_long: Option<String>,
+    rust_type: RustArgType,
+    help: String,
+    kind: BindingKind,
+}
+
+#[derive(Debug, Clone)]
+struct EndpointPlan<'a> {
+    ep: &'a EndpointSpec,
+    struct_name: String,
+    handler_fn: String,
+    bindings: Vec<FieldBinding>,
+}
+
+/// Renders a complete, standalone, compilable `clig` + `clispec` v0.3 Rust CLI binary (`src/main.rs`).
+pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocument) -> String {
+    let cli_name = &target.cli_name;
+    let version = if target.version.trim().is_empty() {
+        "0.1.0"
+    } else {
+        target.version.trim()
+    };
+    let env_prefix = env_var_prefix(cli_name);
+    let has_auth = !matches!(target.auth, AuthFlow::None);
+
+    let spec_json = serde_json::to_string_pretty(spec).unwrap_or_else(|_| "{}".to_string());
+    let raw_spec_lit = raw_rust_string_literal(&spec_json);
+
+    // Build command trie for discovered endpoints (skipping built-in collisions).
+    let mut root_trie: BTreeMap<String, CmdNode<'_>> = BTreeMap::new();
+    let mut auth_extra: BTreeMap<String, CmdNode<'_>> = BTreeMap::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+
+    for ep in &target.endpoints {
+        let tokens: Vec<&str> = ep.command_path.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let canonical = tokens.join(" ");
+        if !seen_paths.insert(canonical) {
+            continue;
+        }
+        if matches!(tokens[0], "schema" | "doctor" | "completions") {
+            continue;
+        }
+        if has_auth && tokens[0] == "auth" {
+            if tokens.len() >= 2 && tokens[1] != "status" {
+                insert_trie(&mut auth_extra, &tokens[1..], ep);
+            }
+            continue;
+        }
+        insert_trie(&mut root_trie, &tokens, ep);
+    }
+
+    // Collect command names for shell completions.
+    let mut completion_cmds: Vec<String> = vec![
+        "schema".to_string(),
+        "doctor".to_string(),
+        "completions".to_string(),
+    ];
+    if has_auth {
+        completion_cmds.push("auth".to_string());
+    }
+    for top in root_trie.keys() {
+        if !completion_cmds.contains(top) {
+            completion_cmds.push(top.clone());
+        }
+    }
+
+    // Generate subcommand enums, arg structs, dispatch arms, and endpoint handlers.
+    let mut extra_enums = String::new();
+    let mut arg_structs = String::new();
+    let mut handler_fns = String::new();
+    let mut root_variants = String::new();
+    let mut root_match_arms = String::new();
+    let mut type_counter = 0usize;
+
+    // Built-in Auth enum (when target.auth != None)
+    if has_auth {
+        let mut auth_variants = String::new();
+        let mut auth_arms = String::new();
+        auth_variants.push_str(
+            "    /// Check active profile authentication state\n    #[command(name = \"status\")]\n    Status,\n",
+        );
+        auth_arms.push_str("        AuthCommands::Status => handle_auth_status(),\n");
+
+        emit_trie_level(
+            "AuthCommands",
+            &auth_extra,
+            &mut type_counter,
+            &mut extra_enums,
+            &mut arg_structs,
+            &mut handler_fns,
+            &mut auth_variants,
+            &mut auth_arms,
+            &env_prefix,
+            &["Status"],
+        );
+
+        extra_enums.push_str(&format!(
+            "#[derive(Debug, Subcommand)]\nenum AuthCommands {{\n{auth_variants}}}\n\n"
+        ));
+        extra_enums.push_str(&format!(
+            "fn dispatch_auth(cmd: AuthCommands, global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{\n    let _ = global;\n    match cmd {{\n{auth_arms}    }}\n}}\n\n"
+        ));
+    }
+
+    emit_trie_level(
+        "Commands",
+        &root_trie,
+        &mut type_counter,
+        &mut extra_enums,
+        &mut arg_structs,
+        &mut handler_fns,
+        &mut root_variants,
+        &mut root_match_arms,
+        &env_prefix,
+        &["Schema", "Doctor", "Completions", "Auth"],
+    );
+
+    let auth_variant_decl = if has_auth {
+        "    /// Inspect authentication readiness\n    #[command(name = \"auth\")]\n    Auth {\n        #[command(subcommand)]\n        command: AuthCommands,\n    },\n"
+    } else {
+        ""
+    };
+    let auth_dispatch_arm = if has_auth {
+        "        Commands::Auth { command } => dispatch_auth(command, global),\n"
+    } else {
+        ""
+    };
+
+    let auth_check_body = render_auth_check_fn(&target.auth, &env_prefix);
+    let auth_apply_body = render_auth_apply_fn(&target.auth, &env_prefix);
+    let completion_slice = completion_cmds
+        .iter()
+        .map(|s| rust_str_lit(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let cli_name_lit = rust_str_lit(cli_name);
+    let version_lit = rust_str_lit(version);
+    let desc_lit = rust_str_lit(&target.description);
+    let base_url_lit = rust_str_lit(&target.base_url);
+    let base_url_env_lit = rust_str_lit(&format!("{env_prefix}_BASE_URL"));
+    let read_only_env_lit = rust_str_lit(&format!("{env_prefix}_READ_ONLY"));
+    let after_help_lit = rust_str_lit(&format!(
+        "Run `{cli_name} schema` for machine-readable clispec v0.3 contract (offline, zero auth)."
+    ));
+
+    let mut out = format!(
+        r##"#![forbid(unsafe_code)]
+
+use clap::{{Parser, Subcommand}};
+use serde_json::{{Value, json}};
+use std::io::IsTerminal;
+
+const CLI_NAME: &str = {cli_name_lit};
+const CLI_VERSION: &str = {version_lit};
+const DEFAULT_BASE_URL: &str = {base_url_lit};
+const BASE_URL_ENV: &str = {base_url_env_lit};
+const READ_ONLY_ENV: &str = {read_only_env_lit};
+const COMPLETION_COMMANDS: &[&str] = &[{completion_slice}];
+const EMBEDDED_CLISPEC: &str = {raw_spec_lit};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = {cli_name_lit},
+    version = {version_lit},
+    about = {desc_lit},
+    after_help = {after_help_lit}
+)]
+struct Cli {{
+    /// Output format; auto emits text on TTY and JSON when piped
+    #[arg(short = 'o', long = "output", value_enum, default_value_t = runtime::OutputFormat::Auto, global = true)]
+    output: runtime::OutputFormat,
+
+    /// Hidden shorthand alias for --output json
+    #[arg(long = "json", global = true, hide = true)]
+    json_flag: bool,
+
+    /// Suppress non-error diagnostics on stderr
+    #[arg(short = 'q', long = "quiet", global = true)]
+    quiet: bool,
+
+    /// Force non-interactive mode even on a TTY
+    #[arg(long = "no-input", global = true)]
+    no_input: bool,
+
+    /// Block any mutating command before execution
+    #[arg(long = "read-only", global = true)]
+    read_only: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}}
+
+#[derive(Debug, Clone)]
+struct GlobalOpts {{
+    format: runtime::ResolvedFormat,
+    quiet: bool,
+    no_input: bool,
+    read_only: bool,
+}}
+
+#[derive(Debug, Subcommand)]
+enum Commands {{
+    /// Print clispec v0.3 schema (offline, zero auth)
+    #[command(name = "schema")]
+    Schema {{
+        /// Optional command prefix to narrow schema output
+        subpath: Vec<String>,
+    }},
+    /// Check installation, config, and auth readiness
+    #[command(name = "doctor")]
+    Doctor,
+    /// Generate shell completion script
+    #[command(name = "completions")]
+    Completions {{
+        /// Target shell (bash, zsh, fish, powershell, elvish)
+        shell: String,
+    }},
+{auth_variant_decl}{root_variants}}}
+
+{extra_enums}{arg_structs}
+fn main() {{
+    let cli = match Cli::try_parse() {{
+        Ok(c) => c,
+        Err(e) => {{
+            match e.kind() {{
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {{
+                    let _ = e.print();
+                    std::process::exit(0);
+                }}
+                _ => {{
+                    let fmt = runtime::detect_format_from_argv();
+                    let err = runtime::CliError::new(
+                        runtime::ErrorKind::Usage,
+                        e.to_string().trim().to_string(),
+                    )
+                    .with_hint(format!(
+                        "Run `{{CLI_NAME}} --help` or `{{CLI_NAME}} schema` for valid commands and flags"
+                    ));
+                    runtime::emit_error(&err, fmt);
+                    std::process::exit(err.exit_code());
+                }}
+            }}
+        }}
+    }};
+
+    let global_opts = GlobalOpts {{
+        format: runtime::resolve_format(cli.output, cli.json_flag),
+        quiet: cli.quiet,
+        no_input: cli.no_input,
+        read_only: cli.read_only || runtime::is_truthy_env(READ_ONLY_ENV),
+    }};
+    let global = &global_opts;
+
+    let result = match cli.command {{
+        Commands::Schema {{ subpath }} => handle_schema(&subpath, global),
+        Commands::Doctor => handle_doctor(global),
+        Commands::Completions {{ shell }} => handle_completions(&shell),
+{auth_dispatch_arm}{root_match_arms}    }};
+
+    match result {{
+        Ok(runtime::CommandOutput::Data(val)) => {{
+            if let Err(err) = runtime::emit_value(&val, global.format) {{
+                runtime::emit_error(&err, global.format);
+                std::process::exit(err.exit_code());
+            }}
+        }}
+        Ok(runtime::CommandOutput::RawJson(val)) => {{
+            let effective = match global.format {{
+                runtime::ResolvedFormat::Text => runtime::ResolvedFormat::Json,
+                other => other,
+            }};
+            if let Err(err) = runtime::emit_value(&val, effective) {{
+                runtime::emit_error(&err, global.format);
+                std::process::exit(err.exit_code());
+            }}
+        }}
+        Ok(runtime::CommandOutput::Opaque(bytes)) => {{
+            if let Err(err) = runtime::emit_opaque(&bytes) {{
+                runtime::emit_error(&err, global.format);
+                std::process::exit(err.exit_code());
+            }}
+        }}
+        Ok(runtime::CommandOutput::Stream(text)) => {{
+            print!("{{text}}");
+        }}
+        Err(err) => {{
+            let _ = global.quiet;
+            runtime::emit_error(&err, global.format);
+            std::process::exit(err.exit_code());
+        }}
+    }}
+}}
+
+fn effective_base_url() -> String {{
+    std::env::var(BASE_URL_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+}}
+
+fn handle_schema(subpath: &[String], _global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{
+    let mut doc: Value = serde_json::from_str(EMBEDDED_CLISPEC).map_err(|e| {{
+        runtime::CliError::new(runtime::ErrorKind::Internal, format!("invalid embedded schema: {{e}}"))
+    }})?;
+    let prefix = subpath.join(" ");
+    let trimmed = prefix.trim();
+    if !trimmed.is_empty()
+        && let Some(cmds) = doc.get_mut("commands").and_then(Value::as_array_mut)
+    {{
+        let with_space = format!("{{trimmed}} ");
+        cmds.retain(|item| {{
+            item.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n == trimmed || n.starts_with(&with_space))
+        }});
+    }}
+    Ok(runtime::CommandOutput::RawJson(doc))
+}}
+
+fn handle_doctor(global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{
+    let (auth_kind, auth_configured) = check_auth_state();
+    Ok(runtime::CommandOutput::Data(json!({{
+        "ok": true,
+        "name": CLI_NAME,
+        "version": CLI_VERSION,
+        "base_url": effective_base_url(),
+        "auth_kind": auth_kind,
+        "auth_configured": auth_configured,
+        "read_only": global.read_only,
+        "tty": std::io::stdout().is_terminal(),
+    }})))
+}}
+
+#[allow(dead_code)]
+fn handle_auth_status() -> Result<runtime::CommandOutput, runtime::CliError> {{
+    let (auth_kind, authenticated) = check_auth_state();
+    Ok(runtime::CommandOutput::Data(json!({{
+        "authenticated": authenticated,
+        "profile": "default",
+        "auth_kind": auth_kind,
+    }})))
+}}
+
+fn handle_completions(shell: &str) -> Result<runtime::CommandOutput, runtime::CliError> {{
+    let script = runtime::render_completions(CLI_NAME, COMPLETION_COMMANDS, shell)?;
+    Ok(runtime::CommandOutput::Opaque(script.into_bytes()))
+}}
+
+{auth_check_body}
+{auth_apply_body}
+{handler_fns}"##
+    );
+
+    out.push_str(GENERATED_RUNTIME_RS);
+    out
+}
+
+const GENERATED_RUNTIME_RS: &str = r####"#[allow(dead_code)]
+mod runtime {
+    use clap::ValueEnum;
+    use serde_json::{Map, Value, json};
+    use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+    pub enum OutputFormat {
+        Auto,
+        Text,
+        Json,
+        Ndjson,
+        Yaml,
+        Toon,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ResolvedFormat {
+        Text,
+        Json,
+        Ndjson,
+        Yaml,
+        Toon,
+    }
+
+    pub enum CommandOutput {
+        Data(Value),
+        RawJson(Value),
+        Opaque(Vec<u8>),
+        Stream(String),
+    }
+
+    pub fn resolve_format(output: OutputFormat, json_flag: bool) -> ResolvedFormat {
+        if json_flag {
+            return ResolvedFormat::Json;
+        }
+        match output {
+            OutputFormat::Auto => {
+                if std::io::stdout().is_terminal() {
+                    ResolvedFormat::Text
+                } else {
+                    ResolvedFormat::Json
+                }
+            }
+            OutputFormat::Text => ResolvedFormat::Text,
+            OutputFormat::Json => ResolvedFormat::Json,
+            OutputFormat::Ndjson => ResolvedFormat::Ndjson,
+            OutputFormat::Yaml => ResolvedFormat::Yaml,
+            OutputFormat::Toon => ResolvedFormat::Toon,
+        }
+    }
+
+    pub fn detect_format_from_argv() -> ResolvedFormat {
+        let args: Vec<String> = std::env::args().collect();
+        let mut idx = 1usize;
+        while idx < args.len() {
+            let a = &args[idx];
+            if a == "--json" {
+                return ResolvedFormat::Json;
+            }
+            if a == "-o" || a == "--output" {
+                if let Some(val) = args.get(idx + 1) {
+                    return parse_format_str(val);
+                }
+            } else if let Some(val) = a.strip_prefix("--output=") {
+                return parse_format_str(val);
+            }
+            idx += 1;
+        }
+        resolve_format(OutputFormat::Auto, false)
+    }
+
+    fn parse_format_str(s: &str) -> ResolvedFormat {
+        match s.to_ascii_lowercase().as_str() {
+            "text" => ResolvedFormat::Text,
+            "json" => ResolvedFormat::Json,
+            "ndjson" => ResolvedFormat::Ndjson,
+            "yaml" => ResolvedFormat::Yaml,
+            "toon" => ResolvedFormat::Toon,
+            _ => resolve_format(OutputFormat::Auto, false),
+        }
+    }
+
+    pub fn is_truthy_env(var: &str) -> bool {
+        std::env::var(var)
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ErrorKind {
+        Usage,
+        Auth,
+        NotFound,
+        Conflict,
+        ConfirmationRequired,
+        TtyRequired,
+        RateLimit,
+        Network,
+        PolicyDenied,
+        BotChallengeRequired,
+        AttestationUnsupported,
+        Internal,
+    }
+
+    impl ErrorKind {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Usage => "usage",
+                Self::Auth => "auth",
+                Self::NotFound => "not_found",
+                Self::Conflict => "conflict",
+                Self::ConfirmationRequired => "confirmation_required",
+                Self::TtyRequired => "tty_required",
+                Self::RateLimit => "rate_limit",
+                Self::Network => "network",
+                Self::PolicyDenied => "policy_denied",
+                Self::BotChallengeRequired => "bot_challenge_required",
+                Self::AttestationUnsupported => "attestation_unsupported",
+                Self::Internal => "internal",
+            }
+        }
+
+        pub fn exit_code(self) -> i32 {
+            match self {
+                Self::Usage => 2,
+                Self::Auth => 3,
+                Self::NotFound => 4,
+                Self::Conflict => 5,
+                Self::ConfirmationRequired => 6,
+                Self::TtyRequired => 7,
+                Self::RateLimit => 8,
+                Self::Network => 9,
+                Self::PolicyDenied => 10,
+                Self::BotChallengeRequired => 11,
+                Self::AttestationUnsupported => 12,
+                Self::Internal => 13,
+            }
+        }
+
+        pub fn retryable(self) -> bool {
+            matches!(self, Self::RateLimit | Self::Network)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CliError {
+        pub kind: ErrorKind,
+        pub message: String,
+        pub hint: Option<String>,
+        pub details: Option<Box<Value>>,
+        pub retryable_override: Option<bool>,
+    }
+
+    impl CliError {
+        pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+            Self {
+                kind,
+                message: message.into(),
+                hint: None,
+                details: None,
+                retryable_override: None,
+            }
+        }
+
+        pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+            self.hint = Some(hint.into());
+            self
+        }
+
+        pub fn with_details(mut self, details: Value) -> Self {
+            self.details = Some(Box::new(details));
+            self
+        }
+
+        pub fn with_retryable(mut self, retryable: bool) -> Self {
+            self.retryable_override = Some(retryable);
+            self
+        }
+
+        pub fn exit_code(&self) -> i32 {
+            self.kind.exit_code()
+        }
+
+        pub fn to_envelope_json(&self) -> String {
+            let mut inner = Map::new();
+            inner.insert("kind".to_string(), Value::String(self.kind.as_str().to_string()));
+            inner.insert("message".to_string(), Value::String(self.message.clone()));
+            if let Some(hint) = &self.hint {
+                inner.insert("hint".to_string(), Value::String(hint.clone()));
+            }
+            let retryable = self.retryable_override.unwrap_or_else(|| self.kind.retryable());
+            inner.insert("retryable".to_string(), Value::Bool(retryable));
+            inner.insert("exit_code".to_string(), Value::Number(self.kind.exit_code().into()));
+            if let Some(details) = &self.details {
+                inner.insert("details".to_string(), (**details).clone());
+            }
+            let mut root = Map::new();
+            root.insert("error".to_string(), Value::Object(inner));
+            serde_json::to_string(&Value::Object(root)).unwrap_or_else(|_| {
+                "{\"error\":{\"kind\":\"internal\",\"message\":\"serialization error\",\"retryable\":false,\"exit_code\":13}}".to_string()
+            })
+        }
+
+        pub fn format_human(&self) -> String {
+            match &self.hint {
+                Some(h) => format!("Error [{}]: {}\nHint: {h}", self.kind.as_str(), self.message),
+                None => format!("Error [{}]: {}", self.kind.as_str(), self.message),
+            }
+        }
+    }
+
+    pub fn emit_error(err: &CliError, fmt: ResolvedFormat) {
+        match fmt {
+            ResolvedFormat::Text => eprintln!("{}", err.format_human()),
+            ResolvedFormat::Json
+            | ResolvedFormat::Ndjson
+            | ResolvedFormat::Yaml
+            | ResolvedFormat::Toon => eprintln!("{}", err.to_envelope_json()),
+        }
+    }
+
+    pub fn emit_opaque(bytes: &[u8]) -> Result<(), CliError> {
+        let mut out = std::io::stdout().lock();
+        out.write_all(bytes)
+            .map_err(|e| CliError::new(ErrorKind::Internal, format!("stdout write failed: {e}")))?;
+        out.flush()
+            .map_err(|e| CliError::new(ErrorKind::Internal, format!("stdout flush failed: {e}")))?;
+        Ok(())
+    }
+
+    pub fn emit_value(val: &Value, fmt: ResolvedFormat) -> Result<(), CliError> {
+        match fmt {
+            ResolvedFormat::Json => {
+                let s = serde_json::to_string_pretty(val).map_err(|e| {
+                    CliError::new(ErrorKind::Internal, format!("json encode failed: {e}"))
+                })?;
+                println!("{s}");
+            }
+            ResolvedFormat::Ndjson => {
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        let line = serde_json::to_string(item).map_err(|e| {
+                            CliError::new(ErrorKind::Internal, format!("ndjson encode failed: {e}"))
+                        })?;
+                        println!("{line}");
+                    }
+                } else if let Some(items) = val.get("items").and_then(Value::as_array) {
+                    for item in items {
+                        let line = serde_json::to_string(item).map_err(|e| {
+                            CliError::new(ErrorKind::Internal, format!("ndjson encode failed: {e}"))
+                        })?;
+                        println!("{line}");
+                    }
+                } else {
+                    let line = serde_json::to_string(val).map_err(|e| {
+                        CliError::new(ErrorKind::Internal, format!("ndjson encode failed: {e}"))
+                    })?;
+                    println!("{line}");
+                }
+            }
+            ResolvedFormat::Yaml => {
+                println!("{}", render_yaml(val, 0));
+            }
+            ResolvedFormat::Toon => {
+                println!("{}", render_toon(val));
+            }
+            ResolvedFormat::Text => {
+                println!("{}", render_text(val));
+            }
+        }
+        Ok(())
+    }
+
+    fn render_text(val: &Value) -> String {
+        if let Some(obj) = val.as_object() {
+            if let Some(items) = obj.get("items").and_then(Value::as_array) {
+                let mut out = render_table(items);
+                let mut meta = Vec::new();
+                for (k, v) in obj {
+                    if k != "items" {
+                        meta.push(format!("{k}={}", scalar_text(v)));
+                    }
+                }
+                if !meta.is_empty() {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&meta.join("  "));
+                }
+                return out;
+            }
+            let mut lines = Vec::new();
+            for (k, v) in obj {
+                lines.push(format!("{k}: {}", scalar_text(v)));
+            }
+            return lines.join("\n");
+        }
+        if let Some(arr) = val.as_array() {
+            return render_table(arr);
+        }
+        scalar_text(val)
+    }
+
+    fn render_table(items: &[Value]) -> String {
+        if items.is_empty() {
+            return "(empty)".to_string();
+        }
+        let Some(first_obj) = items.first().and_then(Value::as_object) else {
+            return items.iter().map(scalar_text).collect::<Vec<_>>().join("\n");
+        };
+        let cols: Vec<String> = first_obj.keys().cloned().collect();
+        if cols.is_empty() {
+            return "(empty)".to_string();
+        }
+        let mut widths: Vec<usize> = cols.iter().map(String::len).collect();
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(items.len());
+        for item in items {
+            let mut row = Vec::with_capacity(cols.len());
+            for (idx, col) in cols.iter().enumerate() {
+                let cell = item.get(col).map(scalar_text).unwrap_or_default();
+                if cell.len() > widths[idx] {
+                    widths[idx] = cell.len();
+                }
+                row.push(cell);
+            }
+            rows.push(row);
+        }
+        let mut out = Vec::with_capacity(rows.len() + 2);
+        let header = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c:width$}", width = widths[i]))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let sep = widths
+            .iter()
+            .map(|w| "-".repeat(*w))
+            .collect::<Vec<_>>()
+            .join("  ");
+        out.push(header);
+        out.push(sep);
+        for row in rows {
+            let line = row
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c:width$}", width = widths[i]))
+                .collect::<Vec<_>>()
+                .join("  ");
+            out.push(line);
+        }
+        out.join("\n")
+    }
+
+    fn render_toon(val: &Value) -> String {
+        if let Some(obj) = val.as_object() {
+            if let Some(items) = obj.get("items").and_then(Value::as_array) {
+                let mut lines = Vec::new();
+                lines.push(render_toon_array("items", items));
+                for (k, v) in obj {
+                    if k != "items" {
+                        lines.push(format!("{k}: {}", scalar_text(v)));
+                    }
+                }
+                return lines.join("\n");
+            }
+            let mut lines = Vec::new();
+            for (k, v) in obj {
+                if let Some(arr) = v.as_array() {
+                    lines.push(render_toon_array(k, arr));
+                } else {
+                    lines.push(format!("{k}: {}", scalar_text(v)));
+                }
+            }
+            return lines.join("\n");
+        }
+        if let Some(arr) = val.as_array() {
+            return render_toon_array("", arr);
+        }
+        scalar_text(val)
+    }
+
+    fn render_toon_array(name: &str, items: &[Value]) -> String {
+        let Some(first_obj) = items.first().and_then(Value::as_object) else {
+            let vals: Vec<String> = items.iter().map(scalar_text).collect();
+            return format!("{name}[{}]: {}", items.len(), vals.join(","));
+        };
+        let cols: Vec<String> = first_obj.keys().cloned().collect();
+        let mut out = format!("{name}[{}]{{{}}}:", items.len(), cols.join(","));
+        for item in items {
+            let row = cols
+                .iter()
+                .map(|c| item.get(c).map(toon_cell).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str("\n  ");
+            out.push_str(&row);
+        }
+        out
+    }
+
+    fn toon_cell(v: &Value) -> String {
+        let s = scalar_text(v);
+        if s.contains(',') || s.contains('\n') {
+            serde_json::to_string(&s).unwrap_or(s)
+        } else {
+            s
+        }
+    }
+
+    fn render_yaml(val: &Value, indent: usize) -> String {
+        let pad = " ".repeat(indent);
+        match val {
+            Value::Null => "null".to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => yaml_scalar(s),
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    return "[]".to_string();
+                }
+                let mut lines = Vec::new();
+                for item in arr {
+                    match item {
+                        Value::Object(_) | Value::Array(_) => {
+                            let nested = render_yaml(item, indent + 2);
+                            let mut sub = nested.lines();
+                            if let Some(first) = sub.next() {
+                                lines.push(format!("{pad}- {}", first.trim_start()));
+                                for rest in sub {
+                                    lines.push(rest.to_string());
+                                }
+                            }
+                        }
+                        _ => lines.push(format!("{pad}- {}", render_yaml(item, indent + 2))),
+                    }
+                }
+                lines.join("\n")
+            }
+            Value::Object(map) => {
+                if map.is_empty() {
+                    return "{}".to_string();
+                }
+                let mut lines = Vec::new();
+                for (k, v) in map {
+                    match v {
+                        Value::Object(m) if !m.is_empty() => {
+                            lines.push(format!("{pad}{k}:\n{}", render_yaml(v, indent + 2)));
+                        }
+                        Value::Array(a) if !a.is_empty() => {
+                            lines.push(format!("{pad}{k}:\n{}", render_yaml(v, indent + 2)));
+                        }
+                        _ => lines.push(format!("{pad}{k}: {}", render_yaml(v, indent + 2))),
+                    }
+                }
+                lines.join("\n")
+            }
+        }
+    }
+
+    fn yaml_scalar(s: &str) -> String {
+        let needs_quote = s.is_empty()
+            || s.contains('\n')
+            || s.contains(':')
+            || s.contains('#')
+            || s.starts_with(' ')
+            || s.ends_with(' ')
+            || matches!(s, "true" | "false" | "null" | "yes" | "no");
+        if needs_quote {
+            serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+        } else {
+            s.to_string()
+        }
+    }
+
+    fn scalar_text(v: &Value) -> String {
+        match v {
+            Value::Null => "null".to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string(other).unwrap_or_default(),
+        }
+    }
+
+    pub fn project_fields(val: Value, fields_csv: &str) -> Value {
+        let fields: Vec<String> = fields_csv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if fields.is_empty() {
+            return val;
+        }
+        match val {
+            Value::Object(mut map) => {
+                if let Some(Value::Array(items)) = map.remove("items") {
+                    let projected_items: Vec<Value> = items
+                        .into_iter()
+                        .map(|item| project_object(item, &fields))
+                        .collect();
+                    let mut out = Map::new();
+                    out.insert("items".to_string(), Value::Array(projected_items));
+                    for (k, v) in map {
+                        out.insert(k, v);
+                    }
+                    Value::Object(out)
+                } else {
+                    project_object(Value::Object(map), &fields)
+                }
+            }
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| project_object(item, &fields))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    fn project_object(val: Value, fields: &[String]) -> Value {
+        let Value::Object(mut map) = val else {
+            return val;
+        };
+        let mut out = Map::new();
+        for f in fields {
+            if let Some(v) = map.remove(f) {
+                out.insert(f.clone(), v);
+            }
+        }
+        Value::Object(out)
+    }
+
+    pub fn percent_encode(input: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(input.len());
+        for b in input.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    pub fn confirm_destructive(cmd: &str, yes: bool, no_input: bool) -> Result<(), CliError> {
+        if yes {
+            return Ok(());
+        }
+        let interactive = !no_input
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal();
+        if !interactive {
+            return Err(CliError::new(
+                ErrorKind::ConfirmationRequired,
+                format!("Destructive command '{cmd}' requires --yes without a TTY"),
+            )
+            .with_hint("Re-run with --yes to confirm or --dry-run to preview"));
+        }
+        eprint!("Confirm destructive command '{cmd}'? [y/N]: ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return Err(CliError::new(
+                ErrorKind::ConfirmationRequired,
+                format!("Confirmation aborted for '{cmd}'"),
+            ));
+        }
+        let ans = line.trim().to_ascii_lowercase();
+        if ans == "y" || ans == "yes" {
+            Ok(())
+        } else {
+            Err(CliError::new(
+                ErrorKind::ConfirmationRequired,
+                format!("Destructive command '{cmd}' was not confirmed"),
+            )
+            .with_hint("Re-run with --yes to bypass interactive confirmation"))
+        }
+    }
+
+    pub fn redact_headers(headers: &[(String, String)]) -> Vec<Value> {
+        const SENSITIVE: &[&str] = &[
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie",
+            "x-api-key",
+            "api-key",
+            "x-auth-token",
+            "x-csrf-token",
+            "x-xsrf-token",
+            "x-amz-security-token",
+        ];
+        headers
+            .iter()
+            .map(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                let value = if SENSITIVE.contains(&lower.as_str()) {
+                    if (lower == "authorization" || lower == "proxy-authorization")
+                        && let Some((scheme, _)) = v.split_once(' ')
+                    {
+                        format!("{scheme} <REDACTED>")
+                    } else {
+                        "<REDACTED>".to_string()
+                    }
+                } else {
+                    v.clone()
+                };
+                json!({"name": k, "value": value})
+            })
+            .collect()
+    }
+
+    pub struct WireRequestSpec {
+        pub command: &'static str,
+        pub method: &'static str,
+        pub base_url: String,
+        pub path_and_query: String,
+        pub headers: Vec<(String, String)>,
+        pub body: Option<Value>,
+    }
+
+    pub struct HttpResponse {
+        pub status: u16,
+        pub headers: Vec<(String, String)>,
+        pub body: Vec<u8>,
+    }
+
+    pub fn build_dry_run_preview(req: &WireRequestSpec) -> Value {
+        let full_url = format!(
+            "{}{}",
+            req.base_url.trim_end_matches('/'),
+            req.path_and_query
+        );
+        json!({
+            "dry_run": true,
+            "command": req.command,
+            "method": req.method,
+            "url": full_url,
+            "headers": redact_headers(&req.headers),
+            "body": req.body,
+        })
+    }
+
+    pub fn execute_http11(
+        req: &WireRequestSpec,
+        non_idempotent_without_key: bool,
+    ) -> Result<HttpResponse, CliError> {
+        let (host_header, connect_addr, base_prefix) = parse_http_base_url(&req.base_url)?;
+        let target = if base_prefix.is_empty() || base_prefix == "/" {
+            req.path_and_query.clone()
+        } else {
+            format!(
+                "{}{}",
+                base_prefix.trim_end_matches('/'),
+                req.path_and_query
+            )
+        };
+
+        let body_bytes = match &req.body {
+            Some(v) => serde_json::to_vec(v).map_err(|e| {
+                CliError::new(ErrorKind::Internal, format!("failed to encode request body: {e}"))
+            })?,
+            None => Vec::new(),
+        };
+
+        let addrs: Vec<_> = connect_addr
+            .to_socket_addrs()
+            .map_err(|e| {
+                let mut err = CliError::new(
+                    ErrorKind::Network,
+                    format!("failed to resolve '{connect_addr}': {e}"),
+                );
+                if non_idempotent_without_key {
+                    err = err.with_retryable(false);
+                }
+                err
+            })?
+            .collect();
+        let addr = addrs.first().copied().ok_or_else(|| {
+            let mut err = CliError::new(
+                ErrorKind::Network,
+                format!("no socket address resolved for '{connect_addr}'"),
+            );
+            if non_idempotent_without_key {
+                err = err.with_retryable(false);
+            }
+            err
+        })?;
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| {
+            let mut err = CliError::new(
+                ErrorKind::Network,
+                format!("failed to connect to '{connect_addr}': {e}"),
+            );
+            if non_idempotent_without_key {
+                err = err.with_retryable(false);
+            }
+            err
+        })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let mut wire = format!("{} {target} HTTP/1.1\r\n", req.method);
+        let has_host = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+        if !has_host {
+            wire.push_str(&format!("Host: {}\r\n", strip_crlf(&host_header)));
+        }
+        for (k, v) in &req.headers {
+            wire.push_str(&format!("{}: {}\r\n", strip_crlf(k), strip_crlf(v)));
+        }
+        let has_cl = req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+        if !body_bytes.is_empty() && !has_cl {
+            wire.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        }
+        let has_conn = req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
+        if !has_conn {
+            wire.push_str("Connection: close\r\n");
+        }
+        wire.push_str("\r\n");
+
+        stream.write_all(wire.as_bytes()).map_err(|e| {
+            let mut err = CliError::new(ErrorKind::Network, format!("request write failed: {e}"));
+            if non_idempotent_without_key {
+                err = err.with_retryable(false);
+            }
+            err
+        })?;
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes).map_err(|e| {
+                let mut err = CliError::new(ErrorKind::Network, format!("body write failed: {e}"));
+                if non_idempotent_without_key {
+                    err = err.with_retryable(false);
+                }
+                err
+            })?;
+        }
+        let _ = stream.flush();
+
+        read_http11_response(stream, non_idempotent_without_key)
+    }
+
+    fn strip_crlf(s: &str) -> String {
+        s.chars().filter(|&c| c != '\r' && c != '\n').collect()
+    }
+
+    fn parse_http_base_url(base_url: &str) -> Result<(String, String, String), CliError> {
+        let trimmed = base_url.trim();
+        if trimmed.starts_with("https://") {
+            return Err(CliError::new(
+                ErrorKind::Network,
+                format!("HTTPS transport for '{trimmed}' is not enabled in standalone HTTP/1.1 mode"),
+            )
+            .with_hint(format!(
+                "Set {}=http://127.0.0.1:<port> for offline replay or local TLS-terminating proxy",
+                super::BASE_URL_ENV
+            )));
+        }
+        let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
+            CliError::new(
+                ErrorKind::Usage,
+                format!("invalid base URL '{trimmed}'; expected http://host[:port]"),
+            )
+        })?;
+        let (authority, prefix) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return Err(CliError::new(
+                ErrorKind::Usage,
+                format!("missing host in base URL '{trimmed}'"),
+            ));
+        }
+        let connect_addr = if authority.starts_with('[') {
+            if authority.contains("]:") {
+                authority.to_string()
+            } else {
+                format!("{authority}:80")
+            }
+        } else if authority.contains(':') {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        };
+        Ok((authority.to_string(), connect_addr, prefix.to_string()))
+    }
+
+    fn read_http11_response(
+        stream: TcpStream,
+        non_idempotent_without_key: bool,
+    ) -> Result<HttpResponse, CliError> {
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        let n = reader.read_line(&mut status_line).map_err(|e| {
+            let mut err = CliError::new(ErrorKind::Network, format!("failed reading HTTP status: {e}"));
+            if non_idempotent_without_key {
+                err = err.with_retryable(false);
+            }
+            err
+        })?;
+        if n == 0 {
+            return Err(CliError::new(ErrorKind::Network, "empty HTTP response from server"));
+        }
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                CliError::new(
+                    ErrorKind::Network,
+                    format!("malformed HTTP status line: '{}'", status_line.trim()),
+                )
+            })?;
+
+        let mut headers = Vec::new();
+        let mut content_len: Option<usize> = None;
+        let mut chunked = false;
+        loop {
+            let mut line = String::new();
+            let read_n = reader.read_line(&mut line).map_err(|e| {
+                CliError::new(ErrorKind::Network, format!("failed reading HTTP headers: {e}"))
+            })?;
+            if read_n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let val = v.trim().to_string();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = val.parse().ok();
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+                headers.push((k.trim().to_string(), val));
+            }
+        }
+
+        let body = if chunked {
+            read_chunked_body(&mut reader)?
+        } else if let Some(len) = content_len {
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).map_err(|e| {
+                CliError::new(ErrorKind::Network, format!("failed reading HTTP body: {e}"))
+            })?;
+            buf
+        } else {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).map_err(|e| {
+                CliError::new(ErrorKind::Network, format!("failed reading HTTP body: {e}"))
+            })?;
+            buf
+        };
+
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, CliError> {
+        let mut out = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            let n = reader.read_line(&mut size_line).map_err(|e| {
+                CliError::new(ErrorKind::Network, format!("failed reading chunk size: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex_part, 16).map_err(|e| {
+                CliError::new(ErrorKind::Network, format!("invalid chunk size '{hex_part}': {e}"))
+            })?;
+            if size == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; size];
+            reader.read_exact(&mut chunk).map_err(|e| {
+                CliError::new(ErrorKind::Network, format!("failed reading chunk payload: {e}"))
+            })?;
+            out.extend_from_slice(&chunk);
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+        Ok(out)
+    }
+
+    pub fn map_http_status_error(resp: &HttpResponse) -> Option<CliError> {
+        if (200..=299).contains(&resp.status) {
+            return None;
+        }
+        let body_text = String::from_utf8_lossy(&resp.body);
+        let snippet: String = body_text.chars().take(240).collect();
+        let kind = match resp.status {
+            400 | 422 => ErrorKind::Usage,
+            401 | 403 => ErrorKind::Auth,
+            404 => ErrorKind::NotFound,
+            409 | 412 => ErrorKind::Conflict,
+            429 => ErrorKind::RateLimit,
+            500..=599 => ErrorKind::Internal,
+            _ => ErrorKind::Usage,
+        };
+        let mut err = CliError::new(
+            kind,
+            format!("HTTP {} from server: {}", resp.status, snippet.trim()),
+        );
+        if resp.status == 429
+            && let Some((_, ra)) = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        {
+            err = err.with_details(json!({"retry_after": ra}));
+        }
+        Some(err)
+    }
+
+    pub fn render_completions(cli_name: &str, cmds: &[&str], shell: &str) -> Result<String, CliError> {
+        let joined = cmds.join(" ");
+        let fn_name = cli_name.replace('-', "_");
+        match shell.to_ascii_lowercase().as_str() {
+            "bash" => Ok(format!(
+                "_{fn_name}_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W \"{joined}\" -- \"$cur\") )\n}}\ncomplete -F _{fn_name}_completions {cli_name}\n"
+            )),
+            "zsh" => Ok(format!(
+                "#compdef {cli_name}\n_{fn_name}() {{\n  local -a commands\n  commands=({joined})\n  _describe 'command' commands\n}}\ncompdef _{fn_name} {cli_name}\n"
+            )),
+            "fish" => {
+                let mut out = String::new();
+                for c in cmds {
+                    out.push_str(&format!("complete -c {cli_name} -f -a '{c}'\n"));
+                }
+                Ok(out)
+            }
+            "powershell" => {
+                let quoted = cmds
+                    .iter()
+                    .map(|c| format!("'{c}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(format!(
+                    "Register-ArgumentCompleter -Native -CommandName '{cli_name}' -ScriptBlock {{\n  param($wordToComplete)\n  @({quoted}) | Where-Object {{ $_ -like \"$wordToComplete*\" }}\n}}\n"
+                ))
+            }
+            "elvish" => Ok(format!(
+                "set edit:completion:arg-completer[{cli_name}] = {{|@args|\n  put {joined}\n}}\n"
+            )),
+            other => Err(CliError::new(
+                ErrorKind::Usage,
+                format!("unsupported shell '{other}'; expected bash, zsh, fish, powershell, or elvish"),
+            )),
+        }
+    }
+}
+"####;
+
+#[allow(clippy::too_many_arguments)]
+fn emit_trie_level<'a>(
+    enum_name: &str,
+    nodes: &BTreeMap<String, CmdNode<'a>>,
+    counter: &mut usize,
+    extra_enums: &mut String,
+    arg_structs: &mut String,
+    handler_fns: &mut String,
+    variants_out: &mut String,
+    match_arms_out: &mut String,
+    env_prefix: &str,
+    reserved_variants: &[&str],
+) {
+    let mut used_variants: BTreeSet<String> =
+        reserved_variants.iter().map(|s| (*s).to_string()).collect();
+
+    for (seg, node) in nodes {
+        let variant = unique_pascal_ident(seg, &mut used_variants);
+        let seg_lit = rust_str_lit(seg);
+
+        if node.children.is_empty() {
+            if let Some(ep) = node.leaf {
+                *counter += 1;
+                let plan = build_endpoint_plan(ep, *counter);
+                emit_endpoint_struct_and_handler(&plan, env_prefix, arg_structs, handler_fns);
+                let about_lit = rust_str_lit(&ep.description);
+                variants_out.push_str(&format!(
+                    "    #[command(name = {seg_lit}, about = {about_lit})]\n    {variant}(Box<{}>),\n",
+                    plan.struct_name
+                ));
+                match_arms_out.push_str(&format!(
+                    "        {enum_name}::{variant}(args) => {}(*args, global),\n",
+                    plan.handler_fn
+                ));
+            }
+        } else {
+            *counter += 1;
+            let child_enum = format!("SubCmd{}", *counter);
+            let child_dispatch = format!("dispatch_sub_{}", *counter);
+            let mut child_variants = String::new();
+            let mut child_arms = String::new();
+
+            emit_trie_level(
+                &child_enum,
+                &node.children,
+                counter,
+                extra_enums,
+                arg_structs,
+                handler_fns,
+                &mut child_variants,
+                &mut child_arms,
+                env_prefix,
+                &[],
+            );
+
+            extra_enums.push_str(&format!(
+                "#[derive(Debug, Subcommand)]\nenum {child_enum} {{\n{child_variants}}}\n\n"
+            ));
+            extra_enums.push_str(&format!(
+                "fn {child_dispatch}(cmd: {child_enum}, global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{\n    match cmd {{\n{child_arms}    }}\n}}\n\n"
+            ));
+
+            if let Some(ep) = node.leaf {
+                *counter += 1;
+                let plan = build_endpoint_plan(ep, *counter);
+                emit_endpoint_struct_and_handler(&plan, env_prefix, arg_structs, handler_fns);
+                let about_lit = rust_str_lit(&ep.description);
+                variants_out.push_str(&format!(
+                    "    #[command(name = {seg_lit}, about = {about_lit})]\n    {variant} {{\n        #[command(flatten)]\n        args: Box<{}>,\n        #[command(subcommand)]\n        command: Option<{child_enum}>,\n    }},\n",
+                    plan.struct_name
+                ));
+                match_arms_out.push_str(&format!(
+                    "        {enum_name}::{variant} {{ args, command }} => match command {{\n            Some(sub) => {child_dispatch}(sub, global),\n            None => {}(*args, global),\n        }},\n",
+                    plan.handler_fn
+                ));
+            } else {
+                let about_lit = rust_str_lit(&format!("Commands for {seg}"));
+                variants_out.push_str(&format!(
+                    "    #[command(name = {seg_lit}, about = {about_lit})]\n    {variant} {{\n        #[command(subcommand)]\n        command: {child_enum},\n    }},\n"
+                ));
+                match_arms_out.push_str(&format!(
+                    "        {enum_name}::{variant} {{ command }} => {child_dispatch}(command, global),\n"
+                ));
+            }
+        }
+    }
+}
+
+fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> {
+    let struct_name = format!("EndpointArgs{id}");
+    let handler_fn = format!("handle_endpoint_{id}");
+    let mut bindings = Vec::new();
+    let mut used_flags: BTreeSet<String> = RESERVED_GLOBAL_FLAGS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let mut used_fields: BTreeSet<String> = BTreeSet::new();
+
+    for p in &ep.params {
+        let help = p
+            .description
+            .clone()
+            .unwrap_or_else(|| format!("Parameter '{}'", p.name));
+        let (clap_long, raw_field_base) = if p.cli_flag.starts_with('-') {
+            let trimmed = p.cli_flag.trim_start_matches('-').to_string();
+            let candidate = if trimmed.is_empty() {
+                p.name.replace('_', "-")
+            } else {
+                trimmed
+            };
+            let long_name = if RESERVED_GLOBAL_FLAGS.contains(&candidate.as_str()) {
+                format!("param-{candidate}")
+            } else {
+                candidate
+            };
+            if !used_flags.insert(long_name.clone()) {
+                continue;
+            }
+            (Some(long_name.clone()), long_name)
+        } else {
+            let base = if p.cli_flag.is_empty() {
+                p.name.clone()
+            } else {
+                p.cli_flag.clone()
+            };
+            (None, base)
+        };
+
+        let rust_type = match (p.param_type.as_str(), p.required) {
+            ("integer", true) => RustArgType::I64Req,
+            ("integer", false) => RustArgType::I64Opt,
+            ("number", true) => RustArgType::F64Req,
+            ("number", false) => RustArgType::F64Opt,
+            ("boolean", true) => RustArgType::BoolReq,
+            ("boolean", false) => RustArgType::BoolOpt,
+            (_, true) => RustArgType::StringReq,
+            (_, false) => RustArgType::StringOpt,
+        };
+
+        let field_ident = unique_arg_field(&raw_field_base, &mut used_fields);
+        bindings.push(FieldBinding {
+            field_ident,
+            clap_long,
+            rust_type,
+            help,
+            kind: BindingKind::Param {
+                wire_name: p.name.clone(),
+                location: p.location,
+            },
+        });
+    }
+
+    // Wire pagination & --fields for unbounded data commands (matching compile_target_to_clispec).
+    if ep.output_kind == OutputKind::Data && ep.cardinality == Some(Cardinality::Unbounded) {
+        if used_flags.insert("limit".to_string()) {
+            let field_ident = unique_arg_field("limit", &mut used_fields);
+            bindings.push(FieldBinding {
+                field_ident,
+                clap_long: Some("limit".to_string()),
+                rust_type: RustArgType::I64Opt,
+                help: "Maximum items per page".to_string(),
+                kind: BindingKind::Param {
+                    wire_name: "limit".to_string(),
+                    location: ParamLocation::Query,
+                },
+            });
+        }
+        if let Some(pag) = &ep.pagination {
+            match pag.style {
+                PaginationStyle::Cursor => {
+                    if let Some(carg) = &pag.cursor_arg {
+                        let long = carg.trim_start_matches('-').to_string();
+                        if !long.is_empty() && used_flags.insert(long.clone()) {
+                            let wire_name = long.replace('-', "_");
+                            let field_ident = unique_arg_field(&long, &mut used_fields);
+                            bindings.push(FieldBinding {
+                                field_ident,
+                                clap_long: Some(long),
+                                rust_type: RustArgType::StringOpt,
+                                help: "Cursor for next page".to_string(),
+                                kind: BindingKind::Param {
+                                    wire_name,
+                                    location: ParamLocation::Query,
+                                },
+                            });
+                        }
+                    }
+                }
+                PaginationStyle::Offset => {
+                    if let Some(oarg) = &pag.offset_arg {
+                        let long = oarg.trim_start_matches('-').to_string();
+                        if !long.is_empty() && used_flags.insert(long.clone()) {
+                            let wire_name = long.replace('-', "_");
+                            let field_ident = unique_arg_field(&long, &mut used_fields);
+                            bindings.push(FieldBinding {
+                                field_ident,
+                                clap_long: Some(long),
+                                rust_type: RustArgType::I64Opt,
+                                help: "Offset into collection".to_string(),
+                                kind: BindingKind::Param {
+                                    wire_name,
+                                    location: ParamLocation::Query,
+                                },
+                            });
+                        }
+                    }
+                }
+                PaginationStyle::None => {}
+            }
+        }
+        if used_flags.insert("fields".to_string()) {
+            let field_ident = unique_arg_field("fields", &mut used_fields);
+            bindings.push(FieldBinding {
+                field_ident,
+                clap_long: Some("fields".to_string()),
+                rust_type: RustArgType::StringOpt,
+                help: "Comma-separated output fields to project".to_string(),
+                kind: BindingKind::Fields,
+            });
+        }
+    }
+
+    if ep.effects != Effects::ReadOnly && used_flags.insert("dry-run".to_string()) {
+        let field_ident = unique_arg_field("dry-run", &mut used_fields);
+        bindings.push(FieldBinding {
+            field_ident,
+            clap_long: Some("dry-run".to_string()),
+            rust_type: RustArgType::BoolFlag,
+            help: "Preview redacted wire request without executing".to_string(),
+            kind: BindingKind::DryRun,
+        });
+    }
+
+    if ep.destructive && used_flags.insert("yes".to_string()) {
+        let field_ident = unique_arg_field("yes", &mut used_fields);
+        bindings.push(FieldBinding {
+            field_ident,
+            clap_long: Some("yes".to_string()),
+            rust_type: RustArgType::BoolFlag,
+            help: "Confirm destructive operation without a TTY".to_string(),
+            kind: BindingKind::Yes,
+        });
+    }
+
+    if ep.effects == Effects::NonIdempotent && used_flags.insert("idempotency-key".to_string()) {
+        let field_ident = unique_arg_field("idempotency-key", &mut used_fields);
+        bindings.push(FieldBinding {
+            field_ident,
+            clap_long: Some("idempotency-key".to_string()),
+            rust_type: RustArgType::StringOpt,
+            help: "Caller-supplied key making retries safe".to_string(),
+            kind: BindingKind::IdempotencyKey,
+        });
+    }
+
+    EndpointPlan {
+        ep,
+        struct_name,
+        handler_fn,
+        bindings,
+    }
+}
+
+fn emit_endpoint_struct_and_handler(
+    plan: &EndpointPlan<'_>,
+    env_prefix: &str,
+    arg_structs: &mut String,
+    handler_fns: &mut String,
+) {
+    // 1. Emit clap::Args struct
+    arg_structs.push_str(&format!(
+        "#[derive(Debug, clap::Args)]\nstruct {} {{\n",
+        plan.struct_name
+    ));
+    for b in &plan.bindings {
+        let help_lit = rust_str_lit(&b.help);
+        let ty_str = match b.rust_type {
+            RustArgType::StringReq => "String",
+            RustArgType::StringOpt => "Option<String>",
+            RustArgType::I64Req => "i64",
+            RustArgType::I64Opt => "Option<i64>",
+            RustArgType::F64Req => "f64",
+            RustArgType::F64Opt => "Option<f64>",
+            RustArgType::BoolReq | RustArgType::BoolFlag => "bool",
+            RustArgType::BoolOpt => "Option<bool>",
+        };
+        let attr = match (&b.clap_long, b.rust_type) {
+            (Some(long), RustArgType::BoolReq) => format!(
+                "#[arg(long = {}, action = clap::ArgAction::Set, help = {help_lit})]",
+                rust_str_lit(long)
+            ),
+            (
+                Some(long),
+                RustArgType::I64Req
+                | RustArgType::I64Opt
+                | RustArgType::F64Req
+                | RustArgType::F64Opt,
+            ) => format!(
+                "#[arg(long = {}, allow_hyphen_values = true, help = {help_lit})]",
+                rust_str_lit(long)
+            ),
+            (Some(long), _) => format!("#[arg(long = {}, help = {help_lit})]", rust_str_lit(long)),
+            (None, _) => format!("#[arg(help = {help_lit})]"),
+        };
+        arg_structs.push_str(&format!("    {attr}\n    {}: {ty_str},\n", b.field_ident));
+    }
+    arg_structs.push_str("}\n\n");
+
+    // 2. Emit endpoint handler function
+    let ep = plan.ep;
+    let cmd_lit = rust_str_lit(&ep.command_path);
+    let method_lit = rust_str_lit(&ep.method);
+    let path_tpl_lit = rust_str_lit(&ep.path_template);
+    let read_only_env_name = format!("{env_prefix}_READ_ONLY");
+    let read_only_hint = rust_str_lit(&format!(
+        "Remove --read-only or unset {read_only_env_name} to allow mutations"
+    ));
+
+    let has_path_params = plan.bindings.iter().any(|b| {
+        matches!(
+            b.kind,
+            BindingKind::Param {
+                location: ParamLocation::Path,
+                ..
+            }
+        )
+    });
+    let has_body_params = plan.bindings.iter().any(|b| {
+        matches!(
+            b.kind,
+            BindingKind::Param {
+                location: ParamLocation::Body,
+                ..
+            }
+        )
+    });
+
+    let mut body = String::new();
+    body.push_str(&format!(
+        "fn {}(args: {}, global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{\n",
+        plan.handler_fn, plan.struct_name
+    ));
+    body.push_str("    let _ = (&args, global);\n");
+
+    // Hard rail: --read-only blocks any mutating command before execution.
+    if ep.effects != Effects::ReadOnly {
+        body.push_str(&format!(
+            "    if global.read_only {{\n        return Err(runtime::CliError::new(\n            runtime::ErrorKind::PolicyDenied,\n            format!(\"Command '{{}}' is mutating and blocked by --read-only\", {cmd_lit}),\n        )\n        .with_hint({read_only_hint}));\n    }}\n"
+        ));
+    }
+
+    if has_path_params {
+        body.push_str(&format!("    let mut path = {path_tpl_lit}.to_string();\n"));
+    } else {
+        body.push_str(&format!("    let path = {path_tpl_lit}.to_string();\n"));
+    }
+    body.push_str("    let mut query_pairs: Vec<(String, String)> = Vec::new();\n");
+    body.push_str("    let mut headers: Vec<(String, String)> = Vec::new();\n");
+    body.push_str("    let mut cookies: Vec<String> = Vec::new();\n");
+    if has_body_params {
+        body.push_str("    let mut body_map: serde_json::Map<String, Value> = serde_json::Map::new();\n");
+    }
+
+    for (hk, hv) in &ep.static_headers {
+        body.push_str(&format!(
+            "    headers.push(({}.to_string(), {}.to_string()));\n",
+            rust_str_lit(hk),
+            rust_str_lit(hv)
+        ));
+    }
+
+    body.push_str("    apply_auth_to_request(&mut headers, &mut query_pairs, &mut cookies);\n");
+
+    let mut dry_run_field: Option<String> = None;
+    let mut yes_field: Option<String> = None;
+    let mut fields_field: Option<String> = None;
+    let mut idem_field: Option<String> = None;
+
+    for b in &plan.bindings {
+        match &b.kind {
+            BindingKind::DryRun => dry_run_field = Some(b.field_ident.clone()),
+            BindingKind::Yes => yes_field = Some(b.field_ident.clone()),
+            BindingKind::Fields => fields_field = Some(b.field_ident.clone()),
+            BindingKind::IdempotencyKey => idem_field = Some(b.field_ident.clone()),
+            BindingKind::Param {
+                wire_name,
+                location,
+            } => {
+                let wire_lit = rust_str_lit(wire_name);
+                let placeholder_lit = rust_str_lit(&format!("{{{wire_name}}}"));
+                let f = &b.field_ident;
+                let is_opt = matches!(
+                    b.rust_type,
+                    RustArgType::StringOpt
+                        | RustArgType::I64Opt
+                        | RustArgType::F64Opt
+                        | RustArgType::BoolOpt
+                );
+
+                match location {
+                    ParamLocation::Path => {
+                        if is_opt {
+                            body.push_str(&format!(
+                                "    if let Some(ref v) = args.{f} {{\n        path = path.replace({placeholder_lit}, &runtime::percent_encode(&v.to_string()));\n    }}\n"
+                            ));
+                        } else {
+                            body.push_str(&format!(
+                                "    path = path.replace({placeholder_lit}, &runtime::percent_encode(&args.{f}.to_string()));\n"
+                            ));
+                        }
+                    }
+                    ParamLocation::Query => {
+                        if is_opt {
+                            body.push_str(&format!(
+                                "    if let Some(ref v) = args.{f} {{\n        query_pairs.push(({wire_lit}.to_string(), v.to_string()));\n    }}\n"
+                            ));
+                        } else {
+                            body.push_str(&format!(
+                                "    query_pairs.push(({wire_lit}.to_string(), args.{f}.to_string()));\n"
+                            ));
+                        }
+                    }
+                    ParamLocation::Header => {
+                        if is_opt {
+                            body.push_str(&format!(
+                                "    if let Some(ref v) = args.{f} {{\n        headers.push(({wire_lit}.to_string(), v.to_string()));\n    }}\n"
+                            ));
+                        } else {
+                            body.push_str(&format!(
+                                "    headers.push(({wire_lit}.to_string(), args.{f}.to_string()));\n"
+                            ));
+                        }
+                    }
+                    ParamLocation::Cookie => {
+                        if is_opt {
+                            body.push_str(&format!(
+                                "    if let Some(ref v) = args.{f} {{\n        cookies.push(format!(\"{{}}={{}}\", {wire_lit}, v));\n    }}\n"
+                            ));
+                        } else {
+                            body.push_str(&format!(
+                                "    cookies.push(format!(\"{{}}={{}}\", {wire_lit}, args.{f}));\n"
+                            ));
+                        }
+                    }
+                    ParamLocation::Body => {
+                        if is_opt {
+                            body.push_str(&format!(
+                                "    if let Some(ref v) = args.{f} {{\n        body_map.insert({wire_lit}.to_string(), json!(v));\n    }}\n"
+                            ));
+                        } else {
+                            body.push_str(&format!(
+                                "    body_map.insert({wire_lit}.to_string(), json!(args.{f}));\n"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Wire --idempotency-key header
+    let idem_header_name = ep
+        .idempotency_header
+        .as_deref()
+        .unwrap_or("Idempotency-Key");
+    let idem_header_lit = rust_str_lit(idem_header_name);
+    if let Some(f) = &idem_field {
+        body.push_str(&format!(
+            "    let has_idem_key = args.{f}.is_some();\n    if let Some(ref key) = args.{f} {{\n        headers.push(({idem_header_lit}.to_string(), key.clone()));\n    }}\n"
+        ));
+    } else {
+        body.push_str("    let has_idem_key = false;\n");
+    }
+
+    body.push_str(
+        "    if !cookies.is_empty() {\n        headers.push((\"Cookie\".to_string(), cookies.join(\"; \")));\n    }\n",
+    );
+    if has_body_params {
+        body.push_str(
+            "    let body_val = if body_map.is_empty() {\n        None\n    } else {\n        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"content-type\")) {\n            headers.push((\"Content-Type\".to_string(), \"application/json\".to_string()));\n        }\n        Some(Value::Object(body_map))\n    };\n",
+        );
+    } else {
+        body.push_str("    let body_val: Option<Value> = None;\n");
+    }
+
+    body.push_str(
+        "    let path_and_query = if query_pairs.is_empty() {\n        path\n    } else {\n        let q = query_pairs\n            .iter()\n            .map(|(k, v)| format!(\"{}={}\", runtime::percent_encode(k), runtime::percent_encode(v)))\n            .collect::<Vec<_>>()\n            .join(\"&\");\n        format!(\"{path}?{q}\")\n    };\n",
+    );
+
+    body.push_str(&format!(
+        "    let req = runtime::WireRequestSpec {{\n        command: {cmd_lit},\n        method: {method_lit},\n        base_url: effective_base_url(),\n        path_and_query,\n        headers,\n        body: body_val,\n    }};\n"
+    ));
+
+    // --dry-run preview (redacted wire preview, zero network)
+    if let Some(f) = &dry_run_field {
+        body.push_str(&format!(
+            "    if args.{f} {{\n        return Ok(runtime::CommandOutput::Data(runtime::build_dry_run_preview(&req)));\n    }}\n"
+        ));
+    }
+
+    // Destructive non-TTY refusal (--yes)
+    if ep.destructive {
+        if let Some(f) = &yes_field {
+            body.push_str(&format!(
+                "    runtime::confirm_destructive({cmd_lit}, args.{f}, global.no_input)?;\n"
+            ));
+        } else {
+            body.push_str(&format!(
+                "    runtime::confirm_destructive({cmd_lit}, false, global.no_input)?;\n"
+            ));
+        }
+    }
+
+    let non_idemp_flag = if ep.effects == Effects::NonIdempotent {
+        "!has_idem_key"
+    } else {
+        "false"
+    };
+    body.push_str(&format!(
+        "    let _ = has_idem_key;\n    let resp = runtime::execute_http11(&req, {non_idemp_flag})?;\n    if let Some(err) = runtime::map_http_status_error(&resp) {{\n        return Err(err);\n    }}\n"
+    ));
+
+    match ep.output_kind {
+        OutputKind::Opaque => {
+            body.push_str("    Ok(runtime::CommandOutput::Opaque(resp.body))\n");
+        }
+        OutputKind::Stream => {
+            body.push_str(
+                "    Ok(runtime::CommandOutput::Stream(String::from_utf8_lossy(&resp.body).into_owned()))\n",
+            );
+        }
+        OutputKind::Data => {
+            body.push_str(
+                "    let parsed: Value = if resp.body.is_empty() {\n        json!({\"ok\": true, \"status\": resp.status})\n    } else {\n        serde_json::from_slice(&resp.body).unwrap_or_else(|_| {\n            json!({\"status\": resp.status, \"body\": String::from_utf8_lossy(&resp.body)})\n        })\n    };\n",
+            );
+            if let Some(f) = &fields_field {
+                body.push_str(&format!(
+                    "    let output = match args.{f}.as_deref() {{\n        Some(csv) => runtime::project_fields(parsed, csv),\n        None => parsed,\n    }};\n    Ok(runtime::CommandOutput::Data(output))\n"
+                ));
+            } else {
+                body.push_str("    Ok(runtime::CommandOutput::Data(parsed))\n");
+            }
+        }
+    }
+
+    body.push_str("}\n\n");
+    handler_fns.push_str(&body);
+}
+
+fn render_auth_check_fn(auth: &AuthFlow, env_prefix: &str) -> String {
+    match auth {
+        AuthFlow::None => {
+            "fn check_auth_state() -> (&'static str, bool) {\n    (\"none\", true)\n}\n".to_string()
+        }
+        AuthFlow::BearerToken { env_var, .. } => format!(
+            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"bearer_token\", ok)\n}}\n",
+            rust_str_lit(env_var)
+        ),
+        AuthFlow::ApiKey { env_var, .. } => format!(
+            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"api_key\", ok)\n}}\n",
+            rust_str_lit(env_var)
+        ),
+        AuthFlow::OAuth2Pkce { .. } => format!(
+            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"oauth2_pkce\", ok)\n}}\n",
+            rust_str_lit(&format!("{env_prefix}_TOKEN"))
+        ),
+        AuthFlow::OAuth2DeviceCode { .. } => format!(
+            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"oauth2_device_code\", ok)\n}}\n",
+            rust_str_lit(&format!("{env_prefix}_TOKEN"))
+        ),
+        AuthFlow::BrowserSession { .. } => format!(
+            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"browser_session\", ok)\n}}\n",
+            rust_str_lit(&format!("{env_prefix}_COOKIE"))
+        ),
+        AuthFlow::MutualTls {
+            cert_env_var,
+            key_env_var,
+        } => format!(
+            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())\n        && std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"mutual_tls\", ok)\n}}\n",
+            rust_str_lit(cert_env_var),
+            rust_str_lit(key_env_var)
+        ),
+        AuthFlow::HmacSigning { .. } => format!(
+            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"hmac_signing\", ok)\n}}\n",
+            rust_str_lit(&format!("{env_prefix}_API_SECRET"))
+        ),
+    }
+}
+
+fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
+    let sig = "#[allow(dead_code)]\nfn apply_auth_to_request(headers: &mut Vec<(String, String)>, query: &mut Vec<(String, String)>, cookies: &mut Vec<String>) {\n    let _ = (&headers, &query, &cookies);\n";
+    let body = match auth {
+        AuthFlow::None | AuthFlow::MutualTls { .. } | AuthFlow::HmacSigning { .. } => String::new(),
+        AuthFlow::BearerToken { env_var, .. } => format!(
+            "    if let Ok(tok) = std::env::var({}) && !tok.trim().is_empty() {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{}}\", tok.trim())));\n    }}\n",
+            rust_str_lit(env_var)
+        ),
+        AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => format!(
+            "    if let Ok(tok) = std::env::var({}) && !tok.trim().is_empty() {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{}}\", tok.trim())));\n    }}\n",
+            rust_str_lit(&format!("{env_prefix}_TOKEN"))
+        ),
+        AuthFlow::ApiKey {
+            placement,
+            name,
+            env_var,
+        } => {
+            let env_lit = rust_str_lit(env_var);
+            let name_lit = rust_str_lit(name);
+            match placement {
+                ParamLocation::Header => format!(
+                    "    if let Ok(key) = std::env::var({env_lit}) && !key.trim().is_empty() {{\n        headers.push(({name_lit}.to_string(), key.trim().to_string()));\n    }}\n"
+                ),
+                ParamLocation::Query => format!(
+                    "    if let Ok(key) = std::env::var({env_lit}) && !key.trim().is_empty() {{\n        query.push(({name_lit}.to_string(), key.trim().to_string()));\n    }}\n"
+                ),
+                ParamLocation::Cookie => format!(
+                    "    if let Ok(key) = std::env::var({env_lit}) && !key.trim().is_empty() {{\n        cookies.push(format!(\"{{}}={{}}\", {name_lit}, key.trim()));\n    }}\n"
+                ),
+                ParamLocation::Path | ParamLocation::Body => String::new(),
+            }
+        }
+        AuthFlow::BrowserSession { csrf_header, .. } => {
+            let cookie_env = rust_str_lit(&format!("{env_prefix}_COOKIE"));
+            let mut s = format!(
+                "    if let Ok(cookie) = std::env::var({cookie_env}) && !cookie.trim().is_empty() {{\n        cookies.push(cookie.trim().to_string());\n    }}\n"
+            );
+            if let Some(csrf) = csrf_header {
+                let csrf_env = rust_str_lit(&format!("{env_prefix}_CSRF_TOKEN"));
+                let csrf_lit = rust_str_lit(csrf);
+                s.push_str(&format!(
+                    "    if let Ok(tok) = std::env::var({csrf_env}) && !tok.trim().is_empty() {{\n        headers.push(({csrf_lit}.to_string(), tok.trim().to_string()));\n    }}\n"
+                ));
+            }
+            s
+        }
+    };
+    format!("{sig}{body}}}\n")
+}
+
+/// Renders `generated/tests/conformance.rs` verifying embedded `schema` JSON and `--help` mentions `schema`.
+pub(crate) fn render_generated_conformance_test(target: &TargetSpec) -> String {
+    let pkg_name = sanitize_crate_name(&target.cli_name);
+    let cli_name_lit = rust_str_lit(&target.cli_name);
+    let bin_env = format!("CARGO_BIN_EXE_{pkg_name}");
+    let bin_env_lit = rust_str_lit(&bin_env);
+
+    format!(
+        r#"#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::process::Command;
+
+#[test]
+fn embedded_schema_is_valid_clispec_v03_json() {{
+    let out = Command::new(env!({bin_env_lit}))
+        .arg("schema")
+        .output()
+        .expect("failed to execute generated binary");
+    assert!(
+        out.status.success(),
+        "schema exited non-zero: stderr={{}}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("schema output must be valid JSON");
+    assert_eq!(doc["clispec"], "0.3");
+    assert_eq!(doc["name"], {cli_name_lit});
+    let commands = doc["commands"]
+        .as_array()
+        .expect("schema.commands must be an array");
+    assert!(
+        commands.iter().any(|c| c["name"] == "schema"),
+        "schema must declare itself in commands"
+    );
+}}
+
+#[test]
+fn root_help_mentions_schema() {{
+    let out = Command::new(env!({bin_env_lit}))
+        .arg("--help")
+        .output()
+        .expect("failed to execute generated binary --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("schema"),
+        "root --help must mention 'schema', got:\n{{stdout}}"
+    );
+}}
+
+#[test]
+fn doctor_and_completions_conform() {{
+    let doc_out = Command::new(env!({bin_env_lit}))
+        .args(["doctor", "-o", "json"])
+        .output()
+        .expect("failed to run doctor");
+    assert!(doc_out.status.success());
+    let val: serde_json::Value =
+        serde_json::from_slice(&doc_out.stdout).expect("doctor must emit valid JSON");
+    assert_eq!(val["ok"], true);
+
+    let comp_out = Command::new(env!({bin_env_lit}))
+        .args(["completions", "bash", "-o", "json"])
+        .output()
+        .expect("failed to run completions");
+    assert!(comp_out.status.success());
+    let text = String::from_utf8_lossy(&comp_out.stdout);
+    assert!(
+        !text.trim_start().starts_with('{{'),
+        "opaque completions must not be wrapped in JSON"
+    );
+}}
+"#
+    )
+}
+
+fn insert_trie<'a>(
+    map: &mut BTreeMap<String, CmdNode<'a>>,
+    tokens: &[&str],
+    ep: &'a EndpointSpec,
+) {
+    let Some((&first, rest)) = tokens.split_first() else {
+        return;
+    };
+    let entry = map.entry(first.to_string()).or_default();
+    if rest.is_empty() {
+        if entry.leaf.is_none() {
+            entry.leaf = Some(ep);
+        }
+    } else {
+        insert_trie(&mut entry.children, rest, ep);
+    }
+}
+
+fn unique_pascal_ident(seg: &str, used: &mut BTreeSet<String>) -> String {
+    let mut base = String::new();
+    for part in seg.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            base.push(first.to_ascii_uppercase());
+            for rest in chars {
+                base.push(rest.to_ascii_lowercase());
+            }
+        }
+    }
+    if base.is_empty()
+        || base.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || base == "Self"
+    {
+        base = format!("Cmd{base}");
+    }
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut idx = 2usize;
+    loop {
+        let cand = format!("{base}{idx}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
+fn unique_arg_field(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let mut slug = String::new();
+    let mut prev_us = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !slug.is_empty() {
+            slug.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = slug.trim_matches('_');
+    let base = if trimmed.is_empty() {
+        "arg_val".to_string()
+    } else {
+        format!("arg_{trimmed}")
+    };
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut idx = 2usize;
+    loop {
+        let cand = format!("{base}_{idx}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
+fn rust_str_lit(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn raw_rust_string_literal(s: &str) -> String {
+    let mut hashes = 2usize;
+    loop {
+        let closing = format!("\"{}", "#".repeat(hashes));
+        if !s.contains(&closing) {
+            let h = "#".repeat(hashes);
+            return format!("r{h}\"{s}\"{h}");
+        }
+        hashes += 1;
+    }
+}
+
+fn escape_toml_string(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
+        .replace('\r', "")
+}

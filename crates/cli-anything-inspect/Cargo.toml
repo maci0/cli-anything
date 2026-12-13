@@ -1,0 +1,18 @@
+[package]
+name = "cli-anything-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cli-anything-evidence.workspace = true
+cli-anything-ir.workspace = true
+cli-anything-wire.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,878 @@
+use cli_anything_evidence::ErrorKind;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// `clispec` v0.3 schema document (https://clispec.dev/).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CliSpecDocument {
+    pub clispec: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub output: OutputDefaults,
+    pub global_args: Vec<GlobalArg>,
+    pub commands: Vec<CommandSpec>,
+    pub errors: Vec<ErrorSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<OutcomeSpec>,
+}
+
+/// Declared TTY vs piped default output formats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputDefaults {
+    pub tty: String,
+    pub piped: String,
+}
+
+impl Default for OutputDefaults {
+    fn default() -> Self {
+        Self {
+            tty: "text".to_string(),
+            piped: "json".to_string(),
+        }
+    }
+}
+
+/// Global argument accepted before the command path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobalArg {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    #[serde(rename = "type")]
+    pub arg_type: String,
+    #[serde(rename = "enum", default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+    pub description: String,
+}
+
+/// Axis 1: What stdout carries (`data`, `stream`, or `opaque`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputKind {
+    #[default]
+    Data,
+    Stream,
+    Opaque,
+}
+
+/// Axis 2: Retry & side-effect semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effects {
+    ReadOnly,
+    Idempotent,
+    NonIdempotent,
+}
+
+/// Axis 3: Record cardinality for `data` commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cardinality {
+    Single,
+    Bounded,
+    Unbounded,
+}
+
+/// Pagination strategy declared on `unbounded` commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaginationStyle {
+    Cursor,
+    Offset,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaginationSpec {
+    pub style: PaginationStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_arg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_arg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_arg: Option<String>,
+}
+
+/// Argument accepted by an individual command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArgSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    #[serde(rename = "type")]
+    pub arg_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Closed set of `clispec` v0.3 output field types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldType {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Object,
+    Array,
+}
+
+/// Element specification for array output fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldItems {
+    #[serde(rename = "type")]
+    pub field_type: FieldType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<OutputField>>,
+}
+
+/// Typed field description for one structured record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutputField {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub field_type: FieldType,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nullable: bool,
+    #[serde(rename = "enum", default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Box<FieldItems>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<OutputField>>,
+}
+
+/// Flat invocable command entry in `clispec` v0.3.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub name: String,
+    pub description: String,
+    pub effects: Effects,
+    #[serde(default)]
+    pub output_kind: OutputKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cardinality: Option<Cardinality>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagination: Option<PaginationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields_arg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_bypass_arg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key_arg: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_tty: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<ArgSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_fields: Vec<OutputField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// Top-level declared error kind mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorSpec {
+    pub kind: String,
+    pub exit_code: i32,
+    pub retryable: bool,
+    pub description: String,
+}
+
+/// Non-error non-zero exit status (e.g., `diff` or `drift` finding differences).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeSpec {
+    pub code: i32,
+    pub name: String,
+    pub description: String,
+}
+
+impl CliSpecDocument {
+    /// Generates standard `ErrorSpec` entries from the canonical [`ErrorKind`] table.
+    pub fn standard_errors() -> Vec<ErrorSpec> {
+        ErrorKind::ALL
+            .iter()
+            .map(|&k| ErrorSpec {
+                kind: k.as_str().to_string(),
+                exit_code: k.exit_code(),
+                retryable: k.retryable(),
+                description: k.description().to_string(),
+            })
+            .collect()
+    }
+
+    /// Standard global args shared across `cli-anything` and generated CLIs.
+    pub fn standard_global_args() -> Vec<GlobalArg> {
+        vec![
+            GlobalArg {
+                name: "--output".to_string(),
+                short: Some("-o".to_string()),
+                arg_type: "string".to_string(),
+                enum_values: vec![
+                    "auto".to_string(),
+                    "text".to_string(),
+                    "json".to_string(),
+                    "ndjson".to_string(),
+                    "yaml".to_string(),
+                    "toon".to_string(),
+                ],
+                default: Some(serde_json::Value::String("auto".to_string())),
+                description: "Output format; auto emits text on TTY and JSON when piped".to_string(),
+            },
+            GlobalArg {
+                name: "--quiet".to_string(),
+                short: Some("-q".to_string()),
+                arg_type: "boolean".to_string(),
+                enum_values: Vec::new(),
+                default: Some(serde_json::Value::Bool(false)),
+                description: "Suppress non-error diagnostics on stderr".to_string(),
+            },
+            GlobalArg {
+                name: "--no-input".to_string(),
+                short: None,
+                arg_type: "boolean".to_string(),
+                enum_values: Vec::new(),
+                default: Some(serde_json::Value::Bool(false)),
+                description: "Force non-interactive mode even on a TTY".to_string(),
+            },
+            GlobalArg {
+                name: "--read-only".to_string(),
+                short: None,
+                arg_type: "boolean".to_string(),
+                enum_values: Vec::new(),
+                default: Some(serde_json::Value::Bool(false)),
+                description: "Block any mutating command before execution".to_string(),
+            },
+        ]
+    }
+
+    /// Principle 2 & 6: filters `commands` to a subtree while retaining top-level metadata.
+    pub fn filter_subtree(&self, path_prefix: &str) -> Self {
+        let trimmed = path_prefix.trim();
+        if trimmed.is_empty() {
+            return self.clone();
+        }
+        let with_space = format!("{trimmed} ");
+        let commands = self
+            .commands
+            .iter()
+            .filter(|cmd| cmd.name == trimmed || cmd.name.starts_with(&with_space))
+            .cloned()
+            .collect();
+        Self {
+            clispec: self.clispec.clone(),
+            name: self.name.clone(),
+            version: self.version.clone(),
+            description: self.description.clone(),
+            output: self.output.clone(),
+            global_args: self.global_args.clone(),
+            commands,
+            errors: self.errors.clone(),
+            outcomes: self.outcomes.clone(),
+        }
+    }
+}
+
+/// Severity of a conformance check finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// Single diagnostic produced by [`validate_clispec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceFinding {
+    pub code: String,
+    pub severity: Severity,
+    pub path: String,
+    pub message: String,
+}
+
+/// Full 3-layer conformance report (Schema + Referential Integrity + Advisory Lints).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceReport {
+    pub valid: bool,
+    pub score: u8,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub findings: Vec<ConformanceFinding>,
+}
+
+/// Validates a [`CliSpecDocument`] against `clispec` v0.3 Core, Capability, Referential, and Lint rules.
+pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
+    let mut findings = Vec::new();
+
+    if doc.clispec != "0.3" {
+        findings.push(ConformanceFinding {
+            code: "SPEC001".to_string(),
+            severity: Severity::Error,
+            path: "$.clispec".to_string(),
+            message: format!("expected clispec version '0.3', found '{}'", doc.clispec),
+        });
+    }
+
+    if doc.name.trim().is_empty() {
+        findings.push(ConformanceFinding {
+            code: "SPEC002".to_string(),
+            severity: Severity::Error,
+            path: "$.name".to_string(),
+            message: "tool name must not be empty".to_string(),
+        });
+    }
+
+    let has_output_flag = doc
+        .global_args
+        .iter()
+        .any(|g| g.name == "--output" || g.name == "--format");
+    if !has_output_flag {
+        findings.push(ConformanceFinding {
+            code: "SPEC003".to_string(),
+            severity: Severity::Error,
+            path: "$.global_args".to_string(),
+            message: "global_args must declare '--output' or '--format'".to_string(),
+        });
+    }
+
+    let global_arg_names: BTreeSet<&str> = doc.global_args.iter().map(|g| g.name.as_str()).collect();
+    let mut error_kinds = BTreeSet::new();
+    let mut error_codes: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
+
+    for err in &doc.errors {
+        if err.exit_code <= 0 || err.exit_code > 125 {
+            findings.push(ConformanceFinding {
+                code: "SPEC004".to_string(),
+                severity: Severity::Error,
+                path: format!("$.errors[{}]", err.kind),
+                message: format!("error exit_code {} must be in 1..=125", err.exit_code),
+            });
+        }
+        error_kinds.insert(err.kind.as_str());
+        error_codes.entry(err.exit_code).or_default().push(err.kind.as_str());
+    }
+
+    for (code, kinds) in &error_codes {
+        if kinds.len() > 1 {
+            findings.push(ConformanceFinding {
+                code: "LINT001".to_string(),
+                severity: Severity::Warning,
+                path: "$.errors".to_string(),
+                message: format!("exit_code {code} is shared by multiple error kinds: {}", kinds.join(", ")),
+            });
+        }
+    }
+
+    let mut outcome_codes = BTreeSet::new();
+    for outcome in &doc.outcomes {
+        if !outcome_codes.insert(outcome.code) {
+            findings.push(ConformanceFinding {
+                code: "SPEC005".to_string(),
+                severity: Severity::Error,
+                path: format!("$.outcomes[{}]", outcome.name),
+                message: format!("duplicate outcome exit code {}", outcome.code),
+            });
+        }
+        if error_codes.contains_key(&outcome.code) {
+            findings.push(ConformanceFinding {
+                code: "SPEC006".to_string(),
+                severity: Severity::Error,
+                path: format!("$.outcomes[{}]", outcome.name),
+                message: format!(
+                    "exit code {} is claimed by both an outcome and an error kind",
+                    outcome.code
+                ),
+            });
+        }
+    }
+
+    if doc.commands.is_empty() {
+        findings.push(ConformanceFinding {
+            code: "SPEC007".to_string(),
+            severity: Severity::Error,
+            path: "$.commands".to_string(),
+            message: "commands list must not be empty".to_string(),
+        });
+    }
+
+    let mut seen_commands = BTreeSet::new();
+    let mut has_schema_cmd = false;
+
+    for cmd in &doc.commands {
+        let cpath = format!("$.commands[{}]", cmd.name);
+        if cmd.name == "schema" {
+            has_schema_cmd = true;
+        }
+        if cmd.name.trim().is_empty() || cmd.name.contains("  ") || cmd.name != cmd.name.trim() {
+            findings.push(ConformanceFinding {
+                code: "SPEC008".to_string(),
+                severity: Severity::Error,
+                path: cpath.clone(),
+                message: format!("malformed command path '{}'", cmd.name),
+            });
+        }
+        if !seen_commands.insert(cmd.name.as_str()) {
+            findings.push(ConformanceFinding {
+                code: "SPEC009".to_string(),
+                severity: Severity::Error,
+                path: cpath.clone(),
+                message: format!("duplicate command name '{}'", cmd.name),
+            });
+        }
+        if cmd.description.trim().is_empty() {
+            findings.push(ConformanceFinding {
+                code: "SPEC010".to_string(),
+                severity: Severity::Error,
+                path: cpath.clone(),
+                message: "command description must not be empty".to_string(),
+            });
+        }
+
+        let cmd_args: BTreeSet<&str> = cmd.args.iter().map(|a| a.name.as_str()).collect();
+        let arg_exists = |arg: &str| cmd_args.contains(arg) || global_arg_names.contains(arg);
+
+        // Output kind key exclusivity and capability rules.
+        match cmd.output_kind {
+            OutputKind::Data => {
+                if cmd.stream_format.is_some() {
+                    findings.push(ConformanceFinding {
+                        code: "SPEC011".to_string(),
+                        severity: Severity::Error,
+                        path: cpath.clone(),
+                        message: "data command must not declare stream_format".to_string(),
+                    });
+                }
+                if cmd.media_type.is_some() {
+                    findings.push(ConformanceFinding {
+                        code: "SPEC012".to_string(),
+                        severity: Severity::Error,
+                        path: cpath.clone(),
+                        message: "data command must not declare media_type".to_string(),
+                    });
+                }
+                if cmd.output_fields.is_empty() && cmd.stdout_schema.is_none() {
+                    findings.push(ConformanceFinding {
+                        code: "SPEC013".to_string(),
+                        severity: Severity::Error,
+                        path: cpath.clone(),
+                        message: "data command must declare output_fields or stdout_schema".to_string(),
+                    });
+                }
+                match cmd.cardinality {
+                    None => findings.push(ConformanceFinding {
+                        code: "SPEC014".to_string(),
+                        severity: Severity::Error,
+                        path: cpath.clone(),
+                        message: "data command must declare cardinality".to_string(),
+                    }),
+                    Some(Cardinality::Unbounded) => {
+                        match &cmd.pagination {
+                            None => findings.push(ConformanceFinding {
+                                code: "SPEC015".to_string(),
+                                severity: Severity::Error,
+                                path: cpath.clone(),
+                                message: "unbounded command must declare pagination".to_string(),
+                            }),
+                            Some(pag) => validate_pagination(&cpath, pag, &arg_exists, &mut findings),
+                        }
+                        match &cmd.fields_arg {
+                            None => findings.push(ConformanceFinding {
+                                code: "SPEC016".to_string(),
+                                severity: Severity::Error,
+                                path: cpath.clone(),
+                                message: "unbounded command must declare fields_arg".to_string(),
+                            }),
+                            Some(farg) if !arg_exists(farg) => findings.push(ConformanceFinding {
+                                code: "SPEC017".to_string(),
+                                severity: Severity::Error,
+                                path: cpath.clone(),
+                                message: format!("fields_arg '{farg}' is not declared in args or global_args"),
+                            }),
+                            _ => {}
+                        }
+                    }
+                    Some(Cardinality::Single | Cardinality::Bounded) => {
+                        if cmd.output_fields.len() > 10 && cmd.fields_arg.is_none() {
+                            findings.push(ConformanceFinding {
+                                code: "LINT002".to_string(),
+                                severity: Severity::Warning,
+                                path: cpath.clone(),
+                                message: "wide record (>10 output_fields) should consider --fields".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            OutputKind::Stream => {
+                if cmd.cardinality.is_some() || cmd.pagination.is_some() || cmd.media_type.is_some() {
+                    findings.push(ConformanceFinding {
+                        code: "SPEC018".to_string(),
+                        severity: Severity::Error,
+                        path: cpath.clone(),
+                        message: "stream command must not declare cardinality, pagination, or media_type".to_string(),
+                    });
+                }
+            }
+            OutputKind::Opaque => {
+                if cmd.media_type.is_none() {
+                    findings.push(ConformanceFinding {
+                        code: "SPEC019".to_string(),
+                        severity: Severity::Error,
+                        path: cpath.clone(),
+                        message: "opaque command must declare media_type".to_string(),
+                    });
+                }
+                if cmd.cardinality.is_some()
+                    || cmd.pagination.is_some()
+                    || cmd.stream_format.is_some()
+                    || !cmd.output_fields.is_empty()
+                {
+                    findings.push(ConformanceFinding {
+                        code: "SPEC020".to_string(),
+                        severity: Severity::Error,
+                        path: cpath.clone(),
+                        message: "opaque command must not declare cardinality, pagination, stream_format, or output_fields".to_string(),
+                    });
+                }
+            }
+        }
+
+        // Referential checks on confirmation, idempotency, TTY, and error kinds.
+        if let Some(barg) = &cmd.confirmation_bypass_arg {
+            if !arg_exists(barg) {
+                findings.push(ConformanceFinding {
+                    code: "SPEC021".to_string(),
+                    severity: Severity::Error,
+                    path: cpath.clone(),
+                    message: format!("confirmation_bypass_arg '{barg}' not found in args or global_args"),
+                });
+            }
+            if !error_kinds.contains("confirmation_required") {
+                findings.push(ConformanceFinding {
+                    code: "SPEC022".to_string(),
+                    severity: Severity::Error,
+                    path: cpath.clone(),
+                    message: "confirmation_bypass_arg requires 'confirmation_required' in top-level errors".to_string(),
+                });
+            }
+        }
+
+        if cmd.requires_tty && !error_kinds.contains("tty_required") {
+            findings.push(ConformanceFinding {
+                code: "SPEC023".to_string(),
+                severity: Severity::Error,
+                path: cpath.clone(),
+                message: "requires_tty requires 'tty_required' in top-level errors".to_string(),
+            });
+        }
+
+        if let Some(iarg) = &cmd.idempotency_key_arg {
+            if cmd.effects == Effects::ReadOnly {
+                findings.push(ConformanceFinding {
+                    code: "SPEC024".to_string(),
+                    severity: Severity::Error,
+                    path: cpath.clone(),
+                    message: "read_only command must not declare idempotency_key_arg".to_string(),
+                });
+            }
+            if !arg_exists(iarg) {
+                findings.push(ConformanceFinding {
+                    code: "SPEC025".to_string(),
+                    severity: Severity::Error,
+                    path: cpath.clone(),
+                    message: format!("idempotency_key_arg '{iarg}' not found in args or global_args"),
+                });
+            }
+        } else if cmd.effects == Effects::NonIdempotent {
+            findings.push(ConformanceFinding {
+                code: "LINT003".to_string(),
+                severity: Severity::Warning,
+                path: cpath.clone(),
+                message: "non_idempotent command has no idempotency_key_arg".to_string(),
+            });
+        }
+
+        for err_ref in &cmd.errors {
+            if !error_kinds.contains(err_ref.as_str()) {
+                findings.push(ConformanceFinding {
+                    code: "SPEC026".to_string(),
+                    severity: Severity::Error,
+                    path: cpath.clone(),
+                    message: format!("dangling error reference '{err_ref}' not declared in top-level errors"),
+                });
+            }
+        }
+
+        for field in &cmd.output_fields {
+            validate_output_field(&cpath, field, &mut findings);
+        }
+    }
+
+    if !has_schema_cmd {
+        findings.push(ConformanceFinding {
+            code: "SPEC027".to_string(),
+            severity: Severity::Error,
+            path: "$.commands".to_string(),
+            message: "tool must expose a 'schema' command".to_string(),
+        });
+    }
+
+    let error_count = findings.iter().filter(|f| f.severity == Severity::Error).count();
+    let warning_count = findings.iter().filter(|f| f.severity == Severity::Warning).count();
+    let penalty = (error_count * 15).saturating_add(warning_count * 3);
+    let score = 100u8.saturating_sub(penalty.min(100) as u8);
+
+    ConformanceReport {
+        valid: error_count == 0,
+        score,
+        error_count,
+        warning_count,
+        findings,
+    }
+}
+
+fn validate_pagination<F: Fn(&str) -> bool>(
+    cpath: &str,
+    pag: &PaginationSpec,
+    arg_exists: &F,
+    findings: &mut Vec<ConformanceFinding>,
+) {
+    match pag.style {
+        PaginationStyle::None => findings.push(ConformanceFinding {
+            code: "SPEC028".to_string(),
+            severity: Severity::Error,
+            path: cpath.to_string(),
+            message: "unbounded command cannot use pagination style 'none'".to_string(),
+        }),
+        PaginationStyle::Cursor => {
+            if pag.cursor_field.is_none() {
+                findings.push(ConformanceFinding {
+                    code: "SPEC029".to_string(),
+                    severity: Severity::Error,
+                    path: cpath.to_string(),
+                    message: "cursor pagination requires cursor_field".to_string(),
+                });
+            }
+            match &pag.cursor_arg {
+                None => findings.push(ConformanceFinding {
+                    code: "SPEC030".to_string(),
+                    severity: Severity::Error,
+                    path: cpath.to_string(),
+                    message: "cursor pagination requires cursor_arg".to_string(),
+                }),
+                Some(arg) if !arg_exists(arg) => findings.push(ConformanceFinding {
+                    code: "SPEC031".to_string(),
+                    severity: Severity::Error,
+                    path: cpath.to_string(),
+                    message: format!("cursor_arg '{arg}' not declared in args or global_args"),
+                }),
+                _ => {}
+            }
+        }
+        PaginationStyle::Offset => match &pag.offset_arg {
+            None => findings.push(ConformanceFinding {
+                code: "SPEC032".to_string(),
+                severity: Severity::Error,
+                path: cpath.to_string(),
+                message: "offset pagination requires offset_arg".to_string(),
+            }),
+            Some(arg) if !arg_exists(arg) => findings.push(ConformanceFinding {
+                code: "SPEC033".to_string(),
+                severity: Severity::Error,
+                path: cpath.to_string(),
+                message: format!("offset_arg '{arg}' not declared in args or global_args"),
+            }),
+            _ => {}
+        },
+    }
+    if pag.style != PaginationStyle::None {
+        match &pag.limit_arg {
+            None => findings.push(ConformanceFinding {
+                code: "SPEC034".to_string(),
+                severity: Severity::Error,
+                path: cpath.to_string(),
+                message: "pagination requires limit_arg".to_string(),
+            }),
+            Some(arg) if !arg_exists(arg) => findings.push(ConformanceFinding {
+                code: "SPEC035".to_string(),
+                severity: Severity::Error,
+                path: cpath.to_string(),
+                message: format!("limit_arg '{arg}' not declared in args or global_args"),
+            }),
+            _ => {}
+        }
+    }
+}
+
+fn validate_output_field(cpath: &str, field: &OutputField, findings: &mut Vec<ConformanceFinding>) {
+    if field.field_type == FieldType::Array && field.items.is_none() {
+        findings.push(ConformanceFinding {
+            code: "SPEC036".to_string(),
+            severity: Severity::Error,
+            path: format!("{cpath}.output_fields.{}", field.name),
+            message: "array output field must declare 'items'".to_string(),
+        });
+    }
+    if field.field_type != FieldType::Array && field.items.is_some() {
+        findings.push(ConformanceFinding {
+            code: "SPEC037".to_string(),
+            severity: Severity::Error,
+            path: format!("{cpath}.output_fields.{}", field.name),
+            message: "non-array output field must not declare 'items'".to_string(),
+        });
+    }
+    if field.field_type != FieldType::Object && field.fields.is_some() {
+        findings.push(ConformanceFinding {
+            code: "SPEC038".to_string(),
+            severity: Severity::Error,
+            path: format!("{cpath}.output_fields.{}", field.name),
+            message: "non-object output field must not declare 'fields'".to_string(),
+        });
+    }
+    if let Some(children) = &field.fields {
+        for child in children {
+            validate_output_field(cpath, child, findings);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_valid_doc() -> CliSpecDocument {
+        CliSpecDocument {
+            clispec: "0.3".to_string(),
+            name: "demo".to_string(),
+            version: "0.1.0".to_string(),
+            description: Some("Demo CLI".to_string()),
+            output: OutputDefaults::default(),
+            global_args: CliSpecDocument::standard_global_args(),
+            commands: vec![
+                CommandSpec {
+                    name: "schema".to_string(),
+                    description: "Print clispec v0.3 schema".to_string(),
+                    effects: Effects::ReadOnly,
+                    output_kind: OutputKind::Data,
+                    cardinality: Some(Cardinality::Single),
+                    pagination: None,
+                    fields_arg: None,
+                    stream_format: None,
+                    media_type: None,
+                    confirmation_bypass_arg: None,
+                    idempotency_key_arg: None,
+                    requires_tty: false,
+                    args: vec![],
+                    output_fields: vec![],
+                    stdout_schema: Some(serde_json::json!({})),
+                    errors: vec!["usage".to_string()],
+                },
+                CommandSpec {
+                    name: "items list".to_string(),
+                    description: "List items".to_string(),
+                    effects: Effects::ReadOnly,
+                    output_kind: OutputKind::Data,
+                    cardinality: Some(Cardinality::Unbounded),
+                    pagination: Some(PaginationSpec {
+                        style: PaginationStyle::Cursor,
+                        cursor_field: Some("next_cursor".to_string()),
+                        cursor_arg: Some("--cursor".to_string()),
+                        offset_arg: None,
+                        limit_arg: Some("--limit".to_string()),
+                    }),
+                    fields_arg: Some("--fields".to_string()),
+                    stream_format: None,
+                    media_type: None,
+                    confirmation_bypass_arg: None,
+                    idempotency_key_arg: None,
+                    requires_tty: false,
+                    args: vec![
+                        ArgSpec {
+                            name: "--limit".to_string(),
+                            short: None,
+                            arg_type: "integer".to_string(),
+                            required: false,
+                            default: Some(serde_json::json!(20)),
+                            description: Some("Max records".to_string()),
+                        },
+                        ArgSpec {
+                            name: "--cursor".to_string(),
+                            short: None,
+                            arg_type: "string".to_string(),
+                            required: false,
+                            default: None,
+                            description: Some("Pagination cursor".to_string()),
+                        },
+                        ArgSpec {
+                            name: "--fields".to_string(),
+                            short: None,
+                            arg_type: "string[]".to_string(),
+                            required: false,
+                            default: None,
+                            description: Some("Fields to include".to_string()),
+                        },
+                    ],
+                    output_fields: vec![OutputField {
+                        name: "id".to_string(),
+                        field_type: FieldType::String,
+                        nullable: false,
+                        enum_values: vec![],
+                        items: None,
+                        fields: None,
+                    }],
+                    stdout_schema: None,
+                    errors: vec!["auth".to_string(), "rate_limit".to_string()],
+                },
+            ],
+            errors: CliSpecDocument::standard_errors(),
+            outcomes: vec![OutcomeSpec {
+                code: 1,
+                name: "diff_found".to_string(),
+                description: "Differences detected".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn valid_doc_scores_100() {
+        let report = validate_clispec(&minimal_valid_doc());
+        assert!(report.valid, "findings: {:?}", report.findings);
+        assert_eq!(report.score, 100);
+    }
+
+    #[test]
+    fn catches_dangling_arg_and_unbounded_without_pagination() {
+        let mut doc = minimal_valid_doc();
+        doc.commands[1].pagination = None;
+        doc.commands[1].fields_arg = Some("--nonexistent".to_string());
+        let report = validate_clispec(&doc);
+        assert!(!report.valid);
+        assert!(report.findings.iter().any(|f| f.code == "SPEC015"));
+        assert!(report.findings.iter().any(|f| f.code == "SPEC017"));
+    }
+
+    #[test]
+    fn subtree_filter_retains_metadata() {
+        let doc = minimal_valid_doc();
+        let filtered = doc.filter_subtree("items");
+        assert_eq!(filtered.commands.len(), 1);
+        assert_eq!(filtered.commands[0].name, "items list");
+        assert_eq!(filtered.errors.len(), doc.errors.len());
+    }
+}

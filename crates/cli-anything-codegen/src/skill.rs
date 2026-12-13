@@ -1,0 +1,1218 @@
+use cli_anything_ir::{
+    AuthFlow, Cardinality, CliSpecDocument, Effects, EndpointSpec, PaginationStyle, ParamLocation,
+    Severity, TargetSpec,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Word and token budgets enforced by [`lint_skill`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillBudget {
+    pub max_description_words: usize,
+    pub max_body_words: usize,
+    pub max_body_tokens: usize,
+}
+
+impl Default for SkillBudget {
+    fn default() -> Self {
+        Self {
+            max_description_words: 65,
+            max_body_words: 200,
+            max_body_tokens: 450,
+        }
+    }
+}
+
+/// Single diagnostic emitted by [`lint_skill`] (`SKL001`–`SKL010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillLintFinding {
+    pub code: String,
+    pub severity: Severity,
+    pub message: String,
+}
+
+/// Complete budget and accuracy lint report for an Agent `SKILL.md` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillLintReport {
+    pub passed: bool,
+    pub description_words: usize,
+    pub body_words: usize,
+    pub estimated_tokens: usize,
+    pub findings: Vec<SkillLintFinding>,
+}
+
+const BOILERPLATE_PHRASES: &[&str] = &[
+    "in this guide",
+    "welcome to",
+    "please note that",
+    "this skill helps you",
+    "this skill allows you",
+    "as an ai",
+    "as a language model",
+    "let's get started",
+    "without further ado",
+    "in conclusion",
+    "feel free to",
+    "it is important to note",
+];
+
+const UNIVERSAL_FLAGS: &[&str] = &[
+    "--limit",
+    "--cursor",
+    "--offset",
+    "--fields",
+    "--dry-run",
+    "--yes",
+    "--idempotency-key",
+];
+
+/// Runs deterministic `SKL001`–`SKL010` checks against an Agent `SKILL.md` document.
+pub fn lint_skill(
+    content: &str,
+    clispec: Option<&CliSpecDocument>,
+    budget: &SkillBudget,
+) -> SkillLintReport {
+    let mut findings = Vec::new();
+    let normalized = content.replace("\r\n", "\n");
+
+    let (frontmatter, body) = parse_frontmatter(&normalized);
+    let mut fm_name: Option<String> = None;
+    let mut fm_description: Option<String> = None;
+
+    // SKL001: Valid YAML frontmatter with kebab-case `name` and non-empty `description`.
+    match frontmatter {
+        None => {
+            findings.push(SkillLintFinding {
+                code: "SKL001".to_string(),
+                severity: Severity::Error,
+                message: "missing or unclosed YAML frontmatter delimited by '---'".to_string(),
+            });
+        }
+        Some(fm) => {
+            let fields = parse_simple_yaml_map(&fm);
+            match fields.get("name").map(|s| s.trim()) {
+                Some(name) if !name.is_empty() && is_kebab_case(name) => {
+                    fm_name = Some(name.to_string());
+                }
+                Some(name) if !name.is_empty() => {
+                    fm_name = Some(name.to_string());
+                    findings.push(SkillLintFinding {
+                        code: "SKL001".to_string(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "frontmatter 'name' must be lowercase kebab-case, found '{name}'"
+                        ),
+                    });
+                }
+                _ => {
+                    findings.push(SkillLintFinding {
+                        code: "SKL001".to_string(),
+                        severity: Severity::Error,
+                        message: "frontmatter must declare non-empty 'name'".to_string(),
+                    });
+                }
+            }
+            match fields.get("description").map(|s| s.trim()) {
+                Some(desc) if !desc.is_empty() => {
+                    fm_description = Some(desc.to_string());
+                }
+                _ => {
+                    findings.push(SkillLintFinding {
+                        code: "SKL001".to_string(),
+                        severity: Severity::Error,
+                        message: "frontmatter must declare non-empty 'description'".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // SKL002: Frontmatter description word cap.
+    let description_words = fm_description
+        .as_deref()
+        .map(count_words)
+        .unwrap_or(0);
+    if description_words > budget.max_description_words {
+        findings.push(SkillLintFinding {
+            code: "SKL002".to_string(),
+            severity: Severity::Error,
+            message: format!(
+                "frontmatter description has {description_words} words, exceeding budget of {}",
+                budget.max_description_words
+            ),
+        });
+    }
+
+    // SKL003: Body word cap and estimated token cap.
+    let body_words = count_words(body);
+    let estimated_tokens = estimate_tokens(body, body_words);
+    if body_words > budget.max_body_words {
+        findings.push(SkillLintFinding {
+            code: "SKL003".to_string(),
+            severity: Severity::Error,
+            message: format!(
+                "skill body has {body_words} words, exceeding budget of {}",
+                budget.max_body_words
+            ),
+        });
+    }
+    if estimated_tokens > budget.max_body_tokens {
+        findings.push(SkillLintFinding {
+            code: "SKL003".to_string(),
+            severity: Severity::Error,
+            message: format!(
+                "skill body has ~{estimated_tokens} estimated tokens, exceeding budget of {}",
+                budget.max_body_tokens
+            ),
+        });
+    }
+
+    // SKL004: Reject boilerplate filler phrases.
+    let lower_all = normalized.to_ascii_lowercase();
+    for &phrase in BOILERPLATE_PHRASES {
+        if lower_all.contains(phrase) {
+            findings.push(SkillLintFinding {
+                code: "SKL004".to_string(),
+                severity: Severity::Error,
+                message: format!("boilerplate filler phrase detected: '{phrase}'"),
+            });
+        }
+    }
+
+    // SKL005: Must mention `<cli> schema` for offline runtime introspection.
+    let mut cli_candidates: Vec<String> = Vec::new();
+    if let Some(spec) = clispec {
+        cli_candidates.push(spec.name.clone());
+    } else if let Some(name) = &fm_name {
+        cli_candidates.push(name.clone());
+        if let Some(stripped) = name.strip_suffix("-cli")
+            && !stripped.is_empty()
+        {
+            cli_candidates.push(stripped.to_string());
+        }
+    }
+    let mentions_schema = if cli_candidates.is_empty() {
+        Regex::new(r"`[a-z0-9][a-z0-9_-]*\s+schema\b")
+            .map(|re| re.is_match(body))
+            .unwrap_or(false)
+    } else {
+        cli_candidates
+            .iter()
+            .any(|cli| body.contains(&format!("{cli} schema")))
+    };
+    if !mentions_schema {
+        let expected = cli_candidates
+            .first()
+            .map(|c| format!("`{c} schema`"))
+            .unwrap_or_else(|| "`<cli> schema`".to_string());
+        findings.push(SkillLintFinding {
+            code: "SKL005".to_string(),
+            severity: Severity::Error,
+            message: format!("skill body must mention {expected} for runtime introspection"),
+        });
+    }
+
+    // SKL006 & SKL007: Command existence and flag-dump checks when clispec is provided.
+    if let Some(spec) = clispec {
+        let valid_cmds: BTreeSet<&str> = spec.commands.iter().map(|c| c.name.as_str()).collect();
+
+        for cmd_ref in extract_table_commands(body, &spec.name) {
+            if !valid_cmds.contains(cmd_ref.as_str()) {
+                findings.push(SkillLintFinding {
+                    code: "SKL006".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "unknown command '{cmd_ref}' in commands table is not declared in clispec"
+                    ),
+                });
+            }
+        }
+
+        for cmd_ref in extract_recipe_unknown_commands(body, &spec.name, &valid_cmds) {
+            findings.push(SkillLintFinding {
+                code: "SKL006".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "unknown command '{cmd_ref}' in recipe is not declared in clispec"
+                ),
+            });
+        }
+
+        // SKL007: Reject flag-dump duplication (>50% of command-specific flags).
+        let specific_flags: BTreeSet<&str> = spec
+            .commands
+            .iter()
+            .flat_map(|c| c.args.iter())
+            .map(|a| a.name.as_str())
+            .filter(|name| name.starts_with("--") && !UNIVERSAL_FLAGS.contains(name))
+            .collect();
+        if specific_flags.len() >= 6 {
+            let mentioned = specific_flags
+                .iter()
+                .filter(|flag| body.contains(*flag))
+                .count();
+            if mentioned * 2 > specific_flags.len() {
+                findings.push(SkillLintFinding {
+                    code: "SKL007".to_string(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "skill documents {mentioned}/{} command-specific flags (>50%); defer per-flag reference to `{} schema`",
+                        specific_flags.len(),
+                        spec.name
+                    ),
+                });
+            }
+        }
+    }
+
+    // SKL008: Static recipe block hygiene (balanced fences, non-empty recipe blocks, balanced quotes).
+    check_recipe_hygiene(body, &mut findings);
+
+    // SKL009: Zero unredacted secrets and zero local absolute machine paths.
+    check_secrets_and_local_paths(&normalized, &mut findings);
+
+    // SKL010: Relative markdown link hygiene (rejects empty, file://, absolute /, or ../ escapes).
+    check_markdown_links(body, &mut findings);
+
+    let passed = !findings.iter().any(|f| f.severity == Severity::Error);
+    SkillLintReport {
+        passed,
+        description_words,
+        body_words,
+        estimated_tokens,
+        findings,
+    }
+}
+
+/// Compiles a [`TargetSpec`] and its [`CliSpecDocument`] into an ultra-terse,
+/// budget-verified `SKILL.md` (`<= 175` words, zero errors/warnings under [`lint_skill`]).
+pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> String {
+    let skill_name = sanitize_kebab_name(&target.cli_name);
+    let cli = &target.cli_name;
+    let env_prefix = env_var_prefix(cli);
+
+    let resource_summary = summarize_resources(target);
+    let description = trim_to_word_budget(
+        &format!(
+            "Operate {cli} via `{cli}` CLI ({resource_summary}). Prefer over web UI; run `{cli} schema` for exact typed contracts."
+        ),
+        55,
+    );
+
+    let auth_line = match &target.auth {
+        AuthFlow::None => None,
+        AuthFlow::BearerToken { env_var, .. } => Some(format!(
+            "Auth: set `{env_var}` env var. Check: `{cli} auth status`."
+        )),
+        AuthFlow::ApiKey { env_var, .. } => Some(format!(
+            "Auth: set `{env_var}` env var. Check: `{cli} auth status`."
+        )),
+        AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => Some(format!(
+            "Auth: set `{env_prefix}_TOKEN` env var. Check: `{cli} auth status`."
+        )),
+        AuthFlow::BrowserSession { .. } => Some(format!(
+            "Auth: set `{env_prefix}_COOKIE` env var. Check: `{cli} auth status`."
+        )),
+        AuthFlow::MutualTls {
+            cert_env_var,
+            key_env_var,
+        } => Some(format!(
+            "Auth: set `{cert_env_var}` and `{key_env_var}`. Check: `{cli} auth status`."
+        )),
+        AuthFlow::HmacSigning { .. } => Some(format!(
+            "Auth: set `{env_prefix}_API_SECRET` env var. Check: `{cli} auth status`."
+        )),
+    };
+
+    let mut header = format!("# {cli}\n\n");
+    if let Some(auth) = auth_line {
+        header.push_str(&auth);
+        header.push('\n');
+    }
+    header.push_str(
+        "Output: auto-JSON when piped; `-o toon` for lists; JSON errors on stderr.\n",
+    );
+    header.push_str(&format!(
+        "Flags/types: run `{cli} schema [cmd]` (offline, zero auth).\n"
+    ));
+
+    let recipes = build_recipes(target, spec);
+    let gotchas = build_gotchas(target, &env_prefix);
+
+    let base_table_header = "\n## Commands\n| Command | Effects | Notes |\n| :--- | :--- | :--- |\n";
+    let base_words = count_words(&header)
+        + count_words(base_table_header)
+        + count_words(&recipes)
+        + count_words(&gotchas);
+
+    // Budget cap: keep total body <= 165 words (leaving headroom below 175/200 and 450 tokens).
+    let max_body_words_target: usize = 165;
+    let max_body_chars_target: usize = 1480;
+    let base_chars = header.len() + base_table_header.len() + recipes.len() + gotchas.len();
+
+    let mut table_rows = String::new();
+    let mut used_words = base_words;
+    let mut used_chars = base_chars;
+    let mut omitted = 0usize;
+
+    if target.endpoints.is_empty() {
+        table_rows.push_str("| `doctor` | read | check readiness |\n");
+        table_rows.push_str("| `schema` | read | print clispec v0.3 |\n");
+    } else {
+        let mut seen = BTreeSet::new();
+        for ep in &target.endpoints {
+            if !seen.insert(ep.command_path.as_str()) {
+                continue;
+            }
+            if !spec.commands.iter().any(|c| c.name == ep.command_path) {
+                continue;
+            }
+            let row = format!(
+                "| `{}` | {} | {} |\n",
+                ep.command_path,
+                compact_effect_label(ep.effects),
+                compact_endpoint_note(ep)
+            );
+            let rw = count_words(&row);
+            if seen.len() <= 10
+                && used_words + rw <= max_body_words_target
+                && used_chars + row.len() <= max_body_chars_target
+            {
+                table_rows.push_str(&row);
+                used_words += rw;
+                used_chars += row.len();
+            } else {
+                omitted += 1;
+            }
+        }
+    }
+
+    let mut body = String::new();
+    body.push_str(&header);
+    body.push_str(base_table_header);
+    body.push_str(&table_rows);
+    if omitted > 0 {
+        let more_line = format!("\n+{omitted} more commands: run `{cli} schema`.\n");
+        if used_words + count_words(&more_line) <= 172 {
+            body.push_str(&more_line);
+        }
+    }
+    body.push_str(&recipes);
+    body.push_str(&gotchas);
+
+    format!("---\nname: {skill_name}\ndescription: {description}\n---\n\n{body}")
+}
+
+/// Renders the Tier 2 on-demand `references/workflows.md` guide for a [`TargetSpec`].
+pub fn render_workflows_reference(target: &TargetSpec) -> String {
+    let cli = &target.cli_name;
+    let env_prefix = env_var_prefix(cli);
+
+    let mut out = String::new();
+    out.push_str(&format!("# `{cli}` Workflows Reference\n\n"));
+    out.push_str(
+        "On-demand Tier 2 reference for multi-step operations, environment configuration, and safety rails.\n\n",
+    );
+
+    // 1. Auth & Environment
+    out.push_str("## 1. Environment & Authentication\n\n");
+    out.push_str("| Variable | Purpose |\n");
+    out.push_str("| :--- | :--- |\n");
+    out.push_str(&format!(
+        "| `{env_prefix}_BASE_URL` | Override base URL (default `{}`; use `http://127.0.0.1:<port>` for offline replay) |\n",
+        sanitize_no_local_path(&target.base_url)
+    ));
+    out.push_str(&format!(
+        "| `{env_prefix}_READ_ONLY` | Set to `1` or `true` to block all mutating commands (`policy_denied`, exit `10`) |\n"
+    ));
+    match &target.auth {
+        AuthFlow::None => {}
+        AuthFlow::BearerToken { env_var, .. } => {
+            out.push_str(&format!(
+                "| `{env_var}` | Bearer token sent in `Authorization` header (never pass secrets in argv) |\n"
+            ));
+        }
+        AuthFlow::ApiKey {
+            env_var,
+            name,
+            placement,
+        } => {
+            out.push_str(&format!(
+                "| `{env_var}` | API key sent via `{name}` ({placement:?}; never pass secrets in argv) |\n"
+            ));
+        }
+        AuthFlow::OAuth2Pkce { token_url, .. } | AuthFlow::OAuth2DeviceCode { token_url, .. } => {
+            out.push_str(&format!(
+                "| `{env_prefix}_TOKEN` | OAuth2 access token (token endpoint: `{token_url}`) |\n"
+            ));
+        }
+        AuthFlow::BrowserSession { csrf_header, .. } => {
+            out.push_str(&format!(
+                "| `{env_prefix}_COOKIE` | Session cookie header value |\n"
+            ));
+            if let Some(csrf) = csrf_header {
+                out.push_str(&format!(
+                    "| `{env_prefix}_CSRF_TOKEN` | CSRF token sent in `{csrf}` header |\n"
+                ));
+            }
+        }
+        AuthFlow::MutualTls {
+            cert_env_var,
+            key_env_var,
+        } => {
+            out.push_str(&format!(
+                "| `{cert_env_var}` | Client certificate path/material |\n"
+            ));
+            out.push_str(&format!(
+                "| `{key_env_var}` | Client private key path/material |\n"
+            ));
+        }
+        AuthFlow::HmacSigning { algorithm, .. } => {
+            out.push_str(&format!(
+                "| `{env_prefix}_API_SECRET` | HMAC signing secret (`{algorithm}`) |\n"
+            ));
+        }
+    }
+    out.push('\n');
+
+    // 2. Endpoint Catalog
+    out.push_str("## 2. Endpoint Catalog\n\n");
+    if target.endpoints.is_empty() {
+        out.push_str("No remote endpoints discovered yet. Inspect built-ins with `schema`.\n\n");
+    } else {
+        out.push_str("| Command | HTTP | Path | Effects | Destructive |\n");
+        out.push_str("| :--- | :--- | :--- | :--- | :--- |\n");
+        for ep in &target.endpoints {
+            out.push_str(&format!(
+                "| `{}` | `{}` | `{}` | `{}` | {} |\n",
+                ep.command_path,
+                ep.method,
+                ep.path_template,
+                effect_name(ep.effects),
+                if ep.destructive { "yes (`--yes`)" } else { "no" }
+            ));
+        }
+        out.push('\n');
+    }
+
+    // 3. Safe Mutation & Output Workflows
+    out.push_str("## 3. Safe Mutation & Output Modes\n\n");
+    out.push_str("1. Discover exact flags and types offline:\n");
+    out.push_str(&format!("   ```sh\n   {cli} schema\n   ```\n"));
+    out.push_str("2. Preview any mutating request without side effects using `--dry-run` (sensitive headers are redacted).\n");
+    out.push_str("3. Supply `--idempotency-key <key>` on `non_idempotent` commands before retrying network timeouts.\n");
+    out.push_str("4. Pass `--yes` on destructive commands when running without an interactive TTY (otherwise exits `6` with `confirmation_required`).\n");
+    out.push_str("5. Narrow wide responses with `--fields col1,col2` and compact lists with `-o toon` or `-o ndjson`.\n");
+
+    if !target.unknowns.is_empty() {
+        out.push_str("\n## 4. Residual Unknowns\n\n");
+        for u in &target.unknowns {
+            out.push_str(&format!(
+                "- **{}** (`{}`): {} Suggested action: {}\n",
+                u.id, u.kind, u.question, u.suggested_action
+            ));
+        }
+    }
+
+    out
+}
+
+fn build_recipes(target: &TargetSpec, spec: &CliSpecDocument) -> String {
+    let cli = &target.cli_name;
+    let mut lines: Vec<String> = Vec::new();
+
+    // Pick a read/list endpoint if available.
+    if let Some(ep) = target
+        .endpoints
+        .iter()
+        .find(|e| e.effects == Effects::ReadOnly && e.cardinality == Some(Cardinality::Unbounded))
+        .or_else(|| {
+            target
+                .endpoints
+                .iter()
+                .find(|e| e.effects == Effects::ReadOnly)
+        })
+        && spec.commands.iter().any(|c| c.name == ep.command_path)
+    {
+        let mut cmd = format!("{cli} {}", ep.command_path);
+        append_required_example_flags(&mut cmd, ep, 2);
+        if ep.cardinality == Some(Cardinality::Unbounded) {
+            cmd.push_str(" --limit 10 -o toon");
+        }
+        lines.push(cmd);
+    }
+
+    // Pick a mutating endpoint with --dry-run (safe copy-paste recipe).
+    if let Some(ep) = target
+        .endpoints
+        .iter()
+        .find(|e| e.effects == Effects::NonIdempotent)
+        .or_else(|| {
+            target
+                .endpoints
+                .iter()
+                .find(|e| e.effects != Effects::ReadOnly)
+        })
+        && spec.commands.iter().any(|c| c.name == ep.command_path)
+    {
+        let mut cmd = format!("{cli} {}", ep.command_path);
+        append_required_example_flags(&mut cmd, ep, 2);
+        if ep.effects == Effects::NonIdempotent {
+            cmd.push_str(" --idempotency-key k1");
+        }
+        cmd.push_str(" --dry-run");
+        lines.push(cmd);
+    }
+
+    // If destructive endpoint is distinct from the mutating one already added, show --yes --dry-run.
+    if let Some(ep) = target.endpoints.iter().find(|e| e.destructive)
+        && spec.commands.iter().any(|c| c.name == ep.command_path)
+        && !lines
+            .iter()
+            .any(|l| l.starts_with(&format!("{cli} {}", ep.command_path)))
+    {
+        let mut cmd = format!("{cli} {}", ep.command_path);
+        append_required_example_flags(&mut cmd, ep, 1);
+        cmd.push_str(" --yes --dry-run");
+        lines.push(cmd);
+    }
+
+    if lines.is_empty() {
+        lines.push(format!("{cli} doctor -o json"));
+        lines.push(format!("{cli} schema"));
+    }
+
+    format!("\n## Recipes\n```sh\n{}\n```\n", lines.join("\n"))
+}
+
+fn append_required_example_flags(cmd: &mut String, ep: &EndpointSpec, max_flags: usize) {
+    let mut added = 0usize;
+    for p in &ep.params {
+        if !p.required || added >= max_flags {
+            continue;
+        }
+        let sample = match p.param_type.as_str() {
+            "integer" => "1".to_string(),
+            "number" => "1.0".to_string(),
+            "boolean" => "true".to_string(),
+            _ => match p.location {
+                ParamLocation::Path => "item_1".to_string(),
+                _ => "\"example\"".to_string(),
+            },
+        };
+        if p.cli_flag.starts_with('-') {
+            cmd.push_str(&format!(" {} {sample}", p.cli_flag));
+        } else {
+            cmd.push_str(&format!(" {sample}"));
+        }
+        added += 1;
+    }
+}
+
+fn build_gotchas(target: &TargetSpec, env_prefix: &str) -> String {
+    let mut out = String::from("\n## Gotchas\n");
+    if target
+        .endpoints
+        .iter()
+        .any(|e| e.effects == Effects::NonIdempotent)
+    {
+        out.push_str("- `*` non-idempotent: pass `--idempotency-key` before retrying.\n");
+    }
+    out.push_str(&format!(
+        "- Set `{env_prefix}_READ_ONLY=1` or `--read-only` for read-only runs.\n"
+    ));
+    out.push_str("- Workflows: [references/workflows.md](references/workflows.md).\n");
+    out
+}
+
+fn compact_effect_label(effects: Effects) -> &'static str {
+    match effects {
+        Effects::ReadOnly => "read",
+        Effects::Idempotent => "idemp",
+        Effects::NonIdempotent => "write*",
+    }
+}
+
+fn effect_name(effects: Effects) -> &'static str {
+    match effects {
+        Effects::ReadOnly => "read_only",
+        Effects::Idempotent => "idempotent",
+        Effects::NonIdempotent => "non_idempotent",
+    }
+}
+
+fn compact_endpoint_note(ep: &EndpointSpec) -> String {
+    if ep.cardinality == Some(Cardinality::Unbounded) {
+        if let Some(pag) = &ep.pagination {
+            return match pag.style {
+                PaginationStyle::Cursor => "`--limit`, `--cursor`, `--fields`".to_string(),
+                PaginationStyle::Offset => "`--limit`, `--offset`, `--fields`".to_string(),
+                PaginationStyle::None => "`--limit`, `--fields`".to_string(),
+            };
+        }
+        return "`--limit`, `--fields`".to_string();
+    }
+    if ep.destructive {
+        return "requires `--yes`".to_string();
+    }
+    if ep.effects == Effects::NonIdempotent {
+        return "`--idempotency-key`, `--dry-run`".to_string();
+    }
+    if ep.effects == Effects::Idempotent {
+        return "`--dry-run`".to_string();
+    }
+    "single record".to_string()
+}
+
+fn summarize_resources(target: &TargetSpec) -> String {
+    let mut resources: Vec<&str> = Vec::new();
+    for ep in &target.endpoints {
+        if let Some(first) = ep.command_path.split_whitespace().next()
+            && !resources.contains(&first)
+        {
+            resources.push(first);
+        }
+        if resources.len() >= 4 {
+            break;
+        }
+    }
+    if resources.is_empty() {
+        "inspect and verify endpoints".to_string()
+    } else {
+        format!("manage {}", resources.join(", "))
+    }
+}
+
+fn sanitize_kebab_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "generated-cli".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn env_var_prefix(cli_name: &str) -> String {
+    let mut out = String::new();
+    for ch in cli_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "CLI".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn sanitize_no_local_path(s: &str) -> String {
+    if s.contains("/Users/") || s.contains("/home/") || s.contains(":\\Users\\") {
+        "https://api.example.com".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn trim_to_word_budget(text: &str, max_words: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= max_words {
+        text.to_string()
+    } else {
+        words[..max_words].join(" ")
+    }
+}
+
+fn parse_frontmatter(input: &str) -> (Option<String>, &str) {
+    let Some(rest) = input.strip_prefix("---\n") else {
+        return (None, input);
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches('\n');
+        if trimmed == "---" {
+            let fm = rest[..offset].to_string();
+            let body = &rest[offset + line.len()..];
+            return (Some(fm), body);
+        }
+        offset += line.len();
+    }
+    if let Some(stripped) = rest.strip_suffix("\n---") {
+        let fm = stripped.to_string();
+        return (Some(fm), "");
+    }
+    (None, input)
+}
+
+fn parse_simple_yaml_map(fm: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut current_key: Option<String> = None;
+
+    for line in fm.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(key) = &current_key
+        {
+            let entry = map.entry(key.clone()).or_insert_with(String::new);
+            if !entry.is_empty() {
+                entry.push(' ');
+            }
+            entry.push_str(trimmed);
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim();
+            let cleaned = if val == ">" || val == "|" || val == ">-" || val == "|-" {
+                String::new()
+            } else {
+                unquote_yaml_scalar(val)
+            };
+            map.insert(key.clone(), cleaned);
+            current_key = Some(key);
+        }
+    }
+    map
+}
+
+fn unquote_yaml_scalar(val: &str) -> String {
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        val[1..val.len() - 1].to_string()
+    } else {
+        val.to_string()
+    }
+}
+
+fn is_kebab_case(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn count_words(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|tok| tok.chars().any(char::is_alphanumeric))
+        .count()
+}
+
+fn estimate_tokens(body: &str, body_words: usize) -> usize {
+    let char_est = body.trim().chars().count().div_ceil(4);
+    let word_est = (body_words * 4).div_ceil(3);
+    char_est.max(word_est)
+}
+
+fn extract_table_commands(body: &str, cli_name: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut in_fence = false;
+    let mut in_cmd_table = false;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            in_cmd_table = false;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if !trimmed.starts_with('|') {
+            in_cmd_table = false;
+            continue;
+        }
+
+        let cells: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        let Some(&first) = cells.first() else {
+            continue;
+        };
+
+        let first_lower = first.to_ascii_lowercase();
+        if matches!(
+            first_lower.as_str(),
+            "command" | "commands" | "subcommand" | "cmd"
+        ) {
+            in_cmd_table = true;
+            continue;
+        }
+        if !in_cmd_table {
+            continue;
+        }
+        // Skip markdown alignment separator rows (e.g. `:---`, `---`).
+        if first.chars().all(|c| matches!(c, '-' | ':' | ' ')) {
+            continue;
+        }
+
+        if let Some(cmd) = normalize_table_command_cell(first, cli_name) {
+            commands.push(cmd);
+        }
+    }
+    commands
+}
+
+fn normalize_table_command_cell(cell: &str, cli_name: &str) -> Option<String> {
+    let stripped = cell.trim().trim_matches('`').trim();
+    let without_cli = stripped
+        .strip_prefix(cli_name)
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+        .unwrap_or(stripped);
+
+    let mut parts = Vec::new();
+    for tok in without_cli.split_whitespace() {
+        let clean = tok.trim_matches('`');
+        if clean.is_empty()
+            || clean.starts_with('<')
+            || clean.starts_with('[')
+            || clean.starts_with('{')
+            || clean.starts_with('-')
+            || clean.starts_with('(')
+        {
+            break;
+        }
+        parts.push(clean);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn extract_recipe_unknown_commands(
+    body: &str,
+    cli_name: &str,
+    valid_cmds: &BTreeSet<&str>,
+) -> Vec<String> {
+    let mut unknown = Vec::new();
+    let mut in_shell_fence = false;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(lang) = trimmed.strip_prefix("```") {
+            if in_shell_fence {
+                in_shell_fence = false;
+            } else {
+                let lang = lang.trim().to_ascii_lowercase();
+                in_shell_fence =
+                    lang.is_empty() || matches!(lang.as_str(), "sh" | "bash" | "shell" | "zsh");
+            }
+            continue;
+        }
+        if !in_shell_fence || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        for segment in split_shell_segments(trimmed) {
+            let tokens = tokenize_shell_segment(&segment);
+            let mut idx = 0usize;
+            while idx < tokens.len() && is_env_assignment(&tokens[idx].0) {
+                idx += 1;
+            }
+            if idx >= tokens.len() || tokens[idx].0 != cli_name {
+                continue;
+            }
+            let mut cmd_tokens: Vec<&str> = Vec::new();
+            for (tok, was_quoted) in &tokens[idx + 1..] {
+                if *was_quoted
+                    || tok.is_empty()
+                    || tok.starts_with('-')
+                    || tok.starts_with('<')
+                    || tok.starts_with('[')
+                    || tok.starts_with('.')
+                    || tok.starts_with('/')
+                    || tok.starts_with('$')
+                    || tok.contains('=')
+                    || tok.as_bytes()[0].is_ascii_digit()
+                {
+                    break;
+                }
+                cmd_tokens.push(tok.as_str());
+            }
+            if cmd_tokens.is_empty() {
+                continue;
+            }
+            let max_prefix = cmd_tokens.len().min(4);
+            let mut matched = false;
+            for len in (1..=max_prefix).rev() {
+                let candidate = cmd_tokens[..len].join(" ");
+                if valid_cmds.contains(candidate.as_str()) {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                unknown.push(cmd_tokens[..cmd_tokens.len().min(2)].join(" "));
+            }
+        }
+    }
+    unknown
+}
+
+fn split_shell_segments(line: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(c);
+            i += 1;
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
+            current.push(c);
+            i += 1;
+        } else if !in_single && !in_double {
+            if (c == '&' && i + 1 < chars.len() && chars[i + 1] == '&')
+                || (c == '|' && i + 1 < chars.len() && chars[i + 1] == '|')
+            {
+                if !current.trim().is_empty() {
+                    segments.push(current.trim().to_string());
+                }
+                current.clear();
+                i += 2;
+            } else if c == ';' || c == '|' {
+                if !current.trim().is_empty() {
+                    segments.push(current.trim().to_string());
+                }
+                current.clear();
+                i += 1;
+            } else {
+                current.push(c);
+                i += 1;
+            }
+        } else {
+            current.push(c);
+            i += 1;
+        }
+    }
+    if !current.trim().is_empty() {
+        segments.push(current.trim().to_string());
+    }
+    segments
+}
+
+fn tokenize_shell_segment(seg: &str) -> Vec<(String, bool)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    for c in seg.chars() {
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            quoted = true;
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
+            quoted = true;
+        } else if c.is_whitespace() && !in_single && !in_double {
+            if !cur.is_empty() {
+                tokens.push((std::mem::take(&mut cur), quoted));
+                quoted = false;
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push((cur, quoted));
+    }
+    tokens
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn check_recipe_hygiene(body: &str, findings: &mut Vec<SkillLintFinding>) {
+    let mut in_recipes_section = false;
+    let mut in_fence = false;
+    let mut fence_in_recipes = false;
+    let mut recipe_lines = 0usize;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if !in_fence && trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+            in_recipes_section = heading == "recipes" || heading.starts_with("recipes ");
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            if in_fence {
+                if fence_in_recipes && recipe_lines == 0 {
+                    findings.push(SkillLintFinding {
+                        code: "SKL008".to_string(),
+                        severity: Severity::Error,
+                        message: "empty recipe code block under '## Recipes'".to_string(),
+                    });
+                }
+                in_fence = false;
+                fence_in_recipes = false;
+                recipe_lines = 0;
+            } else {
+                in_fence = true;
+                fence_in_recipes = in_recipes_section;
+                recipe_lines = 0;
+            }
+            continue;
+        }
+        if in_fence && fence_in_recipes && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            recipe_lines += 1;
+            if has_unbalanced_double_quotes(trimmed) {
+                findings.push(SkillLintFinding {
+                    code: "SKL008".to_string(),
+                    severity: Severity::Error,
+                    message: format!("unbalanced quotes in recipe command: '{trimmed}'"),
+                });
+            }
+        }
+    }
+    if in_fence {
+        findings.push(SkillLintFinding {
+            code: "SKL008".to_string(),
+            severity: Severity::Error,
+            message: "unclosed fenced code block in skill body".to_string(),
+        });
+    }
+}
+
+fn has_unbalanced_double_quotes(line: &str) -> bool {
+    let mut count = 0usize;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            count += 1;
+        }
+    }
+    !count.is_multiple_of(2)
+}
+
+fn check_secrets_and_local_paths(content: &str, findings: &mut Vec<SkillLintFinding>) {
+    let secret_patterns: &[(&str, &str)] = &[
+        (
+            "unredacted JWT",
+            r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
+        ),
+        ("unredacted GitHub token", r"gh[pousr]_[A-Za-z0-9]{20,}"),
+        ("unredacted AWS access key", r"AKIA[0-9A-Z]{16}"),
+        ("unredacted Stripe live key", r"sk_live_[A-Za-z0-9]{16,}"),
+        (
+            "unredacted PEM private key",
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        ),
+    ];
+    for &(label, pat) in secret_patterns {
+        if let Ok(re) = Regex::new(pat)
+            && re.is_match(content)
+        {
+            findings.push(SkillLintFinding {
+                code: "SKL009".to_string(),
+                severity: Severity::Error,
+                message: format!("detected {label} in SKILL.md"),
+            });
+        }
+    }
+
+    let local_path_patterns: &[(&str, &str)] = &[
+        ("macOS user home path", r"/Users/[A-Za-z0-9._-]+"),
+        ("Linux user home path", r"/home/[A-Za-z0-9._-]+"),
+        ("Windows user profile path", r"[A-Za-z]:\\Users\\"),
+        ("local temp path", r"/private/var/"),
+    ];
+    for &(label, pat) in local_path_patterns {
+        if let Ok(re) = Regex::new(pat)
+            && re.is_match(content)
+        {
+            findings.push(SkillLintFinding {
+                code: "SKL009".to_string(),
+                severity: Severity::Error,
+                message: format!("detected local absolute machine path ({label}) in SKILL.md"),
+            });
+        }
+    }
+}
+
+fn check_markdown_links(body: &str, findings: &mut Vec<SkillLintFinding>) {
+    let Ok(re) = Regex::new(r"\[[^\]]*\]\(([^)]*)\)") else {
+        return;
+    };
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        for cap in re.captures_iter(line) {
+            let Some(m) = cap.get(1) else {
+                continue;
+            };
+            let target = m.as_str().trim();
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+                || target.starts_with('#')
+            {
+                continue;
+            }
+            if target.is_empty()
+                || target.starts_with("file://")
+                || target.starts_with('/')
+                || target.contains("..")
+            {
+                findings.push(SkillLintFinding {
+                    code: "SKL010".to_string(),
+                    severity: Severity::Error,
+                    message: format!("invalid or unsafe relative link target '({target})'"),
+                });
+            }
+        }
+    }
+}

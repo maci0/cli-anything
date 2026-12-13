@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cli-anything-evidence",
+    "crates/cli-anything-ir",
+    "crates/cli-anything-wire",
+    "crates/cli-anything-inspect",
+    "crates/cli-anything-codegen",
+    "crates/cli-anything-engine",
+    "crates/cli-anything-mcp",
+    "apps/cli-anything",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97"
+repository = "https://github.com/maci0/cli-anything"
+homepage = "https://github.com/maci0/cli-anything"
+authors = ["maci0"]
+
+[workspace.dependencies]
+# Internal crates (L0 -> L4)
+cli-anything-evidence = { path = "crates/cli-anything-evidence" }
+cli-anything-ir = { path = "crates/cli-anything-ir" }
+cli-anything-wire = { path = "crates/cli-anything-wire" }
+cli-anything-inspect = { path = "crates/cli-anything-inspect" }
+cli-anything-codegen = { path = "crates/cli-anything-codegen" }
+cli-anything-engine = { path = "crates/cli-anything-engine" }
+cli-anything-mcp = { path = "crates/cli-anything-mcp" }
+
+# Shared external dependencies
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
+url = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

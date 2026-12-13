@@ -1,0 +1,484 @@
+use cli_anything_codegen::{GeneratedArtifacts, generate_workspace_artifacts};
+use cli_anything_evidence::{ErrorKind, ToolError, sha256_hex};
+use cli_anything_inspect::{
+    SynthesisBundle, classify_input, enforce_policy, synthesize_from_har, synthesize_from_openapi,
+};
+use cli_anything_ir::{
+    AuthFlow, PolicyMode, TargetKind, TargetSpec, compile_target_to_clispec, validate_clispec,
+};
+use cli_anything_wire::{CassetteCaseMeta, CassetteLockfile, scan_for_unredacted_secrets};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Persisted workspace metadata written to `<ws>/cli-anything.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceConfig {
+    pub schema_version: u32,
+    pub cli_name: String,
+    pub version: String,
+    pub policy: PolicyMode,
+    pub target_kind: TargetKind,
+    pub base_url: String,
+    pub source_input: String,
+    pub source_format: String,
+}
+
+/// Summary returned by [`synthesize_workspace`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SynthesizeResult {
+    pub workspace_dir: PathBuf,
+    pub cli_name: String,
+    pub endpoints: usize,
+    pub cassettes_written: usize,
+    pub redactions: usize,
+    pub evidence_count: usize,
+    pub unknowns: usize,
+    pub clispec_score: u8,
+}
+
+/// Single coverage or verification obligation recorded in `obligations.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObligationItem {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub detail: String,
+}
+
+/// Aggregated report returned by [`workspace_obligations`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObligationsReport {
+    pub all_satisfied: bool,
+    pub pending_count: usize,
+    pub items: Vec<ObligationItem>,
+}
+
+/// On-disk TOML container for `<ws>/obligations.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ObligationsFile {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub items: Vec<ObligationItem>,
+}
+
+/// Writes `bytes` atomically via a unique sibling temp file and rename so concurrent
+/// readers never observe partially written workspace state.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to create directory '{}': {e}", parent.display()),
+        )
+    })?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    if let Err(e) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to write temporary file '{}': {e}", tmp_path.display()),
+        ));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to atomically replace '{}': {e}", path.display()),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validates that a CLI name is safe for crate/path generation (no traversal or spaces).
+fn validate_cli_name(cli_name: &str) -> Result<(), ToolError> {
+    let valid = !cli_name.is_empty()
+        && cli_name.len() <= 64
+        && cli_name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && cli_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("invalid cli_name '{cli_name}'"),
+        )
+        .with_hint(
+            "Use 1..=64 ASCII alphanumeric characters, '-' or '_', starting with an alphanumeric character",
+        ));
+    }
+    Ok(())
+}
+
+/// Inspects/synthesizes a HAR 1.2 capture or OpenAPI JSON spec into a deterministic,
+/// tamper-evident `.cli-anything` workspace layout, verifying zero unredacted secrets
+/// before any artifact hits disk.
+pub fn synthesize_workspace(
+    input_path: &Path,
+    cli_name: &str,
+    out_dir: &Path,
+    policy: PolicyMode,
+) -> Result<SynthesizeResult, ToolError> {
+    validate_cli_name(cli_name)?;
+
+    let input_str = input_path.to_string_lossy();
+    let (_kind, format) = classify_input(&input_str);
+    enforce_policy(format, policy)?;
+
+    let raw = fs::read_to_string(input_path).map_err(|e| {
+        ToolError::new(
+            ErrorKind::NotFound,
+            format!("cannot read synthesis input '{}': {e}", input_path.display()),
+        )
+    })?;
+
+    // Store only the input file basename in provenance so workspace artifacts remain
+    // machine-independent and never leak local filesystem paths.
+    let source_name = input_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("input")
+        .to_string();
+
+    let (bundle, resolved_format): (SynthesisBundle, &str) = match format {
+        "har-1.2" => (
+            synthesize_from_har(cli_name, &source_name, &raw, policy)?,
+            "har-1.2",
+        ),
+        "openapi-or-json" => (
+            synthesize_from_openapi(cli_name, &source_name, &raw, policy)?,
+            "openapi-3",
+        ),
+        _ => {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!(
+                    "format '{format}' is not yet supported for workspace synthesis; supply a .har or OpenAPI .json file"
+                ),
+            )
+            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a HAR 1.2 / OpenAPI 3.x JSON input"));
+        }
+    };
+
+    // Serialize all artifacts in memory first and verify zero unredacted secrets BEFORE disk I/O.
+    let mut cassette_jsonl = String::new();
+    let mut total_redactions = 0usize;
+    for ex in &bundle.scrubbed_exchanges {
+        total_redactions += ex.redactions.len();
+        let line = serde_json::to_string(ex).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize scrubbed exchange: {e}"),
+            )
+        })?;
+        cassette_jsonl.push_str(&line);
+        cassette_jsonl.push('\n');
+    }
+
+    let cassette_sha256 = sha256_hex(cassette_jsonl.as_bytes());
+    let mut lockfile = CassetteLockfile::new(cli_name);
+    lockfile.cases.insert(
+        "captured".to_string(),
+        CassetteCaseMeta {
+            file: "captured.cassette.jsonl".to_string(),
+            sha256: cassette_sha256,
+            exchanges: bundle.scrubbed_exchanges.len(),
+            wildcard_pointers: Vec::new(),
+            captured_with: resolved_format.to_string(),
+            redactions: total_redactions,
+        },
+    );
+    let cases_json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&lockfile).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize cases.json: {e}"),
+            )
+        })?
+    );
+
+    let ledger_jsonl = bundle.ledger.to_jsonl()?;
+    let target_ir_json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&bundle.target).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize target-ir.json: {e}"),
+            )
+        })?
+    );
+
+    let clispec = compile_target_to_clispec(&bundle.target);
+    let conformance = validate_clispec(&clispec);
+    let clispec_json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&clispec).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize clispec.v0.3.json: {e}"),
+            )
+        })?
+    );
+
+    let ws_config = WorkspaceConfig {
+        schema_version: 1,
+        cli_name: cli_name.to_string(),
+        version: bundle.target.version.clone(),
+        policy,
+        target_kind: bundle.target.kind,
+        base_url: bundle.target.base_url.clone(),
+        source_input: source_name,
+        source_format: resolved_format.to_string(),
+    };
+    let ws_config_toml = toml::to_string_pretty(&ws_config).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to serialize cli-anything.toml: {e}"),
+        )
+    })?;
+
+    let obligations = build_obligations_file(&bundle);
+    let obligations_toml = toml::to_string_pretty(&obligations).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to serialize obligations.toml: {e}"),
+        )
+    })?;
+
+    // Mandatory pre-disk secret hygiene gate across EVERY synthesized artifact.
+    for (label, content) in [
+        ("cassettes/captured.cassette.jsonl", cassette_jsonl.as_str()),
+        ("cassettes/cases.json", cases_json.as_str()),
+        ("evidence/ledger.jsonl", ledger_jsonl.as_str()),
+        ("specs/target-ir.json", target_ir_json.as_str()),
+        ("specs/clispec.v0.3.json", clispec_json.as_str()),
+        ("cli-anything.toml", ws_config_toml.as_str()),
+        ("obligations.toml", obligations_toml.as_str()),
+    ] {
+        let hits = scan_for_unredacted_secrets(content);
+        if !hits.is_empty() {
+            return Err(ToolError::new(
+                ErrorKind::PolicyDenied,
+                format!(
+                    "refused to persist workspace: unredacted secret detected in {label}: {}",
+                    hits.join("; ")
+                ),
+            )
+            .with_hint(
+                "Scrub raw credentials or add custom redaction rules before synthesizing this input",
+            ));
+        }
+    }
+
+    // Persist all files atomically.
+    write_atomic(&out_dir.join("cli-anything.toml"), ws_config_toml.as_bytes())?;
+    write_atomic(
+        &out_dir.join("evidence/ledger.jsonl"),
+        ledger_jsonl.as_bytes(),
+    )?;
+    write_atomic(
+        &out_dir.join("cassettes/captured.cassette.jsonl"),
+        cassette_jsonl.as_bytes(),
+    )?;
+    write_atomic(&out_dir.join("cassettes/cases.json"), cases_json.as_bytes())?;
+    write_atomic(
+        &out_dir.join("specs/target-ir.json"),
+        target_ir_json.as_bytes(),
+    )?;
+    write_atomic(
+        &out_dir.join("specs/clispec.v0.3.json"),
+        clispec_json.as_bytes(),
+    )?;
+    write_atomic(
+        &out_dir.join("obligations.toml"),
+        obligations_toml.as_bytes(),
+    )?;
+
+    // Preserve existing human rules on re-synthesis; create an empty rules.jsonl on fresh workspaces.
+    let rules_path = out_dir.join("rules.jsonl");
+    if !rules_path.exists() {
+        write_atomic(&rules_path, b"")?;
+    }
+
+    let cassettes_written = usize::from(!bundle.scrubbed_exchanges.is_empty());
+
+    Ok(SynthesizeResult {
+        workspace_dir: out_dir.to_path_buf(),
+        cli_name: cli_name.to_string(),
+        endpoints: bundle.target.endpoints.len(),
+        cassettes_written,
+        redactions: total_redactions,
+        evidence_count: bundle.ledger.len(),
+        unknowns: bundle.target.unknowns.len(),
+        clispec_score: conformance.score,
+    })
+}
+
+fn build_obligations_file(bundle: &SynthesisBundle) -> ObligationsFile {
+    let mut items = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for ep in &bundle.target.endpoints {
+        let id = format!("ep_{}", ep.command_path.replace([' ', '-'], "_"));
+        if seen_ids.insert(id.clone()) {
+            let status = if ep.evidence_ids.is_empty() {
+                "pending"
+            } else {
+                "satisfied"
+            };
+            items.push(ObligationItem {
+                id,
+                kind: "endpoint_coverage".to_string(),
+                status: status.to_string(),
+                detail: format!(
+                    "{} {} -> `{}` ({} evidence record(s))",
+                    ep.method,
+                    ep.path_template,
+                    ep.command_path,
+                    ep.evidence_ids.len()
+                ),
+            });
+        }
+    }
+
+    if !matches!(bundle.target.auth, AuthFlow::None) && seen_ids.insert("auth_flow".to_string()) {
+        let auth_desc = match &bundle.target.auth {
+            AuthFlow::None => "none".to_string(),
+            AuthFlow::ApiKey { name, env_var, .. } => {
+                format!("API key header/query '{name}' sourced from ${env_var}")
+            }
+            AuthFlow::BearerToken { env_var, .. } => {
+                format!("Bearer token sourced from ${env_var}")
+            }
+            AuthFlow::OAuth2Pkce { token_url, .. } => {
+                format!("OAuth2 PKCE flow ({token_url})")
+            }
+            AuthFlow::OAuth2DeviceCode { token_url, .. } => {
+                format!("OAuth2 Device Code flow ({token_url})")
+            }
+            AuthFlow::BrowserSession { .. } => "Browser session cookies (local keyring)".to_string(),
+            AuthFlow::MutualTls {
+                cert_env_var,
+                key_env_var,
+            } => format!("mTLS (${cert_env_var}, ${key_env_var})"),
+            AuthFlow::HmacSigning { algorithm, .. } => format!("HMAC signing ({algorithm})"),
+        };
+        items.push(ObligationItem {
+            id: "auth_flow".to_string(),
+            kind: "auth_contract".to_string(),
+            status: "satisfied".to_string(),
+            detail: auth_desc,
+        });
+    }
+
+    for unk in &bundle.target.unknowns {
+        if seen_ids.insert(unk.id.clone()) {
+            items.push(ObligationItem {
+                id: unk.id.clone(),
+                kind: unk.kind.clone(),
+                status: if unk.resolved { "satisfied" } else { "pending" }.to_string(),
+                detail: format!("{} Suggested action: {}", unk.question, unk.suggested_action),
+            });
+        }
+    }
+
+    for unk in bundle.ledger.unresolved_unknowns() {
+        if seen_ids.insert(unk.id.clone()) {
+            items.push(ObligationItem {
+                id: unk.id.clone(),
+                kind: unk.kind.clone(),
+                status: "pending".to_string(),
+                detail: format!("{} Suggested action: {}", unk.question, unk.suggested_action),
+            });
+        }
+    }
+
+    ObligationsFile {
+        schema_version: 1,
+        items,
+    }
+}
+
+/// Loads `specs/target-ir.json` from a synthesized workspace and invokes deterministic codegen.
+pub fn generate_for_workspace(ws_dir: &Path) -> Result<GeneratedArtifacts, ToolError> {
+    let ir_path = ws_dir.join("specs/target-ir.json");
+    let raw = fs::read_to_string(&ir_path).map_err(|e| {
+        ToolError::new(
+            ErrorKind::NotFound,
+            format!("cannot read workspace TargetSpec '{}': {e}", ir_path.display()),
+        )
+        .with_hint("Run 'cli-anything synthesize <input> --name <cli> --out <ws>' first")
+    })?;
+
+    let secret_hits = scan_for_unredacted_secrets(&raw);
+    if !secret_hits.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::PolicyDenied,
+            format!(
+                "refused to generate from target-ir.json containing unredacted secrets: {}",
+                secret_hits.join("; ")
+            ),
+        ));
+    }
+
+    let target: TargetSpec = serde_json::from_str(&raw).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("invalid TargetSpec JSON in '{}': {e}", ir_path.display()),
+        )
+    })?;
+
+    generate_workspace_artifacts(&target, ws_dir)
+}
+
+/// Reads `<ws>/obligations.toml` and computes pending vs satisfied obligation counts.
+pub fn workspace_obligations(ws_dir: &Path) -> Result<ObligationsReport, ToolError> {
+    let path = ws_dir.join("obligations.toml");
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        ToolError::new(
+            ErrorKind::NotFound,
+            format!("cannot read workspace obligations '{}': {e}", path.display()),
+        )
+        .with_hint("Synthesize a workspace first so obligations.toml is initialized")
+    })?;
+
+    let file: ObligationsFile = toml::from_str(&raw).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("invalid TOML in '{}': {e}", path.display()),
+        )
+    })?;
+
+    let pending_count = file
+        .items
+        .iter()
+        .filter(|item| !is_obligation_satisfied(&item.status))
+        .count();
+
+    Ok(ObligationsReport {
+        all_satisfied: pending_count == 0,
+        pending_count,
+        items: file.items,
+    })
+}
+
+fn is_obligation_satisfied(status: &str) -> bool {
+    status.eq_ignore_ascii_case("satisfied") || status.eq_ignore_ascii_case("waived")
+}

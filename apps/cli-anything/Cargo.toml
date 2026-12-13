@@ -1,0 +1,22 @@
+[package]
+name = "cli-anything"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+cli-anything-codegen.workspace = true
+cli-anything-engine.workspace = true
+cli-anything-evidence.workspace = true
+cli-anything-inspect.workspace = true
+cli-anything-ir.workspace = true
+cli-anything-mcp.workspace = true
+cli-anything-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
