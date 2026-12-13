@@ -788,7 +788,8 @@ fn is_dynamic_id_segment(seg: &str) -> bool {
 }
 
 const RPC_TRAILING_VERBS: &[&str] = &[
-    "get", "list", "create", "update", "delete", "refresh", "search", "cancel", "submit",
+    "get", "list", "create", "update", "delete", "refresh", "search", "cancel", "submit", "query",
+    "generate",
 ];
 
 pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
@@ -2788,6 +2789,87 @@ emulator-5554\tdevice
                 .params
                 .iter()
                 .any(|p| p.cli_flag == "--payload" && p.location == ParamLocation::Body && p.required)
+        );
+
+        let doc = cli_anything_ir::compile_target_to_clispec(&bundle.target);
+        let report = cli_anything_ir::validate_clispec(&doc);
+        assert!(report.valid, "clispec findings: {:?}", report.findings);
+        assert_eq!(report.score, 100);
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn synthesize_aliexpress_open_platform_fixture_validates_clispec_100() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/aliexpress-open-platform.openapi.json");
+        let spec_json = std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", fixture_path.display()));
+        let bundle = synthesize_from_openapi(
+            "aliexpress-cli",
+            "fixtures/aliexpress-open-platform.openapi.json",
+            &spec_json,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+
+        assert_eq!(bundle.target.base_url, "https://api-sg.aliexpress.com/sync");
+        assert_eq!(bundle.target.endpoints.len(), 12);
+        assert!(matches!(
+            bundle.target.auth,
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Query,
+                ref name,
+                ..
+            } if name == "app_key"
+        ));
+
+        let by_cmd: BTreeMap<&str, &EndpointSpec> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| (e.command_path.as_str(), e))
+            .collect();
+        assert_eq!(by_cmd.len(), 12);
+        assert!(by_cmd.contains_key("affiliate-products query"));
+        assert!(by_cmd.contains_key("affiliate-product-detail get"));
+        assert!(by_cmd.contains_key("affiliate-hotproducts query"));
+        assert!(by_cmd.contains_key("affiliate-categories get"));
+        assert!(by_cmd.contains_key("affiliate-link generate"));
+        assert!(by_cmd.contains_key("ds-product get"));
+        assert!(by_cmd.contains_key("ds-order get"));
+        assert!(by_cmd.contains_key("ds-order create"));
+        assert!(by_cmd.contains_key("ds-freight query"));
+        assert!(by_cmd.contains_key("logistics-tracking get"));
+        assert!(by_cmd.contains_key("auth-token create"));
+        assert!(by_cmd.contains_key("auth-token refresh"));
+
+        assert!(
+            by_cmd["affiliate-products query"]
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--page-size" && p.param_type == "integer")
+        );
+        assert!(
+            by_cmd["affiliate-link generate"]
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--tracking-id"
+                    && p.location == ParamLocation::Body
+                    && p.required)
+        );
+        assert!(
+            by_cmd["ds-product get"]
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--product-id"
+                    && p.param_type == "integer"
+                    && p.required)
+        );
+        assert!(
+            by_cmd["logistics-tracking get"]
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--logistics-no" && p.required)
         );
 
         let doc = cli_anything_ir::compile_target_to_clispec(&bundle.target);
