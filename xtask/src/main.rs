@@ -79,10 +79,27 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 /// secret scrubbing, SigV4 test vectors, and mutation selftests.
 const SECRET_SCAN_ALLOWLIST: &[&str] = &[
     "fixtures/sample-todo.har",
+    "crates/cli-anything-engine/src/lib.rs",
+    "crates/cli-anything-wire/src/cdp_protocol.rs",
     "crates/cli-anything-wire/src/pcap.rs",
     "crates/cli-anything-wire/src/proxy.rs",
     "crates/cli-anything-wire/src/selftest.rs",
     "crates/cli-anything-wire/src/signing.rs",
+];
+
+/// Canonical documented environment variables allowed to be read in production source under `crates/` and `apps/`.
+const ENV_SURFACE_ALLOWLIST: &[&str] = &[
+    "CLI_ANYTHING_MCP_FAMILIES",
+    "CLI_ANYTHING_WORKSPACE",
+    "CLI_ANYTHING_TASK_MD",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "TERM",
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
 ];
 
 fn main() -> ExitCode {
@@ -101,7 +118,10 @@ fn main() -> ExitCode {
     let result = match cmd {
         "layers" => run_layers(&root),
         "secrets" => run_secrets(&root),
+        "env-surface" => run_env_surface(&root),
         "schemas" => run_schemas(&root),
+        "contracts" => run_contracts(&root),
+        "repro-check" => run_repro_check(&root),
         "sbom" => run_sbom(&root),
         "ci" => run_ci(&root),
         other => {
@@ -127,11 +147,14 @@ fn print_usage() {
     println!("    cargo xtask <COMMAND>");
     println!();
     println!("COMMANDS:");
-    println!("    layers    Enforce strict downward crate layering (L0a < L0b < L1a < L1b < L2 < L3 < L4 < L5)");
-    println!("    secrets   Scan workspace files for unredacted JWTs, API keys, and PEM private keys");
-    println!("    schemas   Validate cli-anything's own clispec v0.3 schema and SKILL.md");
-    println!("    sbom      Emit zero-dependency CycloneDX 1.5 SBOM to target/sbom.cdx.json");
-    println!("    ci        Run layers -> secrets -> clippy -> test -> schemas -> selftest -> score --binary");
+    println!("    layers       Enforce strict downward crate layering (L0a < L0b < L1a < L1b < L2 < L3 < L4 < L5)");
+    println!("    secrets      Scan workspace files for unredacted JWTs, API keys, and PEM private keys");
+    println!("    env-surface  Audit crates/ and apps/ for undocumented env::var/env::var_os reads");
+    println!("    schemas      Validate cli-anything's own clispec v0.3 schema and SKILL.md");
+    println!("    contracts    Verify bidirectional parity between `cli-anything schema` and `--help`");
+    println!("    repro-check  Verify two-tree byte-for-byte SHA-256 determinism across synthesize/generate/dist");
+    println!("    sbom         Emit zero-dependency CycloneDX 1.5 SBOM to target/sbom.cdx.json");
+    println!("    ci           Run full verification pipeline (layers, secrets, env-surface, clippy, test, schemas, contracts, repro-check, selftest, score --binary)");
 }
 
 fn repo_root() -> PathBuf {
@@ -832,10 +855,694 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn run_contracts(root: &Path) -> Result<(), String> {
+    let bin = build_cli_binary(root)?;
+    run_contracts_with_bin(root, &bin)
+}
+
+fn run_contracts_with_bin(root: &Path, bin: &Path) -> Result<(), String> {
+    println!("==> [xtask contracts] Verifying bidirectional schema <-> --help CLI contracts");
+
+    let schema_out = Command::new(bin)
+        .args(["-o", "json", "schema"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to run '{} schema': {e}", bin.display()))?;
+    if !schema_out.status.success() {
+        return Err(format!(
+            "cli-anything schema exited with {}: {}",
+            schema_out.status,
+            String::from_utf8_lossy(&schema_out.stderr)
+        ));
+    }
+
+    let schema_text = String::from_utf8(schema_out.stdout)
+        .map_err(|e| format!("cli-anything schema output was not valid UTF-8: {e}"))?;
+    let declared_commands = extract_schema_command_names(&schema_text)?;
+    if declared_commands.is_empty() {
+        return Err("cli-anything schema declared zero commands".to_string());
+    }
+
+    let mut failures = Vec::new();
+    let mut schema_top_level = std::collections::BTreeSet::new();
+
+    for cmd_path in &declared_commands {
+        let parts: Vec<&str> = cmd_path.split_whitespace().collect();
+        if let Some(first) = parts.first() {
+            schema_top_level.insert((*first).to_string());
+        }
+        let mut help_args = parts;
+        help_args.push("--help");
+        let out = Command::new(bin)
+            .args(&help_args)
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("failed to run 'cli-anything {}': {e}", help_args.join(" ")))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            failures.push(format!(
+                "declared schema command '{cmd_path}' failed `--help` with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        } else if stdout.trim().is_empty() || !stdout.to_ascii_lowercase().contains("usage:") {
+            failures.push(format!(
+                "declared schema command '{cmd_path}' emitted empty or non-usage `--help`"
+            ));
+        }
+    }
+
+    let root_help = Command::new(bin)
+        .arg("--help")
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to run '{} --help': {e}", bin.display()))?;
+    if !root_help.status.success() {
+        return Err(format!(
+            "cli-anything --help exited with {}",
+            root_help.status
+        ));
+    }
+    let root_help_text = String::from_utf8_lossy(&root_help.stdout);
+    let help_top_level = parse_help_top_level_commands(&root_help_text);
+    if help_top_level.is_empty() {
+        return Err("could not parse any top-level commands from `cli-anything --help`".to_string());
+    }
+
+    for help_cmd in &help_top_level {
+        if !schema_top_level.contains(help_cmd) {
+            failures.push(format!(
+                "undocumented CLI command '{help_cmd}' present in `--help` but missing from `schema`"
+            ));
+        }
+    }
+    for schema_cmd in &schema_top_level {
+        if !help_top_level.contains(schema_cmd) {
+            failures.push(format!(
+                "phantom schema command '{schema_cmd}' declared in `schema` but missing from `--help`"
+            ));
+        }
+    }
+
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("  FAIL: {f}");
+        }
+        return Err(format!(
+            "contract check failed with {} mismatch(es)",
+            failures.len()
+        ));
+    }
+
+    println!(
+        "contracts: OK ({} declared command paths verified, {} top-level commands in bidirectional parity)",
+        declared_commands.len(),
+        help_top_level.len()
+    );
+    Ok(())
+}
+
+/// Pure-`std` JSON extractor for top-level `"commands": [ { "name": "..." }, ... ]`.
+fn extract_schema_command_names(json: &str) -> Result<Vec<String>, String> {
+    let bytes = json.as_bytes();
+    let mut idx = 0usize;
+    skip_json_ws(bytes, &mut idx);
+    if bytes.get(idx) != Some(&b'{') {
+        return Err("schema JSON root is not an object".to_string());
+    }
+    idx += 1;
+
+    loop {
+        skip_json_ws(bytes, &mut idx);
+        match bytes.get(idx) {
+            Some(&b'}') | None => break,
+            Some(&b',') => {
+                idx += 1;
+                continue;
+            }
+            Some(&b'"') => {
+                let key = parse_json_string(bytes, &mut idx)?;
+                skip_json_ws(bytes, &mut idx);
+                if bytes.get(idx) != Some(&b':') {
+                    return Err("expected ':' after object key in schema JSON".to_string());
+                }
+                idx += 1;
+                skip_json_ws(bytes, &mut idx);
+                if key == "commands" {
+                    return parse_commands_array_names(bytes, &mut idx);
+                }
+                skip_json_value(bytes, &mut idx)?;
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unexpected byte '{}' while scanning schema JSON root",
+                    *other as char
+                ));
+            }
+        }
+    }
+
+    Err("schema JSON did not contain a top-level 'commands' array".to_string())
+}
+
+fn parse_commands_array_names(bytes: &[u8], idx: &mut usize) -> Result<Vec<String>, String> {
+    skip_json_ws(bytes, idx);
+    if bytes.get(*idx) != Some(&b'[') {
+        return Err("'commands' field in schema JSON is not an array".to_string());
+    }
+    *idx += 1;
+    let mut names = Vec::new();
+
+    loop {
+        skip_json_ws(bytes, idx);
+        match bytes.get(*idx) {
+            Some(&b']') => {
+                *idx += 1;
+                break;
+            }
+            Some(&b',') => {
+                *idx += 1;
+                continue;
+            }
+            Some(&b'{') => {
+                if let Some(name) = parse_command_object_name(bytes, idx)? {
+                    names.push(name);
+                }
+            }
+            _ => return Err("unexpected token inside 'commands' array".to_string()),
+        }
+    }
+    Ok(names)
+}
+
+fn parse_command_object_name(bytes: &[u8], idx: &mut usize) -> Result<Option<String>, String> {
+    if bytes.get(*idx) != Some(&b'{') {
+        return Err("expected '{' for command object".to_string());
+    }
+    *idx += 1;
+    let mut found_name = None;
+
+    loop {
+        skip_json_ws(bytes, idx);
+        match bytes.get(*idx) {
+            Some(&b'}') => {
+                *idx += 1;
+                break;
+            }
+            Some(&b',') => {
+                *idx += 1;
+                continue;
+            }
+            Some(&b'"') => {
+                let key = parse_json_string(bytes, idx)?;
+                skip_json_ws(bytes, idx);
+                if bytes.get(*idx) != Some(&b':') {
+                    return Err("expected ':' inside command object".to_string());
+                }
+                *idx += 1;
+                skip_json_ws(bytes, idx);
+                if key == "name" {
+                    found_name = Some(parse_json_string(bytes, idx)?);
+                } else {
+                    skip_json_value(bytes, idx)?;
+                }
+            }
+            _ => return Err("unexpected token inside command object".to_string()),
+        }
+    }
+    Ok(found_name)
+}
+
+fn skip_json_ws(bytes: &[u8], idx: &mut usize) {
+    while let Some(&b) = bytes.get(*idx) {
+        if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            *idx += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_json_string(bytes: &[u8], idx: &mut usize) -> Result<String, String> {
+    if bytes.get(*idx) != Some(&b'"') {
+        return Err("expected '\"' at start of JSON string".to_string());
+    }
+    *idx += 1;
+    let mut out = String::new();
+    while let Some(&b) = bytes.get(*idx) {
+        *idx += 1;
+        match b {
+            b'"' => return Ok(out),
+            b'\\' => {
+                let Some(&esc) = bytes.get(*idx) else {
+                    return Err("unterminated escape sequence in JSON string".to_string());
+                };
+                *idx += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'u' => {
+                        if *idx + 4 > bytes.len() {
+                            return Err("truncated \\u escape in JSON string".to_string());
+                        }
+                        let hex = std::str::from_utf8(&bytes[*idx..*idx + 4])
+                            .map_err(|e| format!("invalid UTF-8 in \\u escape: {e}"))?;
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|e| format!("invalid hex in \\u escape: {e}"))?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                        *idx += 4;
+                    }
+                    other => out.push(other as char),
+                }
+            }
+            other => out.push(other as char),
+        }
+    }
+    Err("unterminated JSON string".to_string())
+}
+
+fn skip_json_value(bytes: &[u8], idx: &mut usize) -> Result<(), String> {
+    skip_json_ws(bytes, idx);
+    match bytes.get(*idx) {
+        Some(&b'"') => {
+            let _ = parse_json_string(bytes, idx)?;
+            Ok(())
+        }
+        Some(&b'{') => {
+            *idx += 1;
+            loop {
+                skip_json_ws(bytes, idx);
+                match bytes.get(*idx) {
+                    Some(&b'}') => {
+                        *idx += 1;
+                        return Ok(());
+                    }
+                    Some(&b',') => {
+                        *idx += 1;
+                    }
+                    Some(&b'"') => {
+                        let _ = parse_json_string(bytes, idx)?;
+                        skip_json_ws(bytes, idx);
+                        if bytes.get(*idx) != Some(&b':') {
+                            return Err("expected ':' while skipping JSON object".to_string());
+                        }
+                        *idx += 1;
+                        skip_json_value(bytes, idx)?;
+                    }
+                    _ => return Err("unexpected token while skipping JSON object".to_string()),
+                }
+            }
+        }
+        Some(&b'[') => {
+            *idx += 1;
+            loop {
+                skip_json_ws(bytes, idx);
+                match bytes.get(*idx) {
+                    Some(&b']') => {
+                        *idx += 1;
+                        return Ok(());
+                    }
+                    Some(&b',') => {
+                        *idx += 1;
+                    }
+                    Some(_) => skip_json_value(bytes, idx)?,
+                    None => return Err("unterminated JSON array".to_string()),
+                }
+            }
+        }
+        Some(_) => {
+            while let Some(&b) = bytes.get(*idx) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
+                    break;
+                }
+                *idx += 1;
+            }
+            Ok(())
+        }
+        None => Err("unexpected EOF while skipping JSON value".to_string()),
+    }
+}
+
+fn parse_help_top_level_commands(help: &str) -> std::collections::BTreeSet<String> {
+    let mut cmds = std::collections::BTreeSet::new();
+    let mut in_commands = false;
+
+    for raw_line in help.lines() {
+        let trimmed = raw_line.trim();
+        if !in_commands {
+            if trimmed == "Commands:" || trimmed == "SUBCOMMANDS:" {
+                in_commands = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            break;
+        }
+        // Top-level command lines in clap --help are indented by exactly 2 spaces.
+        if !raw_line.starts_with("  ") || raw_line.starts_with("   ") {
+            if !raw_line.starts_with(' ') {
+                break;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.split_whitespace().next()
+            && first != "help"
+        {
+            cmds.insert(first.to_string());
+        }
+    }
+    cmds
+}
+
+fn run_env_surface(root: &Path) -> Result<(), String> {
+    println!("==> [xtask env-surface] Auditing crates/ and apps/ for undocumented env::var reads");
+    let mut rs_files = Vec::new();
+    for dir_name in ["crates", "apps"] {
+        let dir = root.join(dir_name);
+        if dir.is_dir() {
+            collect_rs_files_excluding_tests(root, &dir, &mut rs_files)?;
+        }
+    }
+    rs_files.sort();
+
+    let mut violations = Vec::new();
+    let mut total_reads = 0usize;
+
+    for rel in &rs_files {
+        let abs = root.join(rel);
+        let content = fs::read_to_string(&abs)
+            .map_err(|e| format!("failed to read '{}': {e}", abs.display()))?;
+        let reads = extract_prod_env_var_literals(&content);
+        total_reads += reads.len();
+        for (line_no, var_name) in reads {
+            if !ENV_SURFACE_ALLOWLIST.contains(&var_name.as_str()) {
+                violations.push(format!(
+                    "{}:{line_no}: undocumented env var '{var_name}' (add to ENV_SURFACE_ALLOWLIST if intentional)",
+                    rel.to_string_lossy().replace('\\', "/")
+                ));
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        for v in &violations {
+            eprintln!("  FAIL: {v}");
+        }
+        return Err(format!(
+            "env-surface audit failed with {} undocumented env var read(s)",
+            violations.len()
+        ));
+    }
+
+    println!(
+        "env-surface: OK ({} .rs files scanned, {} literal env reads verified against canonical allowlist)",
+        rs_files.len(),
+        total_reads
+    );
+    Ok(())
+}
+
+fn collect_rs_files_excluding_tests(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to inspect dir entry: {e}"))?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if SKIP_DIRS.contains(&name_str.as_ref()) || name_str == "tests" {
+                continue;
+            }
+            collect_rs_files_excluding_tests(root, &path, out)?;
+        } else if file_type.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// Scans Rust source for `env::var("...")` / `env::var_os("...")` string-literal reads
+/// outside `#[cfg(test)]` blocks.
+fn extract_prod_env_var_literals(src: &str) -> Vec<(usize, String)> {
+    let mut results = Vec::new();
+    let mut pending_cfg_test = false;
+    let mut in_test_block = false;
+    let mut test_brace_depth = 0isize;
+
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[cfg(test)]") {
+            pending_cfg_test = true;
+            continue;
+        }
+
+        if pending_cfg_test {
+            let opens = line.bytes().filter(|&b| b == b'{').count() as isize;
+            let closes = line.bytes().filter(|&b| b == b'}').count() as isize;
+            if opens > 0 {
+                pending_cfg_test = false;
+                test_brace_depth = opens - closes;
+                if test_brace_depth > 0 {
+                    in_test_block = true;
+                }
+            } else if trimmed.ends_with(';') {
+                // Single-item `#[cfg(test)] mod tests;`
+                pending_cfg_test = false;
+            }
+            continue;
+        }
+
+        if in_test_block {
+            let opens = line.bytes().filter(|&b| b == b'{').count() as isize;
+            let closes = line.bytes().filter(|&b| b == b'}').count() as isize;
+            test_brace_depth += opens - closes;
+            if test_brace_depth <= 0 {
+                in_test_block = false;
+                test_brace_depth = 0;
+            }
+            continue;
+        }
+
+        for pattern in ["env::var(", "env::var_os("] {
+            let mut search_from = 0usize;
+            while let Some(pos) = line[search_from..].find(pattern) {
+                let after = search_from + pos + pattern.len();
+                let rest = line[after..].trim_start();
+                if let Some(quoted) = rest.strip_prefix('"')
+                    && let Some(end_quote) = quoted.find('"')
+                {
+                    let var_name = &quoted[..end_quote];
+                    if !var_name.is_empty() {
+                        results.push((idx + 1, var_name.to_string()));
+                    }
+                }
+                search_from = after;
+            }
+        }
+    }
+
+    results
+}
+
+fn run_repro_check(root: &Path) -> Result<(), String> {
+    let bin = build_cli_binary(root)?;
+    run_repro_check_with_bin(root, &bin)
+}
+
+fn run_repro_check_with_bin(root: &Path, bin: &Path) -> Result<(), String> {
+    println!("==> [xtask repro-check] Running two-tree deterministic reproducibility check");
+    let pid = std::process::id();
+    let tree_a = env::temp_dir().join(format!("cli-anything-repro-a-{pid}"));
+    let tree_b = env::temp_dir().join(format!("cli-anything-repro-b-{pid}"));
+    let _ = fs::remove_dir_all(&tree_a);
+    let _ = fs::remove_dir_all(&tree_b);
+
+    let result = (|| -> Result<usize, String> {
+        for tree in [&tree_a, &tree_b] {
+            let tree_str = tree.to_string_lossy().into_owned();
+            run_command_checked(
+                bin,
+                &[
+                    "synthesize",
+                    "fixtures/sample-todo.har",
+                    "--name",
+                    "repro-cli",
+                    "--out",
+                    &tree_str,
+                ],
+                root,
+                "repro synthesize",
+            )?;
+            run_command_checked(bin, &["generate", &tree_str], root, "repro generate")?;
+            run_command_checked(bin, &["dist", &tree_str], root, "repro dist")?;
+        }
+
+        let mut files_a = Vec::new();
+        let mut files_b = Vec::new();
+        collect_files(&tree_a, &tree_a, &mut files_a)?;
+        collect_files(&tree_b, &tree_b, &mut files_b)?;
+        files_a.sort();
+        files_b.sort();
+
+        if files_a != files_b {
+            return Err(format!(
+                "reproducibility failure: generated file sets differ ({} files in tree A vs {} files in tree B)",
+                files_a.len(),
+                files_b.len()
+            ));
+        }
+
+        let mut mismatches = Vec::new();
+        for rel in &files_a {
+            let bytes_a = fs::read(tree_a.join(rel))
+                .map_err(|e| format!("failed to read tree A '{}': {e}", rel.display()))?;
+            let bytes_b = fs::read(tree_b.join(rel))
+                .map_err(|e| format!("failed to read tree B '{}': {e}", rel.display()))?;
+            let hash_a = sha256_hex(&bytes_a);
+            let hash_b = sha256_hex(&bytes_b);
+            if hash_a != hash_b || bytes_a != bytes_b {
+                mismatches.push(format!(
+                    "{}: tree A sha256={hash_a} ({} bytes) != tree B sha256={hash_b} ({} bytes)",
+                    rel.to_string_lossy().replace('\\', "/"),
+                    bytes_a.len(),
+                    bytes_b.len()
+                ));
+            }
+        }
+
+        if !mismatches.is_empty() {
+            for m in &mismatches {
+                eprintln!("  FAIL: {m}");
+            }
+            return Err(format!(
+                "repro-check failed: {} non-deterministic file(s)",
+                mismatches.len()
+            ));
+        }
+
+        Ok(files_a.len())
+    })();
+
+    let _ = fs::remove_dir_all(&tree_a);
+    let _ = fs::remove_dir_all(&tree_b);
+
+    let count = result?;
+    println!(
+        "repro-check: OK ({count} files identical byte-for-byte with matching SHA-256 across two clean trees)"
+    );
+    Ok(())
+}
+
+/// Pure-`std` FIPS 180-4 SHA-256 hex digest (zero external dependencies).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
+}
+
 fn run_ci(root: &Path) -> Result<(), String> {
     println!("==> [xtask ci] Running full workspace verification pipeline");
     run_layers(root)?;
     run_secrets(root)?;
+    run_env_surface(root)?;
 
     let cargo = cargo_bin();
     println!("==> [xtask ci] Running cargo clippy --workspace --all-targets -- -D warnings");
@@ -859,6 +1566,9 @@ fn run_ci(root: &Path) -> Result<(), String> {
     run_schemas(root)?;
 
     let bin = cli_binary_path(root);
+    run_contracts_with_bin(root, &bin)?;
+    run_repro_check_with_bin(root, &bin)?;
+
     println!("==> [xtask ci] Running cli-anything selftest");
     run_command_checked(&bin, &["selftest"], root, "cli-anything selftest")?;
 
@@ -1026,4 +1736,82 @@ version = "0.1.0"
         assert!(json.contains("\"purl\": \"pkg:cargo/serde@1.0.200\""));
         assert!(json.contains("\"alg\": \"SHA-256\""));
     }
+
+    #[test]
+    fn schema_extractor_ignores_nested_arg_names() {
+        let json = r#"{
+  "clispec": "0.3",
+  "name": "cli-anything",
+  "commands": [
+    {
+      "name": "capture cdp",
+      "args": [{"name": "cdp_jsonl", "type": "string"}],
+      "output_fields": [{"name": "cli_name", "type": "string"}]
+    },
+    {
+      "name": "registry build",
+      "args": [{"name": "--out", "type": "string"}]
+    }
+  ]
+}"#;
+        let names = extract_schema_command_names(json).unwrap();
+        assert_eq!(names, vec!["capture cdp", "registry build"]);
+    }
+
+    #[test]
+    fn help_parser_extracts_top_level_commands_excluding_help() {
+        let help = "\
+Usage: cli-anything [OPTIONS] <COMMAND>
+
+Commands:
+  schema       Output schema
+  capture      Capture traffic
+  registry     Manage registry
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help   Print help
+";
+        let cmds: Vec<String> = parse_help_top_level_commands(help).into_iter().collect();
+        assert_eq!(cmds, vec!["capture", "registry", "schema"]);
+    }
+
+    #[test]
+    fn env_surface_scanner_audits_prod_and_skips_cfg_test() {
+        let src = r#"
+fn prod() {
+    let _ = std::env::var("HOME");
+    let _ = std::env::var_os("SECRET_UNDOCUMENTED_VAR");
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_only() {
+        let _ = std::env::var("TEST_ONLY_VAR");
+    }
+}
+"#;
+        let reads = extract_prod_env_var_literals(src);
+        assert_eq!(
+            reads,
+            vec![
+                (3, "HOME".to_string()),
+                (4, "SECRET_UNDOCUMENTED_VAR".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn pure_std_sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
+

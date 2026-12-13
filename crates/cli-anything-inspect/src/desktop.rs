@@ -22,6 +22,14 @@ pub struct AsarReport {
     pub api_routes: Vec<String>,
 }
 
+/// Report from inspecting a persisted desktop project/data file (SQLite 3, JSON, TOML, XML/Plist).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedFormatReport {
+    pub format: String,
+    pub root_keys: Vec<String>,
+    pub suggested_commands: Vec<String>,
+}
+
 /// Inspects an Electron `.asar` binary archive under `AuthorizedDeep` policy.
 ///
 /// Parses the real Chromium 16-byte Pickle header + JSON file tree and scans embedded JS/TS/JSON
@@ -688,4 +696,290 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Inspects raw bytes of a persisted desktop project/data file (SQLite 3, JSON, TOML, XML/Plist)
+/// and returns its detected format, top-level keys/metadata, and suggested read/write CLI commands.
+pub fn inspect_persisted_format_bytes(
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PersistedFormatReport, ToolError> {
+    if bytes.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("persisted file '{filename}' is empty"),
+        ));
+    }
+
+    // 1. SQLite 3 binary header ("SQLite format 3\0" + 2-byte big-endian page size at offset 16)
+    if bytes.starts_with(b"SQLite format 3\0") {
+        let page_size: u32 = if bytes.len() >= 18 {
+            let raw = u16::from_be_bytes([bytes[16], bytes[17]]);
+            if raw == 1 { 65_536 } else { u32::from(raw) }
+        } else {
+            0
+        };
+        let mut root_keys = vec![format!("page_size:{page_size}")];
+        let mut tables = BTreeSet::new();
+        let lossy = String::from_utf8_lossy(bytes);
+        if let Ok(re) = Regex::new(r#"(?i)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["'`\[]?([A-Za-z_][A-Za-z0-9_]*)["'`\]]?"#) {
+            for cap in re.captures_iter(&lossy) {
+                if let Some(m) = cap.get(1) {
+                    tables.insert(m.as_str().to_string());
+                }
+            }
+        }
+        for t in tables {
+            root_keys.push(format!("table:{t}"));
+        }
+        return Ok(PersistedFormatReport {
+            format: "sqlite3".to_string(),
+            root_keys,
+            suggested_commands: vec![
+                format!("sqlite3 {filename} \".tables\""),
+                format!("sqlite3 {filename} \".schema\""),
+                format!("sqlite3 -json {filename} \"SELECT * FROM <table> LIMIT 50;\""),
+                format!("sqlite3 {filename} \"BEGIN; -- apply write mutation; COMMIT;\""),
+            ],
+        });
+    }
+
+    // 2. Apple binary plist ("bplist00")
+    if bytes.starts_with(b"bplist00") {
+        let strings = crate::mobile::parse_bplist00_strings(bytes)?;
+        let unique: BTreeSet<String> = strings.into_iter().collect();
+        return Ok(PersistedFormatReport {
+            format: "plist-binary".to_string(),
+            root_keys: unique.into_iter().collect(),
+            suggested_commands: vec![
+                format!("plutil -convert xml1 -o - {filename}"),
+                format!("plutil -p {filename}"),
+                format!("plutil -replace <key> -string <value> {filename}"),
+            ],
+        });
+    }
+
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("'{filename}' is an unrecognized binary format"),
+        )
+        .with_hint("Supported persisted formats: SQLite 3, binary/XML Plist, JSON, TOML, and XML")
+    })?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    let lower_name = filename.to_ascii_lowercase();
+
+    // 3. JSON
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        let mut keys = BTreeSet::new();
+        match &val {
+            serde_json::Value::Object(map) => {
+                for k in map.keys() {
+                    keys.insert(k.clone());
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                if let Some(serde_json::Value::Object(map)) = arr.first() {
+                    for k in map.keys() {
+                        keys.insert(k.clone());
+                    }
+                } else {
+                    keys.insert("[]".to_string());
+                }
+            }
+            _ => {}
+        }
+        return Ok(PersistedFormatReport {
+            format: "json".to_string(),
+            root_keys: keys.into_iter().collect(),
+            suggested_commands: vec![
+                format!("jq 'keys' {filename}"),
+                format!("jq '.' {filename}"),
+                format!("jq '.<key> = <value>' {filename} > {filename}.tmp && mv {filename}.tmp {filename}"),
+            ],
+        });
+    }
+
+    // 4. XML / XML Plist
+    if trimmed.starts_with("<?xml")
+        || trimmed.starts_with("<plist")
+        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+    {
+        let is_plist = lower_name.ends_with(".plist") || trimmed.contains("<plist");
+        let mut keys = BTreeSet::new();
+        if is_plist {
+            if let Ok(re) = Regex::new(r"(?s)<key>\s*([^<]+?)\s*</key>") {
+                for cap in re.captures_iter(trimmed) {
+                    if let Some(m) = cap.get(1) {
+                        keys.insert(m.as_str().trim().to_string());
+                    }
+                }
+            }
+            return Ok(PersistedFormatReport {
+                format: "plist-xml".to_string(),
+                root_keys: keys.into_iter().collect(),
+                suggested_commands: vec![
+                    format!("plutil -lint {filename}"),
+                    format!("plutil -extract <key> raw -o - {filename}"),
+                    format!("plutil -replace <key> -string <value> {filename}"),
+                ],
+            });
+        }
+
+        if let Ok(re) = Regex::new(r"<([A-Za-z_][A-Za-z0-9_.:-]*)\b") {
+            for cap in re.captures_iter(trimmed) {
+                if let Some(m) = cap.get(1) {
+                    keys.insert(m.as_str().to_string());
+                }
+            }
+        }
+        return Ok(PersistedFormatReport {
+            format: "xml".to_string(),
+            root_keys: keys.into_iter().collect(),
+            suggested_commands: vec![
+                format!("xmllint --format {filename}"),
+                format!("xmllint --xpath '/*' {filename}"),
+                format!("xmlstarlet ed -L -u '//<node>' -v '<value>' {filename}"),
+            ],
+        });
+    }
+
+    // 5. TOML
+    let toml_keys = extract_toml_root_keys(trimmed);
+    if lower_name.ends_with(".toml") || !toml_keys.is_empty() {
+        return Ok(PersistedFormatReport {
+            format: "toml".to_string(),
+            root_keys: toml_keys,
+            suggested_commands: vec![
+                format!("taplo get -f {filename} <key>"),
+                format!("python3 -c \"import tomllib, json; print(json.dumps(tomllib.load(open('{filename}', 'rb')), indent=2))\""),
+                format!("taplo fmt {filename}"),
+            ],
+        });
+    }
+
+    Err(ToolError::new(
+        ErrorKind::Usage,
+        format!("unrecognized persisted project format for '{filename}'"),
+    )
+    .with_hint("Supported persisted formats: SQLite 3, JSON, TOML, XML, and Apple Plist"))
+}
+
+fn extract_toml_root_keys(text: &str) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    let mut in_table = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            if !section.is_empty() {
+                if let Some(root) = section.split('.').next() {
+                    let clean = root.trim().trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() {
+                        keys.insert(clean.to_string());
+                    }
+                }
+                in_table = true;
+            }
+            continue;
+        }
+        if !in_table
+            && let Some((lhs, _)) = line.split_once('=')
+        {
+            let k = lhs.trim().trim_matches('"').trim_matches('\'');
+            if !k.is_empty()
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                && let Some(root) = k.split('.').next()
+            {
+                keys.insert(root.to_string());
+            }
+        }
+    }
+    keys.into_iter().collect()
+}
+
+/// Invokes `gdbus` or `dbus-send` (if installed and connected to a D-Bus session bus) to fetch
+/// `org.freedesktop.DBus.Introspectable.Introspect` XML for the given `service` and `object_path`.
+pub fn introspect_live_dbus(service: &str, object_path: &str) -> Result<String, ToolError> {
+    if service.trim().is_empty() || !object_path.starts_with('/') {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("invalid D-Bus target: service='{service}', object_path='{object_path}'"),
+        )
+        .with_hint("Provide a valid D-Bus bus name (e.g. 'org.freedesktop.Notifications') and object path starting with '/'"));
+    }
+
+    let mut errors = Vec::new();
+
+    match std::process::Command::new("gdbus")
+        .args([
+            "introspect",
+            "--session",
+            "--dest",
+            service,
+            "--object-path",
+            object_path,
+            "--xml",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let xml = String::from_utf8_lossy(&out.stdout).into_owned();
+            if xml.contains("<node") {
+                return Ok(xml);
+            }
+            errors.push("gdbus returned empty or non-XML introspection output".to_string());
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            errors.push(format!("gdbus failed: {stderr}"));
+        }
+        Err(e) => {
+            errors.push(format!("gdbus unavailable: {e}"));
+        }
+    }
+
+    match std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            &format!("--dest={service}"),
+            "--type=method_call",
+            "--print-reply=literal",
+            object_path,
+            "org.freedesktop.DBus.Introspectable.Introspect",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let xml = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if xml.contains("<node") {
+                return Ok(xml);
+            }
+            errors.push("dbus-send returned empty or non-XML introspection output".to_string());
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            errors.push(format!("dbus-send failed: {stderr}"));
+        }
+        Err(e) => {
+            errors.push(format!("dbus-send unavailable: {e}"));
+        }
+    }
+
+    Err(ToolError::new(
+        ErrorKind::NotFound,
+        format!(
+            "unable to introspect live D-Bus service '{service}' at '{object_path}': {}",
+            errors.join("; ")
+        ),
+    )
+    .with_hint(
+        "Ensure 'gdbus' or 'dbus-send' is installed and DBUS_SESSION_BUS_ADDRESS is active, or export the introspection XML offline and pass it to synthesize_from_dbus_xml",
+    ))
 }

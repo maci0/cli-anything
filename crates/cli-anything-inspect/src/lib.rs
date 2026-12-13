@@ -12,12 +12,15 @@ pub mod taint;
 
 pub use cdp::{HydrationExtraction, extract_web_hydration};
 pub use desktop::{
-    AsarReport, inspect_electron_asar_bytes, synthesize_from_dbus_xml, synthesize_from_sdef_xml,
+    AsarReport, PersistedFormatReport, inspect_electron_asar_bytes, inspect_persisted_format_bytes,
+    introspect_live_dbus, synthesize_from_dbus_xml, synthesize_from_sdef_xml,
 };
 pub use fuse::{FusionConflict, FusionResult, fuse_specs};
 pub use graphql::{parse_apq_manifest, synthesize_from_graphql_sdl};
 pub use mobile::{
-    AndroidApkReport, IosBundleReport, inspect_android_apk_bytes, inspect_ios_ipa_bytes,
+    AndroidApkReport, DeviceCapturePlan, IosBundleReport, inspect_android_apk_bytes,
+    inspect_ios_ipa_bytes, parse_bplist00_strings, plan_adb_debug_capture,
+    plan_ios_simctl_capture,
 };
 pub use taint::{TaintEdge, analyze_dataflow_taint};
 
@@ -584,17 +587,92 @@ pub fn synthesize_from_openapi(
     })
 }
 
-/// Pure-Rust static JS/TS route scanner extracting candidate `fetch`/`axios`/API paths.
+/// Pure-Rust static JS/TS route scanner extracting candidate `fetch`/`axios`/API paths,
+/// JS template literals with `${expr}` interpolation, and tRPC router procedure calls.
 pub fn extract_js_routes(source: &str) -> Vec<String> {
     let mut routes = BTreeSet::new();
-    if let Ok(re) = Regex::new(r#"["'`](/(?:api|v[0-9]+)/[A-Za-z0-9_./{}$:-]+)["'`]"#) {
+
+    // 1. Standard single- and double-quoted API paths.
+    if let Ok(re) = Regex::new(r#"["'](/(?:api|v[0-9]+)/[A-Za-z0-9_./{}:-]+)["']"#) {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
                 routes.insert(m.as_str().to_string());
             }
         }
     }
+
+    // 2. JS template literals (e.g. `/api/v1/users/${userId}/posts` -> `/api/v1/users/{userId}/posts`).
+    if let Ok(re) = Regex::new(r#"`(/(?:api|v[0-9]+)/[^`\r\n]+)`"#) {
+        for cap in re.captures_iter(source) {
+            if let Some(m) = cap.get(1)
+                && let Some(normalized) = normalize_js_template_route(m.as_str())
+            {
+                routes.insert(normalized);
+            }
+        }
+    }
+
+    // 3. tRPC-style router procedures (e.g. `trpc.todos.list.query` -> `/trpc/todos.list`).
+    if let Ok(re) = Regex::new(
+        r"\btrpc\.([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)\.(?:query|mutate|useQuery|useMutation|subscribe)\b",
+    ) {
+        for cap in re.captures_iter(source) {
+            if let Some(m) = cap.get(1) {
+                routes.insert(format!("/trpc/{}", m.as_str()));
+            }
+        }
+    }
+
     routes.into_iter().collect()
+}
+
+fn normalize_js_template_route(raw: &str) -> Option<String> {
+    // Strip any query string or fragment after `?` or `#` outside `${...}` expressions.
+    let path_part = raw.split(['?', '#']).next()?;
+    let mut out = String::with_capacity(path_part.len());
+    let mut rest = path_part;
+
+    while let Some(idx) = rest.find("${") {
+        out.push_str(&rest[..idx]);
+        let after_open = &rest[idx + 2..];
+        let close = after_open.find('}')?;
+        let expr = after_open[..close].trim();
+        let param = extract_template_param_name(expr)?;
+        out.push('{');
+        out.push_str(&param);
+        out.push('}');
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+
+    if out.len() > 1
+        && out.starts_with('/')
+        && out.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '{' | '}' | ':' | '-')
+        })
+    {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn extract_template_param_name(expr: &str) -> Option<String> {
+    let inner = expr
+        .strip_prefix("encodeURIComponent(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(expr)
+        .trim();
+    let candidate = inner.rsplit('.').next().unwrap_or(inner).trim();
+    let cleaned: String = candidate
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 fn infer_auth_flow(exchanges: &[WireExchange], cli_name: &str) -> AuthFlow {
@@ -1720,5 +1798,249 @@ mod tests {
         assert_eq!(gql_summary.discovered_endpoints, 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn encode_bplist00_count(buf: &mut Vec<u8>, high_nibble: u8, count: usize) {
+        if count < 15 {
+            buf.push((high_nibble << 4) | (count as u8));
+        } else if count <= u8::MAX as usize {
+            buf.push((high_nibble << 4) | 0x0f);
+            buf.push(0x10); // 1-byte int
+            buf.push(count as u8);
+        } else {
+            buf.push((high_nibble << 4) | 0x0f);
+            buf.push(0x11); // 2-byte big-endian int
+            buf.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+    }
+
+    fn build_synthetic_bplist00_dict(entries: &[(&str, &str, bool)]) -> Vec<u8> {
+        // Object 0: root dict referencing keys 1..=N and values (N+1)..=2N
+        let mut out = Vec::from(b"bplist00".as_slice());
+        let mut offsets: Vec<u16> = Vec::new();
+        let n = entries.len();
+
+        // Object 0: dict
+        offsets.push(out.len() as u16);
+        encode_bplist00_count(&mut out, 0xd, n);
+        for i in 0..n {
+            out.push((1 + i) as u8);
+        }
+        for i in 0..n {
+            out.push((1 + n + i) as u8);
+        }
+
+        // Keys (ASCII)
+        for (k, _, _) in entries {
+            offsets.push(out.len() as u16);
+            encode_bplist00_count(&mut out, 0x5, k.len());
+            out.extend_from_slice(k.as_bytes());
+        }
+
+        // Values (ASCII or UTF-16BE)
+        for (_, v, is_utf16) in entries {
+            offsets.push(out.len() as u16);
+            if *is_utf16 {
+                let units: Vec<u16> = v.encode_utf16().collect();
+                encode_bplist00_count(&mut out, 0x6, units.len());
+                for u in units {
+                    out.extend_from_slice(&u.to_be_bytes());
+                }
+            } else {
+                encode_bplist00_count(&mut out, 0x5, v.len());
+                out.extend_from_slice(v.as_bytes());
+            }
+        }
+
+        let offset_table_offset = out.len() as u64;
+        for off in &offsets {
+            out.extend_from_slice(&off.to_be_bytes());
+        }
+
+        // 32-byte trailer
+        out.extend_from_slice(&[0u8; 6]); // unused + sort_version
+        out.push(2); // offset_int_size = 2 bytes
+        out.push(1); // object_ref_size = 1 byte
+        out.extend_from_slice(&(offsets.len() as u64).to_be_bytes()); // num_objects
+        out.extend_from_slice(&0u64.to_be_bytes()); // top_object = 0
+        out.extend_from_slice(&offset_table_offset.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn parses_synthetic_bplist00_ascii_and_utf16be_and_wires_into_ipa_inspector() {
+        let bplist = build_synthetic_bplist00_dict(&[
+            ("CFBundleIdentifier", "com.example.ios.binary", false),
+            ("APIBaseURL", "https://api.example.com/v2/mobile", false),
+            ("CFBundleDisplayName", "Todo ★ App", true),
+        ]);
+
+        let strings = parse_bplist00_strings(&bplist).unwrap();
+        assert!(strings.contains(&"CFBundleIdentifier".to_string()));
+        assert!(strings.contains(&"com.example.ios.binary".to_string()));
+        assert!(strings.contains(&"https://api.example.com/v2/mobile".to_string()));
+        assert!(strings.contains(&"Todo ★ App".to_string()));
+
+        // Invalid bplist returns Usage error
+        assert_eq!(
+            parse_bplist00_strings(b"not-a-bplist").unwrap_err().kind,
+            ErrorKind::Usage
+        );
+
+        // Wire into inspect_ios_ipa_bytes
+        let ipa = build_stored_zip(&[("Payload/BinaryTodo.app/Info.plist", &bplist)]);
+        let report = inspect_ios_ipa_bytes("binary.ipa", &ipa, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.bundle_id.as_deref(), Some("com.example.ios.binary"));
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://api.example.com/v2/mobile".to_string())
+        );
+    }
+
+    #[test]
+    fn device_capture_plans_enforce_policy_and_explicit_refusals() {
+        // Clean-Room must be denied for both Android ADB and iOS simctl
+        assert_eq!(
+            plan_adb_debug_capture(None, 8888, PolicyMode::CleanRoom)
+                .unwrap_err()
+                .kind,
+            ErrorKind::PolicyDenied
+        );
+        assert_eq!(
+            plan_ios_simctl_capture(None, 8888, PolicyMode::CleanRoom)
+                .unwrap_err()
+                .kind,
+            ErrorKind::PolicyDenied
+        );
+
+        // Authorized-Deep returns deterministic commands and explicit refusal notes
+        let adb_plan =
+            plan_adb_debug_capture(Some("emulator-5554"), 8888, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(adb_plan.platform, "android");
+        assert_eq!(adb_plan.tool, "adb");
+        assert!(
+            adb_plan
+                .commands
+                .contains(&"adb -s emulator-5554 reverse tcp:8888 tcp:8888".to_string())
+        );
+        assert!(
+            adb_plan
+                .policy_notes
+                .iter()
+                .any(|n| n.contains("network_security_config.xml"))
+        );
+        assert!(
+            adb_plan
+                .policy_notes
+                .iter()
+                .any(|n| n.contains("SSL-pinning bypass") && n.contains("root"))
+        );
+
+        let ios_plan =
+            plan_ios_simctl_capture(Some("1234-ABCD"), 8080, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(ios_plan.platform, "ios");
+        assert_eq!(ios_plan.tool, "xcrun");
+        assert!(
+            ios_plan
+                .commands
+                .iter()
+                .any(|c| c.contains("xcrun simctl keychain 1234-ABCD add-root-cert"))
+        );
+        assert!(
+            ios_plan
+                .policy_notes
+                .iter()
+                .any(|n| n.contains("App Attest") && n.contains("jailbreak"))
+        );
+    }
+
+    #[test]
+    fn inspects_persisted_sqlite_json_toml_and_xml_plist_formats() {
+        // SQLite 3 header: 16-byte magic + 2-byte big-endian page size (4096 = 0x1000)
+        let mut sqlite_bytes = Vec::from(b"SQLite format 3\0".as_slice());
+        sqlite_bytes.extend_from_slice(&4096u16.to_be_bytes());
+        sqlite_bytes.extend_from_slice(&[0u8; 82]); // pad to 100-byte header
+        sqlite_bytes.extend_from_slice(b"CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT);");
+
+        let sq = inspect_persisted_format_bytes("workspace.db", &sqlite_bytes).unwrap();
+        assert_eq!(sq.format, "sqlite3");
+        assert!(sq.root_keys.contains(&"page_size:4096".to_string()));
+        assert!(sq.root_keys.contains(&"table:projects".to_string()));
+        assert!(sq.suggested_commands.iter().any(|c| c.contains("sqlite3")));
+
+        // JSON
+        let json_rep = inspect_persisted_format_bytes(
+            "project.json",
+            br#"{"version": 2, "layers": [], "canvas": {"w": 800}}"#,
+        )
+        .unwrap();
+        assert_eq!(json_rep.format, "json");
+        assert_eq!(json_rep.root_keys, vec!["canvas", "layers", "version"]);
+        assert!(json_rep.suggested_commands.iter().any(|c| c.contains("jq")));
+
+        // TOML
+        let toml_rep = inspect_persisted_format_bytes(
+            "config.toml",
+            b"title = \"Demo\"\n[server]\nport = 8080\n[database.pool]\nsize = 4\n",
+        )
+        .unwrap();
+        assert_eq!(toml_rep.format, "toml");
+        assert_eq!(toml_rep.root_keys, vec!["database", "server", "title"]);
+        assert!(!toml_rep.suggested_commands.is_empty());
+
+        // XML Plist
+        let plist_rep = inspect_persisted_format_bytes(
+            "Settings.plist",
+            b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Theme</key><string>Dark</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(plist_rep.format, "plist-xml");
+        assert_eq!(plist_rep.root_keys, vec!["Theme"]);
+        assert!(
+            plist_rep
+                .suggested_commands
+                .iter()
+                .any(|c| c.contains("plutil"))
+        );
+    }
+
+    #[test]
+    fn introspect_live_dbus_returns_clean_errors_when_invalid_or_unavailable() {
+        let usage_err = introspect_live_dbus("org.example.App", "no-leading-slash").unwrap_err();
+        assert_eq!(usage_err.kind, ErrorKind::Usage);
+
+        let not_found_err =
+            introspect_live_dbus("org.example.NonExistentService999", "/org/example/None")
+                .unwrap_err();
+        assert_eq!(not_found_err.kind, ErrorKind::NotFound);
+        assert!(not_found_err.hint.is_some());
+    }
+
+    #[test]
+    fn extracts_js_quoted_template_literal_and_trpc_routes() {
+        let js = r#"
+            fetch("/api/v2/projects");
+            axios.post('/v1/tasks/{id}');
+            fetch(`/api/v1/users/${userId}/posts`);
+            fetch(`/v2/orgs/${params.orgId}/items/${encodeURIComponent(itemId)}?active=1`);
+            await trpc.todos.list.query();
+            await trpc.todos.create.mutate({ title: "ship" });
+            trpc.projects.get.useQuery({ id: 1 });
+        "#;
+        let routes = extract_js_routes(js);
+        assert_eq!(
+            routes,
+            vec![
+                "/api/v1/users/{userId}/posts",
+                "/api/v2/projects",
+                "/trpc/projects.get",
+                "/trpc/todos.create",
+                "/trpc/todos.list",
+                "/v1/tasks/{id}",
+                "/v2/orgs/{orgId}/items/{itemId}",
+            ]
+        );
     }
 }

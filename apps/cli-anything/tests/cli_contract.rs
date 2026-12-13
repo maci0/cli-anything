@@ -525,3 +525,154 @@ fn r4_to_r6_commands_and_read_only_guards() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cdp_proxy_agent_refine_chaos_plugins_verify_and_registry_build() {
+    let tmp = unique_temp_dir("r5r6");
+    let ws = tmp.join("ws");
+    let ws_str = ws.to_str().unwrap();
+
+    // Synthesize + generate baseline workspace
+    let syn = run_cli(&[
+        "synthesize",
+        "fixtures/sample-todo.har",
+        "--name",
+        "todo-cli",
+        "--out",
+        ws_str,
+    ]);
+    assert_eq!(syn.status.code(), Some(0));
+    let gen_out = run_cli(&["generate", ws_str]);
+    assert_eq!(gen_out.status.code(), Some(0));
+
+    // 1. Replay --chaos
+    let chaos = run_cli(&["replay", ws_str, "--chaos"]);
+    assert_eq!(
+        chaos.status.code(),
+        Some(0),
+        "replay --chaos stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&chaos.stdout),
+        String::from_utf8_lossy(&chaos.stderr)
+    );
+    assert_eq!(parse_stdout_json(&chaos)["passed"], true);
+
+    // 2. Refine without input or --agent -> usage error (exit 2)
+    let bad_refine = run_cli(&["refine", ws_str]);
+    assert_stderr_error_envelope(&bad_refine, "usage", 2);
+
+    // 3. Refine --agent (passing deterministic command)
+    let agent_cmd = if cfg!(windows) { "exit /b 0" } else { "true" };
+    let agent_ref = run_cli(&["refine", ws_str, "--agent", agent_cmd, "--rounds", "2"]);
+    assert_eq!(
+        agent_ref.status.code(),
+        Some(0),
+        "refine --agent stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&agent_ref.stdout),
+        String::from_utf8_lossy(&agent_ref.stderr)
+    );
+    let agent_val = parse_stdout_json(&agent_ref);
+    assert_eq!(agent_val["passed"], true);
+    assert_eq!(agent_val["rounds_run"], 1);
+
+    // 4. Plugins verify
+    let pv = run_cli(&["plugins", "verify", ws_str]);
+    assert_eq!(
+        pv.status.code(),
+        Some(0),
+        "plugins verify stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pv.stdout),
+        String::from_utf8_lossy(&pv.stderr)
+    );
+    assert_eq!(parse_stdout_json(&pv)["passed"], true);
+
+    // 5. Registry build + --read-only guard
+    let reg_out = tmp.join("registry.json");
+    let reg_ro = run_cli(&[
+        "--read-only",
+        "registry",
+        "build",
+        "--out",
+        reg_out.to_str().unwrap(),
+        ws_str,
+    ]);
+    assert_stderr_error_envelope(&reg_ro, "policy_denied", 10);
+
+    let reg_ok = run_cli(&[
+        "registry",
+        "build",
+        "--out",
+        reg_out.to_str().unwrap(),
+        ws_str,
+    ]);
+    assert_eq!(
+        reg_ok.status.code(),
+        Some(0),
+        "registry build stderr: {}",
+        String::from_utf8_lossy(&reg_ok.stderr)
+    );
+    let reg_val = parse_stdout_json(&reg_ok);
+    assert_eq!(reg_val["entries_count"], 1);
+    assert!(reg_out.is_file());
+
+    // 6. Capture CDP + --read-only guard
+    let cdp_path = tmp.join("session.cdp.ndjson");
+    let cdp_ndjson = concat!(
+        r#"{"method":"Network.requestWillBeSent","params":{"requestId":"r1","timestamp":1.0,"request":{"url":"https://api.example.test/v1/items","method":"GET","headers":{"Accept":"application/json"}}}}"#,
+        "\n",
+        r#"{"method":"Network.responseReceived","params":{"requestId":"r1","timestamp":1.1,"response":{"url":"https://api.example.test/v1/items","status":200,"protocol":"http/1.1","mimeType":"application/json","headers":{"Content-Type":"application/json"},"body":"{\"items\":[]}"}}}"#,
+        "\n"
+    );
+    fs::write(&cdp_path, cdp_ndjson).unwrap();
+    let cdp_ws = tmp.join("cdp-ws");
+
+    let cdp_ro = run_cli(&[
+        "--read-only",
+        "capture",
+        "cdp",
+        cdp_path.to_str().unwrap(),
+        "--name",
+        "cdp-cli",
+        "--out",
+        cdp_ws.to_str().unwrap(),
+    ]);
+    assert_stderr_error_envelope(&cdp_ro, "policy_denied", 10);
+
+    let cdp_ok = run_cli(&[
+        "capture",
+        "cdp",
+        cdp_path.to_str().unwrap(),
+        "--name",
+        "cdp-cli",
+        "--out",
+        cdp_ws.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        cdp_ok.status.code(),
+        Some(0),
+        "capture cdp stderr: {}",
+        String::from_utf8_lossy(&cdp_ok.stderr)
+    );
+    assert_eq!(parse_stdout_json(&cdp_ok)["cli_name"], "cdp-cli");
+
+    // 7. Capture proxy --read-only guard
+    let proxy_ws = tmp.join("proxy-ws");
+    let proxy_ro = run_cli(&[
+        "--read-only",
+        "capture",
+        "proxy",
+        "--upstream",
+        "http://127.0.0.1:1",
+        "--listen",
+        "127.0.0.1:0",
+        "--max-requests",
+        "1",
+        "--name",
+        "proxy-cli",
+        "--out",
+        proxy_ws.to_str().unwrap(),
+    ]);
+    assert_stderr_error_envelope(&proxy_ro, "policy_denied", 10);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+

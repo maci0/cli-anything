@@ -1,15 +1,20 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-//! Layer 1: Wire-level protocol capture ingestion (HAR 1.2, PCAP/PCAPNG, live capture proxy,
-//! cassettes), SSE & WebSocket codecs, pure-Rust Protobuf/gRPC & FileDescriptorSet inspection,
-//! HMAC-SHA256 & AWS SigV4 request signing, pre-disk secret redaction, normalizers,
-//! byte/semantic wire diffing, local HTTP/SSE replay server, read-only shadow comparison,
-//! drift classification, and mutation `selftest`.
+//! Layer 1: Wire-level protocol capture ingestion (HAR 1.2, PCAP/PCAPNG, CDP NDJSON, live
+//! capture proxy, cassettes), SSE & WebSocket codecs, MessagePack/CBOR binary codecs,
+//! HTTP/2 framing/SETTINGS/pseudo-header order validation, pure-Rust Protobuf/gRPC &
+//! FileDescriptorSet inspection, HMAC-SHA256 & AWS SigV4 request signing, pre-disk secret
+//! redaction, normalizers, byte/semantic wire diffing, local HTTP/SSE replay server with
+//! stateful chaos fault injection, read-only shadow comparison, drift classification, and
+//! mutation `selftest`.
 
+pub mod binary_codecs;
 pub mod cassette;
+pub mod cdp_protocol;
 pub mod diff;
 pub mod drift;
 pub mod har;
+pub mod http2;
 pub mod pcap;
 pub mod proto;
 pub mod proxy;
@@ -20,13 +25,19 @@ pub mod shadow;
 pub mod signing;
 pub mod stream;
 
+pub use binary_codecs::{decode_cbor, decode_msgpack, encode_cbor, encode_msgpack};
 pub use cassette::{CassetteCaseMeta, CassetteLockfile, load_cassette_jsonl, save_cassette_jsonl};
+pub use cdp_protocol::parse_cdp_events;
 pub use diff::{
     NormalizerConfig, WireDiffCategory, WireDiffFinding, WireDiffReport,
     detect_double_run_wildcards, diff_exchanges,
 };
 pub use drift::{DriftEntry, DriftKind, DriftReport, classify_drift, render_drift_markdown};
 pub use har::{HarImportOptions, parse_har_1_2};
+pub use http2::{
+    HTTP2_FRAME_SETTINGS, Http2Frame, Http2Settings, decode_http2_frame, decode_settings_frame,
+    encode_http2_frame, encode_settings_frame, validate_pseudo_header_order,
+};
 pub use pcap::{build_synthetic_pcap_for_http, parse_pcap_bytes};
 pub use proto::{
     ProtoDescriptorSummary, ProtoField, ProtoValue, decode_grpc_frame, decode_protobuf_wire,

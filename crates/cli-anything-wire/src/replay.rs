@@ -1,20 +1,73 @@
 use cli_anything_evidence::{ErrorKind, ToolError};
 use cli_anything_ir::{OrderedHeader, TransportProtocol, WireBody, WireExchange, WireRequest};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 /// Synthetic fault injected by the replay server during chaos testing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChaosFault {
     pub step_index: usize,
     pub status: u16,
     pub retry_after_secs: Option<u64>,
     pub body: String,
+    /// When set, declares the full `Content-Length` of the response body, writes only
+    /// the first `N` bytes, and closes the TCP connection early to test truncated-stream handling.
+    #[serde(default)]
+    pub truncate_bytes: Option<usize>,
+    /// When true, returns `401 Unauthorized` on the first hit of `step_index`, then
+    /// serves the real recorded response on retry after token refresh.
+    #[serde(default)]
+    pub auth_expiry_once: bool,
+}
+
+impl ChaosFault {
+    /// Creates a `429 Too Many Requests` fault with an explicit `Retry-After` header.
+    pub fn rate_limit(step_index: usize, retry_after_secs: u64, body: impl Into<String>) -> Self {
+        Self {
+            step_index,
+            status: 429,
+            retry_after_secs: Some(retry_after_secs),
+            body: body.into(),
+            truncate_bytes: None,
+            auth_expiry_once: false,
+        }
+    }
+
+    /// Creates a truncated-body fault that declares full `Content-Length` but closes the
+    /// connection after `truncate_bytes` bytes of payload.
+    pub fn truncated_body(
+        step_index: usize,
+        truncate_bytes: usize,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            step_index,
+            status: 200,
+            retry_after_secs: None,
+            body: body.into(),
+            truncate_bytes: Some(truncate_bytes),
+            auth_expiry_once: false,
+        }
+    }
+
+    /// Creates a stateful mid-flow auth expiry fault: first hit of `step_index` returns
+    /// `401 Unauthorized`, and the subsequent retry serves the recorded response.
+    pub fn mid_flow_auth_expiry(step_index: usize) -> Self {
+        Self {
+            step_index,
+            status: 401,
+            retry_after_secs: None,
+            body: r#"{"error":"token_expired"}"#.to_string(),
+            truncate_bytes: None,
+            auth_expiry_once: true,
+        }
+    }
 }
 
 /// Pure-Rust local HTTP/1.1 stateful replay & wire-capture server built directly on
@@ -68,6 +121,7 @@ impl ReplayServer {
 
         let thread = thread::spawn(move || {
             let mut step = 0usize;
+            let mut fired_auth_expiry: HashSet<usize> = HashSet::new();
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -77,14 +131,42 @@ impl ReplayServer {
                             if let Ok(mut guard) = rec_bg.lock() {
                                 guard.push(req.clone());
                             }
-                            if let Some(fault) = chaos.iter().find(|f| f.step_index == step) {
-                                write_chaos_response(&mut stream, fault);
-                            } else if let Some(ex) = find_matching_exchange(&exchanges, step, &req) {
+                            let matched_fault = chaos.iter().find(|f| f.step_index == step);
+                            let mut advance_step = true;
+                            if let Some(fault) = matched_fault {
+                                if fault.auth_expiry_once {
+                                    if fired_auth_expiry.insert(step) {
+                                        write_auth_expiry_response(&mut stream, fault);
+                                        advance_step = false;
+                                    } else if let Some(ex) =
+                                        find_matching_exchange(&exchanges, step, &req)
+                                    {
+                                        write_recorded_response(&mut stream, ex);
+                                    } else {
+                                        write_not_found(&mut stream, &req);
+                                    }
+                                } else if let Some(truncate_n) = fault.truncate_bytes {
+                                    let fallback_ex =
+                                        find_matching_exchange(&exchanges, step, &req);
+                                    write_truncated_response(
+                                        &mut stream,
+                                        fault,
+                                        fallback_ex,
+                                        truncate_n,
+                                    );
+                                } else {
+                                    write_chaos_response(&mut stream, fault);
+                                }
+                            } else if let Some(ex) =
+                                find_matching_exchange(&exchanges, step, &req)
+                            {
                                 write_recorded_response(&mut stream, ex);
                             } else {
                                 write_not_found(&mut stream, &req);
                             }
-                            step += 1;
+                            if advance_step {
+                                step += 1;
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -285,6 +367,57 @@ fn write_chaos_response(stream: &mut TcpStream, fault: &ChaosFault) {
     let _ = stream.flush();
 }
 
+fn write_auth_expiry_response(stream: &mut TcpStream, fault: &ChaosFault) {
+    let body = if fault.body.is_empty() {
+        r#"{"error":"token_expired"}"#
+    } else {
+        fault.body.as_str()
+    };
+    let head = format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_truncated_response(
+    stream: &mut TcpStream,
+    fault: &ChaosFault,
+    fallback_ex: Option<&WireExchange>,
+    truncate_n: usize,
+) {
+    let (status, full_body): (u16, Vec<u8>) = if !fault.body.is_empty() {
+        let s = if fault.status == 0 { 200 } else { fault.status };
+        (s, fault.body.as_bytes().to_vec())
+    } else if let Some(ex) = fallback_ex {
+        let body_bytes = match &ex.response.body {
+            WireBody::Empty => Vec::new(),
+            WireBody::Json { value, raw } => raw
+                .clone()
+                .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default())
+                .into_bytes(),
+            WireBody::Text { text, .. } => text.as_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        (ex.response.status, body_bytes)
+    } else {
+        let s = if fault.status == 0 { 200 } else { fault.status };
+        (s, Vec::new())
+    };
+
+    let head = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        full_body.len()
+    );
+    let cut = truncate_n.min(full_body.len());
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&full_body[..cut]);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
 fn write_not_found(stream: &mut TcpStream, req: &WireRequest) {
     let body = format!(
         "{{\"error\":\"unmatched_cassette_request\",\"method\":\"{}\",\"target\":\"{}\"}}",
@@ -382,5 +515,90 @@ mod tests {
         assert!(resp.contains("data: [DONE]\n\n"));
 
         handle.shutdown();
+    }
+
+    fn send_http1_get(addr: &str, path: &str, auth: Option<&str>) -> String {
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n");
+        if let Some(token) = auth {
+            req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        req.push_str("\r\n");
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    #[test]
+    fn chaos_rate_limit_429_with_retry_after() {
+        let har = include_str!("../../../fixtures/sample-todo.har");
+        let exchanges = parse_har_1_2("sample-todo.har", har, &HarImportOptions::default()).unwrap();
+        let faults = vec![ChaosFault::rate_limit(0, 7, r#"{"error":"rate_limited"}"#)];
+        let handle = ReplayServer::new(exchanges)
+            .with_chaos(faults)
+            .start()
+            .unwrap();
+        let addr = handle.base_url().replace("http://", "");
+
+        let resp = send_http1_get(&addr, "/v1/todos?limit=10&cursor=cur_001", None);
+        assert!(resp.starts_with("HTTP/1.1 429"));
+        assert!(resp.contains("Retry-After: 7\r\n"));
+        assert!(resp.contains("rate_limited"));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn chaos_truncated_body_declares_full_length_and_closes_early() {
+        let har = include_str!("../../../fixtures/sample-todo.har");
+        let exchanges = parse_har_1_2("sample-todo.har", har, &HarImportOptions::default()).unwrap();
+        let full_payload = r#"{"items":["alpha","beta","gamma","delta"]}"#;
+        let faults = vec![ChaosFault::truncated_body(0, 12, full_payload)];
+        let handle = ReplayServer::new(exchanges)
+            .with_chaos(faults)
+            .start()
+            .unwrap();
+        let addr = handle.base_url().replace("http://", "");
+
+        let resp = send_http1_get(&addr, "/v1/todos?limit=10&cursor=cur_001", None);
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert!(head.contains(&format!("Content-Length: {}", full_payload.len())));
+        assert_eq!(body.len(), 12);
+        assert_eq!(body, &full_payload[..12]);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn chaos_mid_flow_auth_expiry_returns_401_once_then_serves_recorded_response() {
+        let har = include_str!("../../../fixtures/sample-todo.har");
+        let exchanges = parse_har_1_2("sample-todo.har", har, &HarImportOptions::default()).unwrap();
+        let faults = vec![ChaosFault::mid_flow_auth_expiry(0)];
+        let handle = ReplayServer::new(exchanges)
+            .with_chaos(faults)
+            .start()
+            .unwrap();
+        let addr = handle.base_url().replace("http://", "");
+
+        let first = send_http1_get(
+            &addr,
+            "/v1/todos?limit=10&cursor=cur_001",
+            Some("expired_token"),
+        );
+        assert!(first.starts_with("HTTP/1.1 401 Unauthorized"));
+        assert!(first.contains("token_expired"));
+
+        let retry = send_http1_get(
+            &addr,
+            "/v1/todos?limit=10&cursor=cur_001",
+            Some("refreshed_token"),
+        );
+        assert!(retry.starts_with("HTTP/1.1 200"));
+        assert!(retry.contains("todo_101"));
+
+        let recorded = handle.shutdown();
+        assert_eq!(recorded.len(), 2);
     }
 }

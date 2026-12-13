@@ -40,8 +40,12 @@ pub fn own_clispec() -> CliSpecDocument {
             obligations_check_command(),
             obligations_waive_command(),
             plugins_list_command(),
+            plugins_verify_command(),
             dist_command(),
+            registry_build_command(),
             capture_pcap_command(),
+            capture_cdp_command(),
+            capture_proxy_command(),
             selftest_command(),
             mcp_command(),
             completions_command(),
@@ -307,14 +311,24 @@ fn replay_command() -> CommandSpec {
         "replay",
         "Replay workspace cassettes against the local offline replay server to verify wire parity",
         Effects::ReadOnly,
-        vec![arg(
-            "ws_dir",
-            None,
-            "string",
-            true,
-            None,
-            "Workspace directory containing cassettes",
-        )],
+        vec![
+            arg(
+                "ws_dir",
+                None,
+                "string",
+                true,
+                None,
+                "Workspace directory containing cassettes",
+            ),
+            arg(
+                "--chaos",
+                None,
+                "boolean",
+                false,
+                Some(serde_json::json!(false)),
+                "Run deterministic chaos fault-injection matrix (rate limit, auth expiry, truncated body)",
+            ),
+        ],
         vec![
             scalar_field("passed", FieldType::Boolean),
             scalar_field("workspace_dir", FieldType::String),
@@ -802,7 +816,7 @@ fn shadow_command() -> CommandSpec {
 fn refine_command() -> CommandSpec {
     data_cmd(
         "refine",
-        "Incrementally fuse new capture/spec coverage into an existing workspace while preserving rules",
+        "Incrementally fuse new capture/spec coverage or run a bounded coding-agent refinement loop",
         Effects::Idempotent,
         vec![
             arg(
@@ -817,9 +831,25 @@ fn refine_command() -> CommandSpec {
                 "new_input",
                 None,
                 "string",
-                true,
+                false,
                 None,
-                "Path to new HAR, OpenAPI, GraphQL, D-Bus, or SDEF input",
+                "Optional path to new HAR, OpenAPI, GraphQL, D-Bus, or SDEF input",
+            ),
+            arg(
+                "--agent",
+                None,
+                "string",
+                false,
+                None,
+                "Optional coding-agent shell command to execute in a bounded refinement loop",
+            ),
+            arg(
+                "--rounds",
+                None,
+                "integer",
+                false,
+                Some(serde_json::json!(3)),
+                "Maximum refinement rounds when --agent is set (1..=10)",
             ),
             arg(
                 "--policy",
@@ -1057,6 +1087,32 @@ fn plugins_list_command() -> CommandSpec {
     )
 }
 
+fn plugins_verify_command() -> CommandSpec {
+    data_cmd(
+        "plugins verify",
+        "Verify plugin SHA-256 digests, WASM magic bytes, consent policy, and runtime availability",
+        Effects::ReadOnly,
+        vec![arg(
+            "ws_dir",
+            None,
+            "string",
+            true,
+            None,
+            "Workspace directory",
+        )],
+        vec![
+            scalar_field("passed", FieldType::Boolean),
+            scalar_field("api_version", FieldType::String),
+            scalar_field("wasmtime_available", FieldType::Boolean),
+            scalar_field("verified_count", FieldType::Integer),
+            scalar_field("failed_count", FieldType::Integer),
+            array_field("findings", FieldType::String, None),
+        ],
+        None,
+        &["usage", "not_found", "internal"],
+    )
+}
+
 fn dist_command() -> CommandSpec {
     data_cmd(
         "dist",
@@ -1071,6 +1127,39 @@ fn dist_command() -> CommandSpec {
             "Workspace directory to package",
         )],
         vec![array_field("files_written", FieldType::String, None)],
+        None,
+        &["usage", "not_found", "policy_denied", "internal"],
+    )
+}
+
+fn registry_build_command() -> CommandSpec {
+    data_cmd(
+        "registry build",
+        "Build a deterministic registry.json index from one or more workspaces",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "--out",
+                None,
+                "string",
+                true,
+                None,
+                "Output path for generated registry.json",
+            ),
+            arg(
+                "ws_dirs",
+                None,
+                "string[]",
+                true,
+                None,
+                "One or more synthesized workspace directories",
+            ),
+        ],
+        vec![
+            scalar_field("output_path", FieldType::String),
+            scalar_field("entries_count", FieldType::Integer),
+            array_field("cli_names", FieldType::String, None),
+        ],
         None,
         &["usage", "not_found", "policy_denied", "internal"],
     )
@@ -1122,6 +1211,114 @@ fn capture_pcap_command() -> CommandSpec {
     )
 }
 
+fn capture_cdp_command() -> CommandSpec {
+    data_cmd(
+        "capture cdp",
+        "Import a Chrome DevTools Protocol (CDP) NDJSON network log into a scrubbed workspace",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "cdp_jsonl",
+                None,
+                "string",
+                true,
+                None,
+                "Path to CDP NDJSON event log",
+            ),
+            arg(
+                "--name",
+                None,
+                "string",
+                true,
+                None,
+                "Generated CLI binary name",
+            ),
+            arg(
+                "--out",
+                None,
+                "string",
+                true,
+                None,
+                "Output workspace directory",
+            ),
+        ],
+        vec![
+            scalar_field("workspace_dir", FieldType::String),
+            scalar_field("cli_name", FieldType::String),
+            scalar_field("endpoints", FieldType::Integer),
+            scalar_field("cassettes_written", FieldType::Integer),
+            scalar_field("redactions", FieldType::Integer),
+            scalar_field("evidence_count", FieldType::Integer),
+            scalar_field("unknowns", FieldType::Integer),
+            scalar_field("clispec_score", FieldType::Integer),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "conflict", "internal"],
+    )
+}
+
+fn capture_proxy_command() -> CommandSpec {
+    data_cmd(
+        "capture proxy",
+        "Capture live HTTP traffic via local reverse proxy into a scrubbed workspace",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "--upstream",
+                None,
+                "string",
+                true,
+                None,
+                "Upstream base URL to forward requests to",
+            ),
+            arg(
+                "--listen",
+                None,
+                "string",
+                false,
+                Some(serde_json::json!("127.0.0.1:0")),
+                "Local listen address (e.g. 127.0.0.1:0 or 127.0.0.1:8080)",
+            ),
+            arg(
+                "--max-requests",
+                None,
+                "integer",
+                false,
+                Some(serde_json::json!(1)),
+                "Stop capturing after recording this many requests",
+            ),
+            arg(
+                "--name",
+                None,
+                "string",
+                true,
+                None,
+                "Generated CLI binary name",
+            ),
+            arg(
+                "--out",
+                None,
+                "string",
+                true,
+                None,
+                "Output workspace directory",
+            ),
+        ],
+        vec![
+            scalar_field("workspace_dir", FieldType::String),
+            scalar_field("cli_name", FieldType::String),
+            scalar_field("endpoints", FieldType::Integer),
+            scalar_field("cassettes_written", FieldType::Integer),
+            scalar_field("redactions", FieldType::Integer),
+            scalar_field("evidence_count", FieldType::Integer),
+            scalar_field("unknowns", FieldType::Integer),
+            scalar_field("clispec_score", FieldType::Integer),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "network", "conflict", "internal"],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn own_clispec_declares_all_twenty_seven_subcommands() {
+    fn own_clispec_declares_all_thirty_one_subcommands() {
         let doc = own_clispec();
         let expected = [
             "schema",
@@ -1162,8 +1359,12 @@ mod tests {
             "obligations check",
             "obligations waive",
             "plugins list",
+            "plugins verify",
             "dist",
+            "registry build",
             "capture pcap",
+            "capture cdp",
+            "capture proxy",
             "selftest",
             "mcp",
             "completions",

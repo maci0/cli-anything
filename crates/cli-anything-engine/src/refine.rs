@@ -1,5 +1,6 @@
 //! R5 Iterative Coverage Expansion, Persistent Human Rules, and Obligation Waivers.
 
+use crate::gate::{GateReport, run_workspace_gate};
 use crate::safefile::{CheckpointEntry, acquire_workspace_lock, append_checkpoint, atomic_write_checked};
 use crate::workspace::ObligationItem;
 use cli_anything_evidence::{ErrorKind, EvidenceLedger, ToolError, sha256_hex};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Single persisted human guidance rule stored in `<ws>/rules.jsonl`.
@@ -513,3 +515,172 @@ fn render_task_md(
     );
     out
 }
+
+/// Maximum number of bounded coding-agent refinement rounds permitted per invocation.
+const MAX_AGENT_REFINE_ROUNDS: usize = 10;
+
+/// Result returned by [`refine_with_agent`] after executing bounded coding-agent rounds
+/// verified by deterministic workspace gates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRefineResult {
+    pub rounds_run: usize,
+    pub max_rounds: usize,
+    pub passed: bool,
+    pub gate_report: GateReport,
+    pub transcript: Vec<String>,
+}
+
+/// Runs a bounded coding-agent refinement loop against `ws_dir`, invoking `agent_cmd`
+/// up to `max_rounds` times (validated `>= 1`, clamped `<= 10`), logging a checkpoint per
+/// round to `state/checkpoints.jsonl`, verifying with [`run_workspace_gate`], and stopping
+/// early as soon as all five deterministic gates pass.
+pub fn refine_with_agent(
+    ws_dir: &Path,
+    agent_cmd: &str,
+    max_rounds: usize,
+) -> Result<AgentRefineResult, ToolError> {
+    let cmd_trimmed = agent_cmd.trim();
+    if cmd_trimmed.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "agent_cmd must not be empty",
+        ));
+    }
+    if max_rounds == 0 {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "max_rounds must be at least 1",
+        ));
+    }
+    let bounded_max = max_rounds.min(MAX_AGENT_REFINE_ROUNDS);
+
+    let _lock = acquire_workspace_lock(ws_dir)?;
+
+    let task_md_path = ws_dir.join("TASK.md");
+    if !task_md_path.is_file() {
+        let cli_name = read_workspace_cli_name(ws_dir);
+        let rules_count = list_workspace_rules(ws_dir).map_or(0, |r| r.len());
+        let default_task = render_task_md(&cli_name, "workspace", "agent-refine", &[], &[], rules_count);
+        atomic_write_checked(&task_md_path, default_task.as_bytes(), false)?;
+    }
+
+    let mut transcript = Vec::with_capacity(bounded_max);
+    let mut rounds_run = 0usize;
+    let mut last_gate: Option<GateReport> = None;
+
+    for round in 1..=bounded_max {
+        rounds_run = round;
+
+        let output = run_shell_command(cmd_trimmed, ws_dir, &task_md_path, round)?;
+        let exit_code = output.status.code().unwrap_or(-1);
+        let stdout_summary = summarize_output(&output.stdout, 512);
+        let stderr_summary = summarize_output(&output.stderr, 512);
+
+        let entry_line = format!(
+            "round {round}/{bounded_max}: exit={exit_code} stdout={stdout_summary:?} stderr={stderr_summary:?}"
+        );
+        transcript.push(entry_line);
+
+        let gate_report = run_workspace_gate(ws_dir)?;
+        let passed = gate_report.passed;
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        append_checkpoint(
+            ws_dir,
+            &CheckpointEntry {
+                step: format!("refine_agent_round_{round}"),
+                status: if passed {
+                    "passed".to_string()
+                } else {
+                    "failed".to_string()
+                },
+                detail: format!(
+                    "round {round}/{bounded_max} exit={exit_code} gate_passed={passed}"
+                ),
+                timestamp_unix: now_unix,
+            },
+        )?;
+
+        last_gate = Some(gate_report);
+        if passed {
+            break;
+        }
+    }
+
+    let gate_report = last_gate.ok_or_else(|| {
+        ToolError::new(
+            ErrorKind::Internal,
+            "agent refinement loop completed without producing a gate report",
+        )
+    })?;
+    let passed = gate_report.passed;
+
+    Ok(AgentRefineResult {
+        rounds_run,
+        max_rounds: bounded_max,
+        passed,
+        gate_report,
+        transcript,
+    })
+}
+
+fn read_workspace_cli_name(ws_dir: &Path) -> String {
+    let ir_path = ws_dir.join("specs/target-ir.json");
+    if let Ok(raw) = fs::read_to_string(&ir_path)
+        && let Ok(spec) = serde_json::from_str::<TargetSpec>(&raw)
+        && !spec.cli_name.trim().is_empty()
+    {
+        return spec.cli_name;
+    }
+    ws_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+fn run_shell_command(
+    agent_cmd: &str,
+    ws_dir: &Path,
+    task_md_path: &Path,
+    round: usize,
+) -> Result<std::process::Output, ToolError> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(agent_cmd);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(agent_cmd);
+        c
+    };
+
+    cmd.current_dir(ws_dir)
+        .env("CLI_ANYTHING_WORKSPACE", ws_dir)
+        .env("CLI_ANYTHING_TASK_MD", task_md_path)
+        .env("CLI_ANYTHING_REFINE_ROUND", round.to_string())
+        .output()
+        .map_err(|e| {
+            ToolError::new(
+                ErrorKind::Internal,
+                format!("failed to execute agent refinement command '{agent_cmd}': {e}"),
+            )
+        })
+}
+
+fn summarize_output(bytes: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let compact = text.trim();
+    if compact.chars().count() <= max_chars {
+        compact.to_string()
+    } else {
+        let truncated: String = compact.chars().take(max_chars).collect();
+        format!("{truncated}...")
+    }
+}
+

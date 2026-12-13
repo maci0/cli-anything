@@ -9,12 +9,15 @@ use cli_anything_ir::{
     compile_target_to_clispec, validate_clispec,
 };
 use cli_anything_wire::{
-    CassetteCaseMeta, CassetteLockfile, Redactor, parse_pcap_bytes, scan_for_unredacted_secrets,
+    CaptureProxy, CassetteCaseMeta, CassetteLockfile, Redactor, parse_cdp_events, parse_pcap_bytes,
+    scan_for_unredacted_secrets,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Persisted workspace metadata written to `<ws>/cli-anything.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +206,110 @@ pub fn import_pcap_to_workspace(
         PolicyMode::CleanRoom,
         source_name,
         "pcap",
+    )
+}
+
+/// Parses a Chrome DevTools Protocol (CDP) NDJSON capture via [`cli_anything_wire::parse_cdp_events`],
+/// ensures all secrets are scrubbed in memory, synthesizes a canonical `TargetSpec` + `clispec` v0.3,
+/// and persists a complete `.cli-anything` workspace.
+pub fn import_cdp_log_to_workspace(
+    cdp_path: &Path,
+    cli_name: &str,
+    out_dir: &Path,
+) -> Result<SynthesizeResult, ToolError> {
+    validate_cli_name(cli_name)?;
+
+    let raw = fs::read_to_string(cdp_path).map_err(|e| {
+        ToolError::new(
+            ErrorKind::NotFound,
+            format!("cannot read CDP NDJSON input '{}': {e}", cdp_path.display()),
+        )
+    })?;
+
+    let source_name = cdp_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capture.cdp.ndjson")
+        .to_string();
+
+    let exchanges = parse_cdp_events(&source_name, &raw)?;
+    if exchanges.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("no HTTP/WebSocket exchanges extracted from CDP NDJSON '{source_name}'"),
+        ));
+    }
+
+    let synthetic_har = exchanges_to_har_json(&exchanges)?;
+    let mut bundle =
+        synthesize_from_har(cli_name, &source_name, &synthetic_har, PolicyMode::CleanRoom)?;
+    bundle.scrubbed_exchanges = exchanges;
+
+    persist_workspace_bundle(
+        bundle,
+        cli_name,
+        out_dir,
+        PolicyMode::CleanRoom,
+        source_name,
+        "cdp-ndjson",
+    )
+}
+
+/// Default bounded timeout for [`capture_proxy_session`] while waiting for proxied traffic.
+const DEFAULT_PROXY_CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Starts a live [`CaptureProxy`] forwarding to `upstream` on `listen_addr`, waits until at
+/// least `max_requests` exchanges are captured (bounded by timeout), shuts down cleanly,
+/// and synthesizes a complete `.cli-anything` workspace.
+pub fn capture_proxy_session(
+    upstream: &str,
+    listen_addr: &str,
+    max_requests: usize,
+    cli_name: &str,
+    out_dir: &Path,
+) -> Result<SynthesizeResult, ToolError> {
+    validate_cli_name(cli_name)?;
+    if max_requests == 0 {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "max_requests must be at least 1",
+        ));
+    }
+
+    let handle = CaptureProxy::new(upstream).start_on(listen_addr)?;
+    let deadline = Instant::now() + DEFAULT_PROXY_CAPTURE_TIMEOUT;
+    while handle.captured_exchanges().len() < max_requests {
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut exchanges = handle.shutdown();
+    if exchanges.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Network,
+            format!(
+                "capture proxy on '{listen_addr}' timed out before capturing any exchanges for upstream '{upstream}'"
+            ),
+        ));
+    }
+    if exchanges.len() > max_requests {
+        exchanges.truncate(max_requests);
+    }
+
+    let synthetic_har = exchanges_to_har_json(&exchanges)?;
+    let mut bundle =
+        synthesize_from_har(cli_name, "live-proxy", &synthetic_har, PolicyMode::CleanRoom)?;
+    bundle.scrubbed_exchanges = exchanges;
+
+    persist_workspace_bundle(
+        bundle,
+        cli_name,
+        out_dir,
+        PolicyMode::CleanRoom,
+        "live-proxy".to_string(),
+        "capture-proxy",
     )
 }
 

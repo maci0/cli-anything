@@ -139,6 +139,9 @@ enum Commands {
     Replay {
         /// Workspace directory containing cassettes
         ws_dir: PathBuf,
+        /// Run deterministic chaos fault-injection matrix (rate limit, auth expiry, truncated body)
+        #[arg(long)]
+        chaos: bool,
     },
 
     /// Run byte and semantic wire diff between two JSONL cassettes (exit 1 when diffs exist)
@@ -217,12 +220,18 @@ enum Commands {
         candidate: String,
     },
 
-    /// Incrementally fuse new capture/spec coverage into an existing workspace while preserving rules
+    /// Incrementally fuse new capture/spec coverage or run a bounded coding-agent refinement loop
     Refine {
         /// Existing workspace directory
         ws_dir: PathBuf,
-        /// Path to new HAR, OpenAPI, GraphQL, D-Bus, or SDEF input
-        new_input: PathBuf,
+        /// Optional path to new HAR, OpenAPI, GraphQL, D-Bus, or SDEF input
+        new_input: Option<PathBuf>,
+        /// Optional coding-agent shell command to execute in a bounded refinement loop
+        #[arg(long)]
+        agent: Option<String>,
+        /// Maximum refinement rounds when --agent is set (1..=10)
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
         /// Authorization policy mode
         #[arg(long, value_enum, default_value_t = PolicyArg::CleanRoom)]
         policy: PolicyArg,
@@ -271,6 +280,12 @@ enum Commands {
     Dist {
         /// Workspace directory to package
         ws_dir: PathBuf,
+    },
+
+    /// Build and manage deterministic CLI registry indexes
+    Registry {
+        #[command(subcommand)]
+        action: RegistryAction,
     },
 
     /// Capture or import wire traffic into a synthesized workspace
@@ -343,6 +358,24 @@ enum PluginsAction {
         /// Workspace directory
         ws_dir: PathBuf,
     },
+    /// Verify plugin SHA-256 digests, WASM magic bytes, consent policy, and runtime availability
+    Verify {
+        /// Workspace directory
+        ws_dir: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RegistryAction {
+    /// Build a deterministic registry.json index from one or more workspaces
+    Build {
+        /// Output path for generated registry.json
+        #[arg(long)]
+        out: PathBuf,
+        /// One or more synthesized workspace directories
+        #[arg(required = true)]
+        ws_dirs: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -351,6 +384,35 @@ enum CaptureAction {
     Pcap {
         /// Path to .pcap or .pcapng file
         pcap_path: PathBuf,
+        /// Generated CLI binary name
+        #[arg(long)]
+        name: String,
+        /// Output workspace directory
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Import a Chrome DevTools Protocol (CDP) NDJSON network log into a scrubbed workspace
+    Cdp {
+        /// Path to CDP NDJSON event log
+        cdp_jsonl: PathBuf,
+        /// Generated CLI binary name
+        #[arg(long)]
+        name: String,
+        /// Output workspace directory
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Capture live HTTP traffic via local reverse proxy into a scrubbed workspace
+    Proxy {
+        /// Upstream base URL to forward requests to
+        #[arg(long)]
+        upstream: String,
+        /// Local listen address (e.g. 127.0.0.1:0 or 127.0.0.1:8080)
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+        /// Stop capturing after recording this many requests
+        #[arg(long, default_value_t = 1)]
+        max_requests: usize,
         /// Generated CLI binary name
         #[arg(long)]
         name: String,
@@ -494,8 +556,12 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
             Ok(ExitCode::SUCCESS)
         }
 
-        Commands::Replay { ws_dir } => {
-            let report = cli_anything_engine::replay_workspace_cassettes(&ws_dir)?;
+        Commands::Replay { ws_dir, chaos } => {
+            let report = if chaos {
+                cli_anything_engine::replay_workspace_chaos(&ws_dir)?
+            } else {
+                cli_anything_engine::replay_workspace_cassettes(&ws_dir)?
+            };
             let exit = if report.passed {
                 ExitCode::SUCCESS
             } else {
@@ -664,12 +730,48 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
         Commands::Refine {
             ws_dir,
             new_input,
+            agent,
+            rounds,
             policy,
         } => {
             enforce_not_read_only(cli.read_only, "refine")?;
-            let report = cli_anything_engine::refine_workspace(&ws_dir, &new_input, policy.into())?;
-            write_rendered(&mut stdout, &report, resolved, ansi)?;
-            Ok(ExitCode::SUCCESS)
+            match (new_input, agent) {
+                (None, None) => Err(ToolError::new(
+                    ErrorKind::Usage,
+                    "refine requires either <new_input> or --agent <cmd>",
+                )
+                .with_hint(
+                    "Pass a capture/spec path or `--agent <cmd>` (e.g. `cli-anything refine ./ws --agent 'claude -p ...'`)",
+                )),
+                (Some(input), None) => {
+                    let report =
+                        cli_anything_engine::refine_workspace(&ws_dir, &input, policy.into())?;
+                    write_rendered(&mut stdout, &report, resolved, ansi)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                (None, Some(cmd)) => {
+                    let report = cli_anything_engine::refine_with_agent(&ws_dir, &cmd, rounds)?;
+                    let exit = if report.passed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+                    };
+                    write_rendered(&mut stdout, &report, resolved, ansi)?;
+                    Ok(exit)
+                }
+                (Some(input), Some(cmd)) => {
+                    let _ =
+                        cli_anything_engine::refine_workspace(&ws_dir, &input, policy.into())?;
+                    let report = cli_anything_engine::refine_with_agent(&ws_dir, &cmd, rounds)?;
+                    let exit = if report.passed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+                    };
+                    write_rendered(&mut stdout, &report, resolved, ansi)?;
+                    Ok(exit)
+                }
+            }
         }
 
         Commands::Setup {
@@ -767,6 +869,16 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
                 write_rendered(&mut stdout, &report, resolved, ansi)?;
                 Ok(ExitCode::SUCCESS)
             }
+            PluginsAction::Verify { ws_dir } => {
+                let report = cli_anything_engine::verify_workspace_plugins(&ws_dir)?;
+                let exit = if report.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+                };
+                write_rendered(&mut stdout, &report, resolved, ansi)?;
+                Ok(exit)
+            }
         },
 
         Commands::Dist { ws_dir } => {
@@ -776,6 +888,15 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::Registry { action } => match action {
+            RegistryAction::Build { out, ws_dirs } => {
+                enforce_not_read_only(cli.read_only, "registry build")?;
+                let report = cli_anything_engine::build_registry_index(&ws_dirs, &out)?;
+                write_rendered(&mut stdout, &report, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+
         Commands::Capture { action } => match action {
             CaptureAction::Pcap {
                 pcap_path,
@@ -784,6 +905,35 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
             } => {
                 enforce_not_read_only(cli.read_only, "capture pcap")?;
                 let result = cli_anything_engine::import_pcap_to_workspace(&pcap_path, &name, &out)?;
+                write_rendered(&mut stdout, &result, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            CaptureAction::Cdp {
+                cdp_jsonl,
+                name,
+                out,
+            } => {
+                enforce_not_read_only(cli.read_only, "capture cdp")?;
+                let result =
+                    cli_anything_engine::import_cdp_log_to_workspace(&cdp_jsonl, &name, &out)?;
+                write_rendered(&mut stdout, &result, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            CaptureAction::Proxy {
+                upstream,
+                listen,
+                max_requests,
+                name,
+                out,
+            } => {
+                enforce_not_read_only(cli.read_only, "capture proxy")?;
+                let result = cli_anything_engine::capture_proxy_session(
+                    &upstream,
+                    &listen,
+                    max_requests,
+                    &name,
+                    &out,
+                )?;
                 write_rendered(&mut stdout, &result, resolved, ansi)?;
                 Ok(ExitCode::SUCCESS)
             }

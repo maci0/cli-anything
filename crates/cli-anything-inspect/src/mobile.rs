@@ -31,6 +31,16 @@ pub struct IosBundleReport {
     pub endpoints: Vec<String>,
 }
 
+/// Deterministic authorized capture setup plan for Android (`adb`) or iOS Simulator (`xcrun`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCapturePlan {
+    pub platform: String,
+    pub tool: String,
+    pub available: bool,
+    pub commands: Vec<String>,
+    pub policy_notes: Vec<String>,
+}
+
 #[derive(Debug)]
 struct ZipEntry<'a> {
     name: String,
@@ -121,7 +131,20 @@ pub fn inspect_ios_ipa_bytes(
 
         if let Some(payload) = entry.data {
             if lower == "info.plist" || lower.ends_with(".app/info.plist") {
-                if let Ok(plist_xml) = std::str::from_utf8(payload) {
+                if payload.starts_with(b"bplist00") {
+                    if let Ok(strings) = parse_bplist00_strings(payload) {
+                        for s in &strings {
+                            collect_endpoints_from_text(s, &mut endpoints);
+                        }
+                        extract_bplist00_info_metadata(
+                            payload,
+                            &strings,
+                            &mut bundle_id,
+                            &mut url_schemes,
+                            &mut ats_domains,
+                        );
+                    }
+                } else if let Ok(plist_xml) = std::str::from_utf8(payload) {
                     if bundle_id.is_none() {
                         bundle_id = extract_plist_string_for_key(plist_xml, "CFBundleIdentifier");
                     }
@@ -133,6 +156,12 @@ pub fn inspect_ios_ipa_bytes(
                         ats_domains.insert(domain);
                     }
                     collect_endpoints_from_text(plist_xml, &mut endpoints);
+                }
+            } else if lower.ends_with(".plist") && payload.starts_with(b"bplist00") {
+                if let Ok(strings) = parse_bplist00_strings(payload) {
+                    for s in &strings {
+                        collect_endpoints_from_text(s, &mut endpoints);
+                    }
                 }
             } else if is_scannable_text_entry(&lower) || lower.ends_with(".plist") {
                 let text = String::from_utf8_lossy(payload);
@@ -471,4 +500,388 @@ fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_be_uint(bytes: &[u8], offset: usize, size: usize) -> Option<u64> {
+    if size == 0 || size > 8 {
+        return None;
+    }
+    let end = offset.checked_add(size)?;
+    let slice = bytes.get(offset..end)?;
+    let mut val = 0u64;
+    for &b in slice {
+        val = (val << 8) | u64::from(b);
+    }
+    Some(val)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BplistTrailer {
+    offset_int_size: usize,
+    object_ref_size: usize,
+    num_objects: usize,
+    top_object: usize,
+    offset_table_offset: usize,
+}
+
+fn parse_bplist00_trailer(bytes: &[u8]) -> Result<BplistTrailer, ToolError> {
+    if bytes.len() < 40 || !bytes.starts_with(b"bplist00") {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "input is not a valid Apple binary plist (missing 'bplist00' header or 32-byte trailer)",
+        ));
+    }
+    let trailer_start = bytes.len() - 32;
+    let offset_int_size = usize::from(bytes[trailer_start + 6]);
+    let object_ref_size = usize::from(bytes[trailer_start + 7]);
+
+    if !matches!(offset_int_size, 1 | 2 | 4 | 8) || !matches!(object_ref_size, 1 | 2 | 4 | 8) {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "invalid bplist00 trailer: unsupported offset or reference integer width",
+        ));
+    }
+
+    let num_objects = read_be_uint(bytes, trailer_start + 8, 8)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| ToolError::new(ErrorKind::Usage, "invalid bplist00 object count"))?;
+    let top_object = read_be_uint(bytes, trailer_start + 16, 8)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| ToolError::new(ErrorKind::Usage, "invalid bplist00 top object index"))?;
+    let offset_table_offset = read_be_uint(bytes, trailer_start + 24, 8)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| ToolError::new(ErrorKind::Usage, "invalid bplist00 offset table offset"))?;
+
+    let table_len = num_objects
+        .checked_mul(offset_int_size)
+        .ok_or_else(|| ToolError::new(ErrorKind::Usage, "bplist00 offset table size overflow"))?;
+    let table_end = offset_table_offset
+        .checked_add(table_len)
+        .ok_or_else(|| ToolError::new(ErrorKind::Usage, "bplist00 offset table end overflow"))?;
+
+    if offset_table_offset < 8 || table_end > trailer_start {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "invalid bplist00 trailer: offset table falls outside payload bounds",
+        ));
+    }
+
+    Ok(BplistTrailer {
+        offset_int_size,
+        object_ref_size,
+        num_objects,
+        top_object,
+        offset_table_offset,
+    })
+}
+
+fn bplist00_object_offset(bytes: &[u8], trailer: BplistTrailer, index: usize) -> Option<usize> {
+    if index >= trailer.num_objects {
+        return None;
+    }
+    let pos = trailer
+        .offset_table_offset
+        .checked_add(index.checked_mul(trailer.offset_int_size)?)?;
+    let off = usize::try_from(read_be_uint(bytes, pos, trailer.offset_int_size)?).ok()?;
+    if off >= 8 && off < trailer.offset_table_offset {
+        Some(off)
+    } else {
+        None
+    }
+}
+
+fn parse_bplist00_count(bytes: &[u8], obj_off: usize, limit: usize) -> Option<(usize, usize)> {
+    let marker = *bytes.get(obj_off)?;
+    let low = marker & 0x0f;
+    if low < 0x0f {
+        Some((usize::from(low), obj_off.checked_add(1)?))
+    } else {
+        let int_marker_pos = obj_off.checked_add(1)?;
+        if int_marker_pos >= limit {
+            return None;
+        }
+        let int_marker = *bytes.get(int_marker_pos)?;
+        if (int_marker >> 4) != 0x1 {
+            return None;
+        }
+        let exp = int_marker & 0x0f;
+        if exp > 3 {
+            return None;
+        }
+        let int_size = 1usize << exp;
+        let int_start = int_marker_pos.checked_add(1)?;
+        let data_start = int_start.checked_add(int_size)?;
+        if data_start > limit {
+            return None;
+        }
+        let count = usize::try_from(read_be_uint(bytes, int_start, int_size)?).ok()?;
+        Some((count, data_start))
+    }
+}
+
+fn decode_bplist00_string_at(bytes: &[u8], obj_off: usize, limit: usize) -> Option<String> {
+    let marker = *bytes.get(obj_off)?;
+    match marker >> 4 {
+        0x5 => {
+            let (len, start) = parse_bplist00_count(bytes, obj_off, limit)?;
+            let end = start.checked_add(len)?;
+            if end > limit {
+                return None;
+            }
+            Some(String::from_utf8_lossy(&bytes[start..end]).into_owned())
+        }
+        0x6 => {
+            let (char_count, start) = parse_bplist00_count(bytes, obj_off, limit)?;
+            let byte_len = char_count.checked_mul(2)?;
+            let end = start.checked_add(byte_len)?;
+            if end > limit {
+                return None;
+            }
+            let units: Vec<u16> = bytes[start..end]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_be_bytes(pair))
+                .collect();
+            Some(String::from_utf16_lossy(&units))
+        }
+        _ => None,
+    }
+}
+
+/// Parses an Apple binary property list (`bplist00`) in pure Rust, decoding its 32-byte trailer,
+/// offset table, and all ASCII (`0x5*`) and UTF-16BE (`0x6*`) string objects without `plutil`.
+pub fn parse_bplist00_strings(bytes: &[u8]) -> Result<Vec<String>, ToolError> {
+    let trailer = parse_bplist00_trailer(bytes)?;
+    let mut strings = Vec::new();
+    for idx in 0..trailer.num_objects {
+        if let Some(obj_off) = bplist00_object_offset(bytes, trailer, idx)
+            && let Some(decoded) = decode_bplist00_string_at(bytes, obj_off, trailer.offset_table_offset)
+        {
+            strings.push(decoded);
+        }
+    }
+    Ok(strings)
+}
+
+fn read_bplist00_dict_pairs(
+    bytes: &[u8],
+    trailer: BplistTrailer,
+    obj_idx: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let obj_off = bplist00_object_offset(bytes, trailer, obj_idx)?;
+    let marker = *bytes.get(obj_off)?;
+    if (marker >> 4) != 0xd {
+        return None;
+    }
+    let (count, start) = parse_bplist00_count(bytes, obj_off, trailer.offset_table_offset)?;
+    let refs_len = count.checked_mul(trailer.object_ref_size)?;
+    let vals_start = start.checked_add(refs_len)?;
+    let end = vals_start.checked_add(refs_len)?;
+    if end > trailer.offset_table_offset {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(count);
+    for i in 0..count {
+        let k_pos = start + i * trailer.object_ref_size;
+        let v_pos = vals_start + i * trailer.object_ref_size;
+        let k_ref = usize::try_from(read_be_uint(bytes, k_pos, trailer.object_ref_size)?).ok()?;
+        let v_ref = usize::try_from(read_be_uint(bytes, v_pos, trailer.object_ref_size)?).ok()?;
+        pairs.push((k_ref, v_ref));
+    }
+    Some(pairs)
+}
+
+fn read_bplist00_array_refs(
+    bytes: &[u8],
+    trailer: BplistTrailer,
+    obj_idx: usize,
+) -> Option<Vec<usize>> {
+    let obj_off = bplist00_object_offset(bytes, trailer, obj_idx)?;
+    let marker = *bytes.get(obj_off)?;
+    if (marker >> 4) != 0xa {
+        return None;
+    }
+    let (count, start) = parse_bplist00_count(bytes, obj_off, trailer.offset_table_offset)?;
+    let refs_len = count.checked_mul(trailer.object_ref_size)?;
+    if start.checked_add(refs_len)? > trailer.offset_table_offset {
+        return None;
+    }
+    let mut refs = Vec::with_capacity(count);
+    for i in 0..count {
+        let pos = start + i * trailer.object_ref_size;
+        let r = usize::try_from(read_be_uint(bytes, pos, trailer.object_ref_size)?).ok()?;
+        refs.push(r);
+    }
+    Some(refs)
+}
+
+fn bplist00_string_by_index(bytes: &[u8], trailer: BplistTrailer, obj_idx: usize) -> Option<String> {
+    let obj_off = bplist00_object_offset(bytes, trailer, obj_idx)?;
+    decode_bplist00_string_at(bytes, obj_off, trailer.offset_table_offset)
+}
+
+fn extract_bplist00_info_metadata(
+    bytes: &[u8],
+    strings: &[String],
+    bundle_id: &mut Option<String>,
+    url_schemes: &mut BTreeSet<String>,
+    ats_domains: &mut BTreeSet<String>,
+) {
+    if let Ok(trailer) = parse_bplist00_trailer(bytes)
+        && let Some(root_pairs) = read_bplist00_dict_pairs(bytes, trailer, trailer.top_object)
+    {
+        for (k_ref, v_ref) in root_pairs {
+            let Some(key) = bplist00_string_by_index(bytes, trailer, k_ref) else {
+                continue;
+            };
+            if key == "CFBundleIdentifier" && bundle_id.is_none() {
+                if let Some(val) = bplist00_string_by_index(bytes, trailer, v_ref)
+                    && !val.is_empty()
+                {
+                    *bundle_id = Some(val);
+                }
+            } else if key == "CFBundleURLTypes" {
+                if let Some(type_refs) = read_bplist00_array_refs(bytes, trailer, v_ref) {
+                    for type_ref in type_refs {
+                        if let Some(type_pairs) = read_bplist00_dict_pairs(bytes, trailer, type_ref)
+                        {
+                            for (tk, tv) in type_pairs {
+                                if bplist00_string_by_index(bytes, trailer, tk).as_deref()
+                                    == Some("CFBundleURLSchemes")
+                                    && let Some(scheme_refs) =
+                                        read_bplist00_array_refs(bytes, trailer, tv)
+                                {
+                                    for sref in scheme_refs {
+                                        if let Some(s) =
+                                            bplist00_string_by_index(bytes, trailer, sref)
+                                            && !s.is_empty()
+                                        {
+                                            url_schemes.insert(s);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if key == "NSAppTransportSecurity"
+                && let Some(ats_pairs) = read_bplist00_dict_pairs(bytes, trailer, v_ref)
+            {
+                for (ak, av) in ats_pairs {
+                    if bplist00_string_by_index(bytes, trailer, ak).as_deref()
+                        == Some("NSExceptionDomains")
+                        && let Some(domain_pairs) = read_bplist00_dict_pairs(bytes, trailer, av)
+                    {
+                        for (dk, _) in domain_pairs {
+                            if let Some(domain) = bplist00_string_by_index(bytes, trailer, dk)
+                                && !domain.is_empty()
+                            {
+                                ats_domains.insert(domain);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback when a minimal bplist00 stores key/value strings without a root dictionary.
+    if bundle_id.is_none() {
+        for pair in strings.windows(2) {
+            if pair[0] == "CFBundleIdentifier" && !pair[1].is_empty() {
+                *bundle_id = Some(pair[1].clone());
+                break;
+            }
+        }
+    }
+}
+
+fn is_executable_on_path(binary: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(binary).is_file())
+}
+
+/// Plans an authorized Android debug-build traffic capture using `adb reverse`.
+///
+/// Strictly enforces `AuthorizedDeep` policy and refuses SSL-pinning bypass or root evasion.
+pub fn plan_adb_debug_capture(
+    device_serial: Option<&str>,
+    listen_port: u16,
+    policy: PolicyMode,
+) -> Result<DeviceCapturePlan, ToolError> {
+    if policy == PolicyMode::CleanRoom {
+        return Err(ToolError::new(
+            ErrorKind::PolicyDenied,
+            "ADB debug capture planning is refused in clean-room mode",
+        )
+        .with_hint(
+            "Only capture traffic from Android debug builds you own or are authorized to inspect; pass --policy authorized-deep",
+        ));
+    }
+
+    let adb_prefix = match device_serial.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(serial) => format!("adb -s {serial}"),
+        None => "adb".to_string(),
+    };
+
+    Ok(DeviceCapturePlan {
+        platform: "android".to_string(),
+        tool: "adb".to_string(),
+        available: is_executable_on_path("adb"),
+        commands: vec![
+            format!("{adb_prefix} devices"),
+            format!("{adb_prefix} reverse tcp:{listen_port} tcp:{listen_port}"),
+            format!("{adb_prefix} shell settings put global http_proxy 127.0.0.1:{listen_port}"),
+            format!("{adb_prefix} reverse --remove tcp:{listen_port}"),
+        ],
+        policy_notes: vec![
+            "Debug builds only: configure <debug-overrides> in res/xml/network_security_config.xml to trust user-installed dev CAs.".to_string(),
+            "Refused: SSL-pinning bypass, Frida/Xposed runtime hooking, binary patching, and root or Play Integrity evasion are strictly prohibited.".to_string(),
+            "Authorized-Deep policy active: capture traffic only from apps and devices you own or have explicit authorization to inspect.".to_string(),
+        ],
+    })
+}
+
+/// Plans an authorized iOS Simulator dev-CA proxy capture using `xcrun simctl`.
+///
+/// Strictly enforces `AuthorizedDeep` policy and refuses App Attest spoofing or jailbreak techniques.
+pub fn plan_ios_simctl_capture(
+    udid: Option<&str>,
+    listen_port: u16,
+    policy: PolicyMode,
+) -> Result<DeviceCapturePlan, ToolError> {
+    if policy == PolicyMode::CleanRoom {
+        return Err(ToolError::new(
+            ErrorKind::PolicyDenied,
+            "iOS Simulator capture planning is refused in clean-room mode",
+        )
+        .with_hint(
+            "Only capture traffic from iOS Simulator builds you own or are authorized to inspect; pass --policy authorized-deep",
+        ));
+    }
+
+    let target = udid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("booted");
+
+    Ok(DeviceCapturePlan {
+        platform: "ios".to_string(),
+        tool: "xcrun".to_string(),
+        available: is_executable_on_path("xcrun"),
+        commands: vec![
+            "xcrun simctl list devices booted".to_string(),
+            format!("xcrun simctl keychain {target} add-root-cert /path/to/dev-proxy-ca.pem"),
+            format!("networksetup -setwebproxy Wi-Fi 127.0.0.1 {listen_port}"),
+            format!("networksetup -setsecurewebproxy Wi-Fi 127.0.0.1 {listen_port}"),
+        ],
+        policy_notes: vec![
+            "Install the local development proxy CA into the iOS Simulator keychain for authorized debug/staging builds only.".to_string(),
+            "Refused: App Attest / DeviceCheck spoofing, SSL-pinning bypass, and jailbreak or runtime-hooking techniques are strictly prohibited.".to_string(),
+            "Authorized-Deep policy active: capture traffic only from iOS apps you own or have explicit authorization to inspect.".to_string(),
+        ],
+    })
 }

@@ -5,12 +5,13 @@
 //! and `cli-anything-evidence` context-budget protection.
 
 use cli_anything_engine::{
-    add_workspace_rule, all_tools, diff_cassette_files, doctor_report, find_tool,
-    generate_for_workspace, generate_workspace_dist, inspect_target, lint_skill_file,
-    list_workspace_plugins, list_workspace_rules, refine_workspace, replay_workspace_cassettes,
+    add_workspace_rule, all_tools, build_registry_index, diff_cassette_files, doctor_report,
+    find_tool, generate_for_workspace, generate_workspace_dist, import_cdp_log_to_workspace,
+    inspect_target, lint_skill_file, list_workspace_plugins, list_workspace_rules,
+    refine_with_agent, refine_workspace, replay_workspace_cassettes, replay_workspace_chaos,
     run_full_selftest, run_workspace_drift, run_workspace_gate, run_workspace_shadow,
     run_workspace_skill_eval, score_binary, score_clispec_file, setup_agent_skill,
-    synthesize_workspace, tools_for_families, workspace_obligations,
+    synthesize_workspace, tools_for_families, verify_workspace_plugins, workspace_obligations,
 };
 use cli_anything_evidence::{
     BudgetedResult, Confidence, DEFAULT_RESULT_BUDGET_BYTES, DeliveryDetail, ErrorKind,
@@ -19,7 +20,7 @@ use cli_anything_evidence::{
 use cli_anything_ir::{Effects, PolicyMode};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "cli-anything-mcp";
@@ -368,6 +369,55 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
             serialize_result(list_workspace_plugins(Path::new(ws_dir))?)
         }
+        "plugins_verify" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            serialize_result(verify_workspace_plugins(Path::new(ws_dir))?)
+        }
+        "capture_cdp" => {
+            let cdp_path = required_str(args, &["cdp_path", "input_path", "input", "path"])?;
+            let cli_name = required_str(args, &["cli_name", "name"])?;
+            let out_dir = required_str(args, &["out_dir", "out", "workspace", "ws_dir"])?;
+            serialize_result(import_cdp_log_to_workspace(
+                Path::new(cdp_path),
+                cli_name,
+                Path::new(out_dir),
+            )?)
+        }
+        "refine_agent" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            let agent_cmd = required_str(args, &["agent_cmd", "cmd", "command"])?;
+            let max_rounds = args
+                .get("max_rounds")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(3);
+            serialize_result(refine_with_agent(Path::new(ws_dir), agent_cmd, max_rounds)?)
+        }
+        "replay_chaos" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            serialize_result(replay_workspace_chaos(Path::new(ws_dir))?)
+        }
+        "registry_build" => {
+            let ws_dirs: Vec<PathBuf> = args
+                .get("ws_dirs")
+                .or_else(|| args.get("workspaces"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .ok_or_else(|| {
+                    ToolError::new(
+                        ErrorKind::Usage,
+                        "missing required string array argument 'ws_dirs'",
+                    )
+                })?;
+            let out_path = required_str(args, &["out_path", "output_path", "out", "path"])?;
+            serialize_result(build_registry_index(&ws_dirs, Path::new(out_path))?)
+        }
         _ => Err(ToolError::new(
             ErrorKind::Usage,
             format!("unsupported tool '{name}'"),
@@ -520,7 +570,15 @@ fn tool_input_schema(id: &str) -> Value {
                 "policy": { "type": "string", "enum": ["clean-room", "authorized-deep"], "default": "clean-room" }
             }
         }),
-        "generate" | "gate" | "obligations" | "replay" | "dist" | "skill_eval" | "plugins" => {
+        "generate"
+        | "gate"
+        | "obligations"
+        | "replay"
+        | "replay_chaos"
+        | "dist"
+        | "skill_eval"
+        | "plugins"
+        | "plugins_verify" => {
             json!({
                 "type": "object",
                 "required": ["ws_dir"],
@@ -529,6 +587,36 @@ fn tool_input_schema(id: &str) -> Value {
                 }
             })
         }
+        "capture_cdp" => json!({
+            "type": "object",
+            "required": ["cdp_path", "cli_name", "out_dir"],
+            "properties": {
+                "cdp_path": { "type": "string", "description": "Path to CDP NDJSON capture log" },
+                "cli_name": { "type": "string", "description": "Target CLI binary name" },
+                "out_dir": { "type": "string", "description": "Destination .cli-anything workspace directory" }
+            }
+        }),
+        "refine_agent" => json!({
+            "type": "object",
+            "required": ["ws_dir", "agent_cmd"],
+            "properties": {
+                "ws_dir": { "type": "string", "description": "Path to .cli-anything workspace directory" },
+                "agent_cmd": { "type": "string", "description": "Shell command invoking the coding agent" },
+                "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10, "default": 3 }
+            }
+        }),
+        "registry_build" => json!({
+            "type": "object",
+            "required": ["ws_dirs", "out_path"],
+            "properties": {
+                "ws_dirs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "List of .cli-anything workspace directories to aggregate"
+                },
+                "out_path": { "type": "string", "description": "Destination path for combined registry.json index" }
+            }
+        }),
         "score" => json!({
             "type": "object",
             "required": ["path"],
@@ -1080,6 +1168,119 @@ mod tests {
                 .len(),
             2
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_new_r1_r4_r5_r6_tools_dispatch_cleanly() {
+        let dir = temp_dir("new_tools_mcp");
+        let ws = dir.join("ws");
+        synthesize_workspace(&sample_har_path(), "acme-todo", &ws, PolicyMode::CleanRoom).unwrap();
+        generate_for_workspace(&ws).unwrap();
+
+        // 1. capture_cdp
+        let cdp_file = dir.join("trace.cdp.ndjson");
+        let ndjson = concat!(
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"r1","timestamp":1.0,"request":{"url":"https://api.cdp.example/v1/tasks","method":"GET","headers":{"Accept":"application/json"}}}}"#,
+            "\n",
+            r#"{"method":"Network.responseReceived","params":{"requestId":"r1","timestamp":1.2,"response":{"url":"https://api.cdp.example/v1/tasks","status":200,"protocol":"h2","mimeType":"application/json","headers":{"Content-Type":"application/json"},"body":"{\"items\":[]}"}}}"#,
+            "\n"
+        );
+        fs::write(&cdp_file, ndjson).unwrap();
+        let cdp_ws = dir.join("cdp-ws");
+        let cdp_req = json!({
+            "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+            "params": {
+                "name": "capture_cdp",
+                "arguments": {
+                    "cdp_path": cdp_file.to_string_lossy(),
+                    "cli_name": "cdp-tasks",
+                    "out_dir": cdp_ws.to_string_lossy()
+                }
+            }
+        });
+        let cdp_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&cdp_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(cdp_resp["result"]["isError"], false);
+        assert_eq!(cdp_resp["result"]["structuredContent"]["cli_name"], "cdp-tasks");
+        assert_eq!(cdp_resp["result"]["structuredContent"]["endpoints"], 1);
+
+        // 2. replay_chaos
+        let chaos_req = json!({
+            "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+            "params": {
+                "name": "replay_chaos",
+                "arguments": { "ws_dir": ws.to_string_lossy() }
+            }
+        });
+        let chaos_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&chaos_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(chaos_resp["result"]["isError"], false);
+        assert_eq!(chaos_resp["result"]["structuredContent"]["passed"], true);
+        assert_eq!(chaos_resp["result"]["structuredContent"]["exchanges_replayed"], 4);
+
+        // 3. refine_agent
+        let agent_req = json!({
+            "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+            "params": {
+                "name": "refine_agent",
+                "arguments": {
+                    "ws_dir": ws.to_string_lossy(),
+                    "agent_cmd": "true",
+                    "max_rounds": 3
+                }
+            }
+        });
+        let agent_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&agent_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(agent_resp["result"]["isError"], false);
+        assert_eq!(agent_resp["result"]["structuredContent"]["passed"], true);
+        assert_eq!(agent_resp["result"]["structuredContent"]["rounds_run"], 1);
+
+        // 4. plugins_verify
+        let pv_req = json!({
+            "jsonrpc": "2.0", "id": 43, "method": "tools/call",
+            "params": {
+                "name": "plugins_verify",
+                "arguments": { "ws_dir": ws.to_string_lossy() }
+            }
+        });
+        let pv_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&pv_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(pv_resp["result"]["isError"], false);
+        assert_eq!(pv_resp["result"]["structuredContent"]["passed"], true);
+        assert_eq!(
+            pv_resp["result"]["structuredContent"]["api_version"],
+            "cli-anything:plugin@0.1.0"
+        );
+
+        // 5. registry_build
+        let reg_out = dir.join("registry.json");
+        let reg_req = json!({
+            "jsonrpc": "2.0", "id": 44, "method": "tools/call",
+            "params": {
+                "name": "registry_build",
+                "arguments": {
+                    "ws_dirs": [ws.to_string_lossy(), cdp_ws.to_string_lossy()],
+                    "out_path": reg_out.to_string_lossy()
+                }
+            }
+        });
+        let reg_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&reg_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(reg_resp["result"]["isError"], false);
+        assert_eq!(reg_resp["result"]["structuredContent"]["entries_count"], 2);
+        assert_eq!(
+            reg_resp["result"]["structuredContent"]["cli_names"],
+            json!(["acme-todo", "cdp-tasks"])
+        );
+        assert!(reg_out.is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

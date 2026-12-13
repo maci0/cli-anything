@@ -4,8 +4,8 @@ use cli_anything_ir::{
     WireResponse,
 };
 use cli_anything_wire::{
-    CassetteLockfile, NormalizerConfig, ReplayServer, WireDiffReport, diff_exchanges,
-    load_cassette_jsonl,
+    CassetteLockfile, ChaosFault, NormalizerConfig, ReplayServer, WireDiffCategory,
+    WireDiffFinding, WireDiffReport, diff_exchanges, load_cassette_jsonl,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -184,6 +184,134 @@ pub fn replay_workspace_cassettes(ws_dir: &Path) -> Result<ReplayVerificationRep
         status_matches,
         diff,
     })
+}
+
+/// Exercises the workspace's locked cassette against [`ReplayServer`] under a deterministic
+/// chaos matrix (`ChaosFault::rate_limit`, `ChaosFault::mid_flow_auth_expiry`, and
+/// `ChaosFault::truncated_body`), verifying every fault fires deterministically and that
+/// subsequent normal replay achieves 100% wire parity.
+pub fn replay_workspace_chaos(ws_dir: &Path) -> Result<ReplayVerificationReport, ToolError> {
+    let (cassette_file, exchanges) = load_workspace_cassette(ws_dir)?;
+    let Some(first_ex) = exchanges.first() else {
+        return Ok(ReplayVerificationReport {
+            passed: true,
+            workspace_dir: ws_dir.to_path_buf(),
+            cassette_file,
+            exchanges_replayed: 0,
+            status_matches: 0,
+            diff: WireDiffReport {
+                matched: true,
+                exchanges_compared: 0,
+                findings: Vec::new(),
+            },
+        });
+    };
+
+    let mut chaos_findings = Vec::new();
+
+    // 1. Rate-limit chaos: 429 Too Many Requests with explicit Retry-After header.
+    {
+        let handle = ReplayServer::new(exchanges.clone())
+            .with_chaos(vec![ChaosFault::rate_limit(
+                0,
+                5,
+                r#"{"error":"rate_limited"}"#,
+            )])
+            .start()?;
+        let base_url = handle.base_url();
+        let host_port = base_url.strip_prefix("http://").unwrap_or(&base_url);
+        let resp = send_http1_request(host_port, &first_ex.request)?;
+        handle.shutdown();
+
+        if resp.status != 429 || resp.header_ci("retry-after") != Some("5") {
+            chaos_findings.push(WireDiffFinding {
+                exchange_index: 0,
+                category: WireDiffCategory::StatusMismatch,
+                location: "chaos.rate_limit".to_string(),
+                expected: "429 Retry-After: 5".to_string(),
+                actual: format!(
+                    "{} Retry-After: {}",
+                    resp.status,
+                    resp.header_ci("retry-after").unwrap_or("<missing>")
+                ),
+            });
+        }
+    }
+
+    // 2. Mid-flow auth expiry chaos: 401 on first attempt, recorded status on retry.
+    {
+        let handle = ReplayServer::new(exchanges.clone())
+            .with_chaos(vec![ChaosFault::mid_flow_auth_expiry(0)])
+            .start()?;
+        let base_url = handle.base_url();
+        let host_port = base_url.strip_prefix("http://").unwrap_or(&base_url);
+        let first_resp = send_http1_request(host_port, &first_ex.request)?;
+        let retry_resp = send_http1_request(host_port, &first_ex.request)?;
+        handle.shutdown();
+
+        if first_resp.status != 401 || first_resp.header_ci("www-authenticate").is_none() {
+            chaos_findings.push(WireDiffFinding {
+                exchange_index: 0,
+                category: WireDiffCategory::StatusMismatch,
+                location: "chaos.mid_flow_auth_expiry.first".to_string(),
+                expected: "401 with WWW-Authenticate".to_string(),
+                actual: format!("status={}", first_resp.status),
+            });
+        }
+        if retry_resp.status != first_ex.response.status {
+            chaos_findings.push(WireDiffFinding {
+                exchange_index: 0,
+                category: WireDiffCategory::StatusMismatch,
+                location: "chaos.mid_flow_auth_expiry.retry".to_string(),
+                expected: first_ex.response.status.to_string(),
+                actual: retry_resp.status.to_string(),
+            });
+        }
+    }
+
+    // 3. Truncated body chaos: declares full Content-Length but closes early -> Network EOF error.
+    {
+        let full_payload = r#"{"status":"truncated_chaos_probe_payload"}"#;
+        let handle = ReplayServer::new(exchanges.clone())
+            .with_chaos(vec![ChaosFault::truncated_body(0, 10, full_payload)])
+            .start()?;
+        let base_url = handle.base_url();
+        let host_port = base_url.strip_prefix("http://").unwrap_or(&base_url);
+        let truncated_res = send_http1_request(host_port, &first_ex.request);
+        handle.shutdown();
+
+        match truncated_res {
+            Err(err) if err.kind == ErrorKind::Network => {}
+            Err(other) => {
+                chaos_findings.push(WireDiffFinding {
+                    exchange_index: 0,
+                    category: WireDiffCategory::BodyMismatch,
+                    location: "chaos.truncated_body".to_string(),
+                    expected: "Network EOF error".to_string(),
+                    actual: format!("{:?}: {}", other.kind, other.message),
+                });
+            }
+            Ok(resp) => {
+                chaos_findings.push(WireDiffFinding {
+                    exchange_index: 0,
+                    category: WireDiffCategory::BodyMismatch,
+                    location: "chaos.truncated_body".to_string(),
+                    expected: "Network EOF error on truncated stream".to_string(),
+                    actual: format!("unexpected complete response status={}", resp.status),
+                });
+            }
+        }
+    }
+
+    // 4. Subsequent normal replay must match 100%.
+    let mut report = replay_workspace_cassettes(ws_dir)?;
+    if !chaos_findings.is_empty() {
+        report.diff.findings.extend(chaos_findings);
+        report.diff.matched = false;
+        report.passed = false;
+    }
+
+    Ok(report)
 }
 
 fn send_http1_request(host_port: &str, req: &WireRequest) -> Result<WireResponse, ToolError> {

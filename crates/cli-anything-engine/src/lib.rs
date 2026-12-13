@@ -23,12 +23,17 @@ pub use cli_anything_wire::{
 };
 pub use diagnostics::{DoctorCheck, DoctorReport, FullSelftestReport, doctor_report, run_full_selftest};
 pub use gate::{GateCheckResult, GateReport, run_workspace_gate};
-pub use plugins::{PluginEntry, PluginsReport, list_workspace_plugins};
-pub use refine::{
-    RefineReport, RuleEntry, add_workspace_rule, list_workspace_rules, refine_workspace,
-    waive_workspace_obligation,
+pub use plugins::{
+    PluginEntry, PluginVerifyReport, PluginsReport, RegistryBuildReport, build_registry_index,
+    list_workspace_plugins, verify_workspace_plugins,
 };
-pub use replay_verify::{ReplayVerificationReport, replay_workspace_cassettes};
+pub use refine::{
+    AgentRefineResult, RefineReport, RuleEntry, add_workspace_rule, list_workspace_rules,
+    refine_with_agent, refine_workspace, waive_workspace_obligation,
+};
+pub use replay_verify::{
+    ReplayVerificationReport, replay_workspace_cassettes, replay_workspace_chaos,
+};
 pub use safefile::{
     CheckpointEntry, WorkspaceLock, acquire_workspace_lock, append_checkpoint,
     atomic_write_checked, load_checkpoints,
@@ -38,8 +43,9 @@ pub use setup::{SetupAction, SetupReport, setup_agent_skill};
 pub use skill_eval::{SkillEvalCaseResult, SkillEvalReport, run_workspace_skill_eval};
 pub use tools::{ToolMeta, all_tools, find_tool, tools_for_families};
 pub use workspace::{
-    ObligationItem, ObligationsReport, SynthesizeResult, WorkspaceConfig, generate_for_workspace,
-    import_pcap_to_workspace, synthesize_workspace, workspace_obligations,
+    ObligationItem, ObligationsReport, SynthesizeResult, WorkspaceConfig, capture_proxy_session,
+    generate_for_workspace, import_cdp_log_to_workspace, import_pcap_to_workspace,
+    synthesize_workspace, workspace_obligations,
 };
 
 use cli_anything_evidence::{ErrorKind, ToolError};
@@ -859,6 +865,252 @@ mod tests {
 
         primary.shutdown();
         candidate.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refine_with_agent_runs_bounded_rounds_checks_gates_and_logs_checkpoints() {
+        let dir = temp_ws("refine_agent");
+        let ws = dir.join("ws");
+        synthesize_workspace(&sample_har_path(), "acme-todo", &ws, PolicyMode::CleanRoom).unwrap();
+        generate_for_workspace(&ws).unwrap();
+
+        // Validation: max_rounds == 0 is rejected.
+        let zero_err = refine_with_agent(&ws, "true", 0).unwrap_err();
+        assert_eq!(zero_err.kind, ErrorKind::Usage);
+
+        // Passing workspace stops early on round 1, creates TASK.md, and logs checkpoint.
+        assert!(!ws.join("TASK.md").exists());
+        let ok_res = refine_with_agent(
+            &ws,
+            "printf 'ws=%s task=%s' \"$CLI_ANYTHING_WORKSPACE\" \"$CLI_ANYTHING_TASK_MD\"",
+            15,
+        )
+        .unwrap();
+        assert_eq!(ok_res.rounds_run, 1);
+        assert_eq!(ok_res.max_rounds, 10);
+        assert!(ok_res.passed);
+        assert!(ok_res.gate_report.passed);
+        assert_eq!(ok_res.transcript.len(), 1);
+        assert!(ok_res.transcript[0].contains("TASK.md"));
+        assert!(ws.join("TASK.md").is_file());
+
+        let cps = load_checkpoints(&ws).unwrap();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0].step, "refine_agent_round_1");
+        assert_eq!(cps[0].status, "passed");
+
+        // Break a gate (bloat SKILL.md) and verify loop runs exactly max_rounds=2 and fails cleanly.
+        let skill_path = ws.join("generated/skills/acme-todo/SKILL.md");
+        let bloated = format!(
+            "---\nname: acme-todo\ndescription: Short.\n---\n\n# acme-todo\n\n{}\n",
+            "word ".repeat(240)
+        );
+        fs::write(&skill_path, bloated).unwrap();
+
+        let fail_res = refine_with_agent(&ws, "echo fixing", 2).unwrap();
+        assert_eq!(fail_res.rounds_run, 2);
+        assert_eq!(fail_res.max_rounds, 2);
+        assert!(!fail_res.passed);
+        assert!(!fail_res.gate_report.passed);
+        assert_eq!(fail_res.transcript.len(), 2);
+
+        let cps_after = load_checkpoints(&ws).unwrap();
+        assert_eq!(cps_after.len(), 3);
+        assert_eq!(cps_after[2].status, "failed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_cdp_log_to_workspace_scrubs_secrets_and_synthesizes() {
+        let dir = temp_ws("cdp_import");
+        let cdp_path = dir.join("session.cdp.ndjson");
+        let ndjson = concat!(
+            r#"{"method":"Network.requestWillBeSent","params":{"requestId":"r1","timestamp":1.0,"wallTime":1700000001.0,"request":{"url":"https://api.notes.example/v1/notes?api_key=sk_live_secret_999","method":"GET","headers":{"Authorization":"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig999999","Accept":"application/json"}}}}"#,
+            "\n",
+            r#"{"method":"Network.responseReceived","params":{"requestId":"r1","timestamp":1.1,"response":{"url":"https://api.notes.example/v1/notes","status":200,"protocol":"h2","mimeType":"application/json","headers":{"Content-Type":"application/json"},"body":"{\"items\":[{\"id\":\"n_1\",\"title\":\"hello\"}]}"}}}"#,
+            "\n"
+        );
+        fs::write(&cdp_path, ndjson).unwrap();
+
+        let ws = dir.join("cdp-ws");
+        let res = import_cdp_log_to_workspace(&cdp_path, "notes-cli", &ws).unwrap();
+        assert_eq!(res.cli_name, "notes-cli");
+        assert_eq!(res.endpoints, 1);
+        assert_eq!(res.cassettes_written, 1);
+        assert!(res.redactions >= 1);
+        assert_eq!(res.clispec_score, 100);
+
+        let cassette_txt = fs::read_to_string(ws.join("cassettes/captured.cassette.jsonl")).unwrap();
+        assert!(!cassette_txt.contains("sk_live_secret_999"));
+        assert!(cli_anything_wire::scan_for_unredacted_secrets(&cassette_txt).is_empty());
+
+        let replay = replay_workspace_cassettes(&ws).unwrap();
+        assert!(replay.passed, "CDP cassette replay failed: {:#?}", replay.diff.findings);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_proxy_session_records_live_traffic_and_synthesizes_workspace() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = temp_ws("proxy_session");
+
+        // Tiny local upstream server.
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"items":[{"id":"item_1","name":"widget"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        // Pick a free loopback port for the capture proxy.
+        let port_probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = port_probe.local_addr().unwrap();
+        drop(port_probe);
+
+        let client_addr = proxy_addr;
+        let client_thread = thread::spawn(move || {
+            for _ in 0..100 {
+                if let Ok(mut stream) = TcpStream::connect(client_addr) {
+                    let req = "GET /v1/items HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n";
+                    let _ = stream.write_all(req.as_bytes());
+                    let _ = stream.flush();
+                    let mut resp = Vec::new();
+                    let _ = stream.read_to_end(&mut resp);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let ws = dir.join("proxy-ws");
+        let res = capture_proxy_session(
+            &format!("http://{upstream_addr}"),
+            &proxy_addr.to_string(),
+            1,
+            "items-cli",
+            &ws,
+        )
+        .unwrap();
+
+        let _ = client_thread.join();
+        let _ = upstream_thread.join();
+
+        assert_eq!(res.cli_name, "items-cli");
+        assert_eq!(res.endpoints, 1);
+        assert_eq!(res.cassettes_written, 1);
+        assert_eq!(res.clispec_score, 100);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_workspace_chaos_verifies_faults_and_normal_parity() {
+        let dir = temp_ws("chaos");
+        let ws = dir.join("ws");
+        synthesize_workspace(&sample_har_path(), "acme-todo", &ws, PolicyMode::CleanRoom).unwrap();
+
+        let chaos_report = replay_workspace_chaos(&ws).unwrap();
+        assert!(
+            chaos_report.passed,
+            "expected chaos matrix + normal replay to pass, findings: {:?}",
+            chaos_report.diff.findings
+        );
+        assert_eq!(chaos_report.exchanges_replayed, 4);
+        assert_eq!(chaos_report.status_matches, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_workspace_plugins_checks_magic_sha256_and_consent() {
+        let dir = temp_ws("plugins_verify");
+        let ws = dir.join("ws");
+        synthesize_workspace(&sample_har_path(), "acme-todo", &ws, PolicyMode::CleanRoom).unwrap();
+
+        // Valid WASM + valid MCP -> passes.
+        let good_wasm_bytes = b"\0asm\x01\0\0\0";
+        let good_sha = cli_anything_evidence::sha256_hex(good_wasm_bytes);
+        atomic_write_checked(&ws.join("plugins/good.wasm"), good_wasm_bytes, false).unwrap();
+
+        let base_cfg = fs::read_to_string(ws.join("cli-anything.toml")).unwrap();
+        let good_cfg = format!(
+            "{base_cfg}\n[[plugins.mcp]]\nid = \"mcp-ok\"\ncommand = \"npx helper\"\nconsent = true\n\n\
+             [[plugins.wasm]]\nid = \"wasm-ok\"\npath = \"plugins/good.wasm\"\nsha256 = \"{good_sha}\"\nconsent = true\n"
+        );
+        atomic_write_checked(&ws.join("cli-anything.toml"), good_cfg.as_bytes(), false).unwrap();
+
+        let ok_rep = verify_workspace_plugins(&ws).unwrap();
+        assert!(ok_rep.passed, "expected plugins to pass: {:?}", ok_rep.findings);
+        assert_eq!(ok_rep.verified_count, 2);
+        assert_eq!(ok_rep.failed_count, 0);
+        assert!(ok_rep.findings.is_empty());
+
+        // Add invalid magic WASM, bad SHA-256, and consent=false -> fails with 3 findings.
+        let bad_magic_bytes = b"NOTWASM!";
+        let bad_magic_sha = cli_anything_evidence::sha256_hex(bad_magic_bytes);
+        atomic_write_checked(&ws.join("plugins/bad.wasm"), bad_magic_bytes, false).unwrap();
+
+        let bad_cfg = format!(
+            "{good_cfg}\n[[plugins.wasm]]\nid = \"bad-magic\"\npath = \"plugins/bad.wasm\"\nsha256 = \"{bad_magic_sha}\"\n\n\
+             [[plugins.wasm]]\nid = \"bad-sha\"\npath = \"plugins/good.wasm\"\nsha256 = \"deadbeef\"\n\n\
+             [[plugins.mcp]]\nid = \"no-consent\"\ncommand = \"npx rogue\"\nconsent = false\n"
+        );
+        atomic_write_checked(&ws.join("cli-anything.toml"), bad_cfg.as_bytes(), false).unwrap();
+
+        let bad_rep = verify_workspace_plugins(&ws).unwrap();
+        assert!(!bad_rep.passed);
+        assert_eq!(bad_rep.verified_count, 2);
+        assert_eq!(bad_rep.failed_count, 3);
+        assert!(bad_rep.findings.iter().any(|f| f.contains("bad-magic") && f.contains("magic")));
+        assert!(bad_rep.findings.iter().any(|f| f.contains("bad-sha") && f.contains("SHA-256")));
+        assert!(bad_rep.findings.iter().any(|f| f.contains("no-consent") && f.contains("consent")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_registry_index_generates_dist_and_sorts_deterministically() {
+        let dir = temp_ws("registry_build");
+        let ws_z = dir.join("ws-z");
+        let ws_a = dir.join("ws-a");
+
+        synthesize_workspace(&sample_har_path(), "zeta-cli", &ws_z, PolicyMode::CleanRoom).unwrap();
+        synthesize_workspace(&sample_har_path(), "alpha-cli", &ws_a, PolicyMode::CleanRoom).unwrap();
+
+        // Neither workspace has dist/ yet; build_registry_index generates dist on the fly.
+        assert!(!ws_z.join("dist/registry-entry.json").exists());
+        assert!(!ws_a.join("dist/registry-entry.json").exists());
+
+        let out_path = dir.join("registry.json");
+        let rep = build_registry_index(&[ws_z.clone(), ws_a.clone()], &out_path).unwrap();
+        assert_eq!(rep.entries_count, 2);
+        assert_eq!(rep.cli_names, vec!["alpha-cli".to_string(), "zeta-cli".to_string()]);
+        assert_eq!(rep.output_path, out_path);
+        assert!(out_path.is_file());
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["entries_count"], 2);
+        assert_eq!(parsed["entries"][0]["name"], "alpha-cli");
+        assert_eq!(parsed["entries"][1]["name"], "zeta-cli");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
