@@ -2,7 +2,8 @@ use crate::safefile::atomic_write_checked;
 use cli_anything_codegen::{GeneratedArtifacts, generate_workspace_artifacts};
 use cli_anything_evidence::{ErrorKind, ToolError, sha256_hex};
 use cli_anything_inspect::{
-    SynthesisBundle, classify_input, enforce_policy, synthesize_from_har, synthesize_from_openapi,
+    SynthesisBundle, classify_input, enforce_policy, synthesize_from_apk_bytes,
+    synthesize_from_har, synthesize_from_openapi,
 };
 use cli_anything_ir::{
     AuthFlow, PolicyMode, TargetKind, TargetSpec, WireBody, WireExchange,
@@ -99,9 +100,9 @@ fn validate_cli_name(cli_name: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Inspects/synthesizes a HAR 1.2 capture or OpenAPI JSON spec into a deterministic,
-/// tamper-evident `.cli-anything` workspace layout, verifying zero unredacted secrets
-/// before any artifact hits disk.
+/// Inspects/synthesizes a HAR 1.2 capture, OpenAPI JSON spec, or Android APK into a
+/// deterministic, tamper-evident `.cli-anything` workspace layout, verifying zero
+/// unredacted secrets before any artifact hits disk.
 pub fn synthesize_workspace(
     input_path: &Path,
     cli_name: &str,
@@ -114,13 +115,6 @@ pub fn synthesize_workspace(
     let (_kind, format) = classify_input(&input_str);
     enforce_policy(format, policy)?;
 
-    let raw = fs::read_to_string(input_path).map_err(|e| {
-        ToolError::new(
-            ErrorKind::NotFound,
-            format!("cannot read synthesis input '{}': {e}", input_path.display()),
-        )
-    })?;
-
     // Store only the input file basename in provenance so workspace artifacts remain
     // machine-independent and never leak local filesystem paths.
     let source_name = input_path
@@ -130,22 +124,50 @@ pub fn synthesize_workspace(
         .to_string();
 
     let (bundle, resolved_format): (SynthesisBundle, &str) = match format {
-        "har-1.2" => (
-            synthesize_from_har(cli_name, &source_name, &raw, policy)?,
-            "har-1.2",
-        ),
-        "openapi-or-json" => (
-            synthesize_from_openapi(cli_name, &source_name, &raw, policy)?,
-            "openapi-3",
-        ),
+        "android-apk" => {
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_apk_bytes(cli_name, &source_name, &bytes, policy)?,
+                "android-apk",
+            )
+        }
+        "har-1.2" => {
+            let raw = fs::read_to_string(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_har(cli_name, &source_name, &raw, policy)?,
+                "har-1.2",
+            )
+        }
+        "openapi-or-json" => {
+            let raw = fs::read_to_string(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_openapi(cli_name, &source_name, &raw, policy)?,
+                "openapi-3",
+            )
+        }
         _ => {
             return Err(ToolError::new(
                 ErrorKind::Usage,
                 format!(
-                    "format '{format}' is not yet supported for workspace synthesis; supply a .har or OpenAPI .json file"
+                    "format '{format}' is not yet supported for workspace synthesis; supply a .har, OpenAPI .json, or .apk file"
                 ),
             )
-            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a HAR 1.2 / OpenAPI 3.x JSON input"));
+            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a HAR 1.2, OpenAPI 3.x JSON, or Android .apk input"));
         }
     };
 

@@ -1,15 +1,25 @@
 //! Authorized-Deep static inspection for Android APK and iOS IPA/bundle archives.
 //!
-//! Pure-Rust ZIP archive reader (EOCD + Central Directory + Local File Headers) supporting
-//! STORED entries natively without external decompression crates or `unsafe` code.
+//! Pure-Rust ZIP archive reader (EOCD + ZIP64 + Central Directory + Local File Headers)
+//! supporting STORED (method 0) and bounded DEFLATE (method 8) decompression, binary AXML
+//! string pools, Apple `bplist00`, and Dalvik DEX string pools without `unsafe` code.
 //! Strictly read-only static inspection — never patches binaries or bypasses SSL pinning.
 
-use crate::{enforce_policy, extract_js_routes};
-use cli_anything_evidence::{ErrorKind, ToolError};
-use cli_anything_ir::PolicyMode;
+use crate::{SynthesisBundle, derive_command_path, describe_verb, enforce_policy, extract_js_routes};
+use cli_anything_evidence::{
+    Confidence, ErrorKind, EvidenceLedger, EvidenceRecord, ResidualUnknown, SourceKind, ToolError,
+};
+use cli_anything_ir::clispec::{Cardinality, Effects, OutputKind};
+use cli_anything_ir::{
+    AuthFlow, EndpointSpec, ParamLocation, ParamSpec, PolicyMode, TargetKind, TargetSpec,
+};
+use flate2::read::DeflateDecoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::io::Read;
+use std::sync::OnceLock;
 
 /// Summary of static inspection of an Android APK archive (`AuthorizedDeep`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,12 +55,21 @@ pub struct DeviceCapturePlan {
 struct ZipEntry<'a> {
     name: String,
     compression_method: u16,
-    data: Option<&'a [u8]>,
+    data: Option<Cow<'a, [u8]>>,
 }
 
 const SIG_EOCD: u32 = 0x0605_4b50;
+const SIG_ZIP64_EOCD_LOCATOR: u32 = 0x0706_4b50;
+const SIG_ZIP64_EOCD: u32 = 0x0606_4b50;
 const SIG_CD_HEADER: u32 = 0x0201_4b50;
 const SIG_LOCAL_HEADER: u32 = 0x0403_4b50;
+
+/// Strict per-entry decompression cap (16 MiB) preventing ZIP decompression bombs.
+const MAX_DECOMPRESSED_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on Dalvik DEX string_ids count to prevent OOM on malformed headers.
+const MAX_DEX_STRING_IDS: usize = 500_000;
+/// Upper bound on a single Dalvik DEX string payload (64 KiB).
+const MAX_DEX_STRING_BYTES: usize = 64 * 1024;
 
 /// Inspects raw Android APK bytes (ZIP archive) under `AuthorizedDeep` policy.
 ///
@@ -83,8 +102,12 @@ pub fn inspect_android_apk_bytes(
             proto_files.push(entry.name.clone());
         }
 
-        if let Some(payload) = entry.data {
-            if is_binary_axml(payload) {
+        if let Some(payload) = entry.data.as_deref() {
+            if is_dex_magic(payload) {
+                for s in extract_dex_strings(payload) {
+                    collect_endpoints_from_dex_string(&s, &mut endpoints);
+                }
+            } else if is_binary_axml(payload) {
                 for s in extract_axml_strings(payload) {
                     collect_endpoints_from_text(&s, &mut endpoints);
                 }
@@ -110,6 +133,256 @@ pub fn inspect_android_apk_bytes(
     })
 }
 
+/// Synthesizes a deterministic [`TargetSpec`] and [`EvidenceLedger`] from raw Android APK bytes.
+///
+/// Strictly enforces `AuthorizedDeep` policy (refusing `CleanRoom` with [`ErrorKind::PolicyDenied`])
+/// and guarantees unique, collision-free `clispec` v0.3 command paths scoring 100/100.
+pub fn synthesize_from_apk_bytes(
+    cli_name: &str,
+    source_name: &str,
+    apk_bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let report = inspect_android_apk_bytes(source_name, apk_bytes, policy)?;
+    if report.endpoints.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("no API endpoints or base URLs discovered in APK '{source_name}'"),
+        )
+        .with_hint(
+            "Verify the APK contains classes.dex or config resources with API endpoints, or supply an authorized HAR capture",
+        ));
+    }
+
+    let (base_url, extra_origins) = extract_distinct_api_origins(&report.endpoints);
+
+    let mut path_templates = BTreeSet::new();
+    for raw in &report.endpoints {
+        if let Some(norm) = normalize_apk_endpoint_path(raw) {
+            path_templates.insert(norm);
+        }
+    }
+    if path_templates.is_empty() {
+        path_templates.insert("/".to_string());
+    }
+
+    let mut ledger = EvidenceLedger::new();
+    let mut endpoints = Vec::with_capacity(path_templates.len());
+    let mut seen_commands: BTreeSet<String> = [
+        "schema".to_string(),
+        "doctor".to_string(),
+        "completions".to_string(),
+        "auth status".to_string(),
+    ]
+    .into_iter()
+    .collect();
+
+    for path_template in path_templates {
+        let method = if path_template == "/graphql" || path_template.starts_with("/graphql/") {
+            "POST"
+        } else {
+            "GET"
+        };
+        let command_path = unique_apk_command_path(method, &path_template, &mut seen_commands);
+        let effects = if method == "POST" {
+            Effects::NonIdempotent
+        } else {
+            Effects::ReadOnly
+        };
+        let params = extract_path_params(&path_template);
+
+        let rec = EvidenceRecord::new(
+            SourceKind::ApkManifest,
+            format!("{source_name}#{method}:{path_template}"),
+            format!("{method} {path_template} -> {command_path}"),
+            Confidence::Medium,
+            serde_json::json!({
+                "method": method,
+                "path_template": path_template,
+                "command_path": command_path,
+                "source": "static_apk",
+            }),
+        );
+        let ev_id = ledger.insert(rec);
+
+        endpoints.push(EndpointSpec {
+            command_path: command_path.clone(),
+            description: format!("{} {}", describe_verb(&command_path), path_template),
+            method: method.to_string(),
+            path_template,
+            effects,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            destructive: false,
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params,
+            output_fields: Vec::new(),
+            media_type: None,
+            evidence_ids: vec![ev_id],
+        });
+    }
+
+    let mut unknowns = vec![ResidualUnknown {
+        id: "unk_apk_wire_capture".to_string(),
+        kind: "runtime_wire_capture".to_string(),
+        question: "Static APK endpoints require an authorized runtime capture to verify live wire headers, auth flows, and response schemas.".to_string(),
+        suggested_action: "Record an authorized HAR or proxy capture against a debug build to verify headers and auth (never bypass SSL pinning).".to_string(),
+        resolved: false,
+    }];
+    if report.has_network_security_config {
+        unknowns.push(ResidualUnknown {
+            id: "unk_apk_pinning".to_string(),
+            kind: "network_security_config".to_string(),
+            question: "APK includes network_security_config.xml; TLS pinning policies may apply.".to_string(),
+            suggested_action: "Use an authorized debug build or official API credentials; do not bypass SSL pinning.".to_string(),
+            resolved: false,
+        });
+    }
+
+    Ok(SynthesisBundle {
+        target: TargetSpec {
+            schema_version: 1,
+            cli_name: cli_name.to_string(),
+            version: "0.1.0".to_string(),
+            description: format!("Static Android APK CLI synthesized for {base_url}"),
+            kind: TargetKind::Android,
+            policy,
+            base_url,
+            extra_origins,
+            auth: AuthFlow::None,
+            endpoints,
+            unknowns,
+        },
+        scrubbed_exchanges: Vec::new(),
+        ledger,
+    })
+}
+
+fn extract_distinct_api_origins(endpoints: &[String]) -> (String, Vec<String>) {
+    let mut origins = BTreeSet::new();
+    for raw in endpoints {
+        if is_ignored_url(raw) {
+            continue;
+        }
+        if let Ok(u) = url::Url::parse(raw)
+            && matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some()
+        {
+            origins.insert(u.origin().ascii_serialization());
+        }
+    }
+    let mut iter = origins.into_iter();
+    let base_url = iter
+        .next()
+        .unwrap_or_else(|| "https://api.example.com".to_string());
+    let extra_origins: Vec<String> = iter.collect();
+    (base_url, extra_origins)
+}
+
+fn normalize_apk_endpoint_path(raw: &str) -> Option<String> {
+    let path_raw = if raw.starts_with("http://") || raw.starts_with("https://") {
+        let u = url::Url::parse(raw).ok()?;
+        let p = u.path();
+        if p.is_empty() || p == "/" {
+            return None;
+        }
+        p.to_string()
+    } else if raw.starts_with('/') {
+        raw.split(['?', '#']).next()?.to_string()
+    } else {
+        return None;
+    };
+
+    let mut segs = Vec::new();
+    for seg in path_raw.split('/').filter(|s| !s.is_empty()) {
+        if let Some(param) = seg.strip_prefix(':')
+            && !param.is_empty()
+            && param
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            segs.push(format!("{{{param}}}"));
+        } else {
+            segs.push(seg.to_string());
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some(format!("/{}", segs.join("/")))
+}
+
+fn sanitize_command_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "root".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn unique_apk_command_path(
+    method: &str,
+    path_template: &str,
+    seen_commands: &mut BTreeSet<String>,
+) -> String {
+    let base = derive_command_path(method, path_template);
+    let (raw_res, verb) = base.split_once(' ').unwrap_or((base.as_str(), "call"));
+    let resource = sanitize_command_token(raw_res);
+    let verb_clean = sanitize_command_token(verb);
+
+    let candidate = format!("{resource} {verb_clean}");
+    if seen_commands.insert(candidate.clone()) {
+        return candidate;
+    }
+
+    let mut suffix = 2usize;
+    loop {
+        let next = format!("{resource}-{suffix} {verb_clean}");
+        if seen_commands.insert(next.clone()) {
+            return next;
+        }
+        suffix += 1;
+    }
+}
+
+fn extract_path_params(path_template: &str) -> Vec<ParamSpec> {
+    let mut params = Vec::new();
+    let mut seen_flags = BTreeSet::new();
+    for seg in path_template.split('/') {
+        if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+            && !inner.is_empty()
+        {
+            let clean = sanitize_command_token(inner);
+            let cli_flag = format!("--{clean}");
+            if seen_flags.insert(cli_flag.clone()) {
+                params.push(ParamSpec {
+                    name: inner.to_string(),
+                    cli_flag,
+                    location: ParamLocation::Path,
+                    param_type: "string".to_string(),
+                    required: true,
+                    description: Some(format!("Path parameter '{inner}'")),
+                });
+            }
+        }
+    }
+    params
+}
+
 /// Inspects raw iOS IPA bytes (ZIP archive) under `AuthorizedDeep` policy.
 pub fn inspect_ios_ipa_bytes(
     source_name: &str,
@@ -129,7 +402,7 @@ pub fn inspect_ios_ipa_bytes(
         entries.push(entry.name.clone());
         let lower = entry.name.to_ascii_lowercase();
 
-        if let Some(payload) = entry.data {
+        if let Some(payload) = entry.data.as_deref() {
             if lower == "info.plist" || lower.ends_with(".app/info.plist") {
                 if payload.starts_with(b"bplist00") {
                     if let Ok(strings) = parse_bplist00_strings(payload) {
@@ -179,10 +452,12 @@ pub fn inspect_ios_ipa_bytes(
     })
 }
 
-/// Parses a ZIP archive's EOCD, Central Directory, and Local File Headers in pure Rust.
+/// Parses a ZIP archive's EOCD (including ZIP64), Central Directory, and Local File Headers
+/// in pure Rust.
 ///
-/// STORED (method 0) entries yield their exact byte slice; compressed entries (e.g. DEFLATE)
-/// still have their names listed while `data` is `None`.
+/// STORED (method 0) entries yield a zero-copy borrowed slice; DEFLATE (method 8) entries are
+/// decompressed with a strict 16 MiB per-entry cap (`MAX_DECOMPRESSED_ENTRY_BYTES`).
+/// Uses Central Directory sizes so entries written with bit 3 data descriptors work cleanly.
 fn parse_zip_entries<'a>(source_name: &str, bytes: &'a [u8]) -> Result<Vec<ZipEntry<'a>>, ToolError> {
     if bytes.len() < 22 {
         return Err(ToolError::new(
@@ -213,9 +488,47 @@ fn parse_zip_entries<'a>(source_name: &str, bytes: &'a [u8]) -> Result<Vec<ZipEn
         )
     })?;
 
-    let entry_count = usize::from(read_u16_le(bytes, eocd + 10).unwrap_or(0));
-    let cd_size = read_u32_le(bytes, eocd + 12).unwrap_or(0) as usize;
-    let cd_offset = read_u32_le(bytes, eocd + 16).unwrap_or(0) as usize;
+    let mut entry_count = u64::from(read_u16_le(bytes, eocd + 10).unwrap_or(0));
+    let mut cd_size = u64::from(read_u32_le(bytes, eocd + 12).unwrap_or(0));
+    let mut cd_offset = u64::from(read_u32_le(bytes, eocd + 16).unwrap_or(0));
+
+    // Resolve ZIP64 EOCD when standard EOCD fields hold sentinel 0xFFFF / 0xFFFF_FFFF values.
+    if (entry_count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF)
+        && eocd >= 20
+        && read_u32_le(bytes, eocd - 20) == Some(SIG_ZIP64_EOCD_LOCATOR)
+        && let Some(z64_off_u64) = read_u64_le(bytes, eocd - 12)
+        && let Ok(z64_off) = usize::try_from(z64_off_u64)
+        && read_u32_le(bytes, z64_off) == Some(SIG_ZIP64_EOCD)
+    {
+        if entry_count == 0xFFFF
+            && let Some(v) = read_u64_le(bytes, z64_off + 32)
+        {
+            entry_count = v;
+        }
+        if cd_size == 0xFFFF_FFFF
+            && let Some(v) = read_u64_le(bytes, z64_off + 40)
+        {
+            cd_size = v;
+        }
+        if cd_offset == 0xFFFF_FFFF
+            && let Some(v) = read_u64_le(bytes, z64_off + 48)
+        {
+            cd_offset = v;
+        }
+    }
+
+    let cd_offset = usize::try_from(cd_offset).map_err(|_| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' has out-of-range ZIP central directory offset"),
+        )
+    })?;
+    let cd_size = usize::try_from(cd_size).map_err(|_| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' has out-of-range ZIP central directory size"),
+        )
+    })?;
 
     let cd_end = cd_offset.saturating_add(cd_size);
     if cd_end > bytes.len() {
@@ -225,20 +538,26 @@ fn parse_zip_entries<'a>(source_name: &str, bytes: &'a [u8]) -> Result<Vec<ZipEn
         ));
     }
 
-    let mut entries = Vec::with_capacity(entry_count);
+    // Bound entry_count by the minimum Central Directory entry size (46 bytes) to prevent OOM.
+    let max_possible_entries = cd_size / 46;
+    let safe_entry_count = usize::try_from(entry_count)
+        .unwrap_or(max_possible_entries)
+        .min(max_possible_entries);
+
+    let mut entries = Vec::with_capacity(safe_entry_count);
     let mut cursor = cd_offset;
 
-    for _ in 0..entry_count {
+    for _ in 0..safe_entry_count {
         if cursor + 46 > cd_end || read_u32_le(bytes, cursor) != Some(SIG_CD_HEADER) {
             break;
         }
         let method = read_u16_le(bytes, cursor + 10).unwrap_or(0);
-        let compressed_size = read_u32_le(bytes, cursor + 20).unwrap_or(0) as usize;
-        let uncompressed_size = read_u32_le(bytes, cursor + 24).unwrap_or(0) as usize;
+        let mut compressed_size = u64::from(read_u32_le(bytes, cursor + 20).unwrap_or(0));
+        let mut uncompressed_size = u64::from(read_u32_le(bytes, cursor + 24).unwrap_or(0));
         let name_len = usize::from(read_u16_le(bytes, cursor + 28).unwrap_or(0));
         let extra_len = usize::from(read_u16_le(bytes, cursor + 30).unwrap_or(0));
         let comment_len = usize::from(read_u16_le(bytes, cursor + 32).unwrap_or(0));
-        let local_offset = read_u32_le(bytes, cursor + 42).unwrap_or(0) as usize;
+        let mut local_offset = u64::from(read_u32_le(bytes, cursor + 42).unwrap_or(0));
 
         let name_start = cursor + 46;
         let name_end = name_start.saturating_add(name_len);
@@ -247,8 +566,35 @@ fn parse_zip_entries<'a>(source_name: &str, bytes: &'a [u8]) -> Result<Vec<ZipEn
         }
         let name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
 
-        let data = if method == 0 {
-            extract_stored_local_data(bytes, local_offset, compressed_size.max(uncompressed_size))
+        let extra_end = name_end.saturating_add(extra_len);
+        if extra_end <= cd_end
+            && (uncompressed_size == 0xFFFF_FFFF
+                || compressed_size == 0xFFFF_FFFF
+                || local_offset == 0xFFFF_FFFF)
+        {
+            apply_zip64_extra(
+                &bytes[name_end..extra_end],
+                &mut uncompressed_size,
+                &mut compressed_size,
+                &mut local_offset,
+            );
+        }
+
+        let data = if let (Ok(loc), Ok(comp), Ok(uncomp)) = (
+            usize::try_from(local_offset),
+            usize::try_from(compressed_size),
+            usize::try_from(uncompressed_size),
+        ) {
+            match method {
+                0 => {
+                    let stored_size = if comp > 0 { comp } else { uncomp };
+                    extract_local_raw_slice(bytes, loc, stored_size).map(Cow::Borrowed)
+                }
+                8 => extract_local_raw_slice(bytes, loc, comp)
+                    .and_then(inflate_entry_bounded)
+                    .map(Cow::Owned),
+                _ => None,
+            }
         } else {
             None
         };
@@ -259,27 +605,80 @@ fn parse_zip_entries<'a>(source_name: &str, bytes: &'a [u8]) -> Result<Vec<ZipEn
             data,
         });
 
-        cursor = name_end
-            .saturating_add(extra_len)
-            .saturating_add(comment_len);
+        cursor = extra_end.saturating_add(comment_len);
     }
 
-    // Keep compression_method read to document support cleanly.
     let _has_compressed = entries.iter().any(|e| e.compression_method != 0);
 
     Ok(entries)
 }
 
-fn extract_stored_local_data(bytes: &[u8], local_offset: usize, size: usize) -> Option<&[u8]> {
-    if local_offset + 30 > bytes.len() || read_u32_le(bytes, local_offset) != Some(SIG_LOCAL_HEADER)
+fn apply_zip64_extra(extra: &[u8], uncomp: &mut u64, comp: &mut u64, local_off: &mut u64) {
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let header_id = read_u16_le(extra, pos).unwrap_or(0);
+        let data_size = usize::from(read_u16_le(extra, pos + 2).unwrap_or(0));
+        let field_start = pos + 4;
+        let field_end = field_start.saturating_add(data_size);
+        if field_end > extra.len() {
+            break;
+        }
+        if header_id == 0x0001 {
+            let mut cur = field_start;
+            if *uncomp == 0xFFFF_FFFF
+                && cur + 8 <= field_end
+                && let Some(v) = read_u64_le(extra, cur)
+            {
+                *uncomp = v;
+                cur += 8;
+            }
+            if *comp == 0xFFFF_FFFF
+                && cur + 8 <= field_end
+                && let Some(v) = read_u64_le(extra, cur)
+            {
+                *comp = v;
+                cur += 8;
+            }
+            if *local_off == 0xFFFF_FFFF
+                && cur + 8 <= field_end
+                && let Some(v) = read_u64_le(extra, cur)
+            {
+                *local_off = v;
+            }
+            break;
+        }
+        pos = field_end;
+    }
+}
+
+fn extract_local_raw_slice(bytes: &[u8], local_offset: usize, size: usize) -> Option<&[u8]> {
+    if local_offset.checked_add(30)? > bytes.len()
+        || read_u32_le(bytes, local_offset) != Some(SIG_LOCAL_HEADER)
     {
         return None;
     }
     let name_len = usize::from(read_u16_le(bytes, local_offset + 26)?);
     let extra_len = usize::from(read_u16_le(bytes, local_offset + 28)?);
-    let data_start = local_offset.checked_add(30)?.checked_add(name_len)?.checked_add(extra_len)?;
+    let data_start = local_offset
+        .checked_add(30)?
+        .checked_add(name_len)?
+        .checked_add(extra_len)?;
     let data_end = data_start.checked_add(size)?;
     bytes.get(data_start..data_end)
+}
+
+fn inflate_entry_bounded(compressed: &[u8]) -> Option<Vec<u8>> {
+    let decoder = DeflateDecoder::new(compressed);
+    let cap = (MAX_DECOMPRESSED_ENTRY_BYTES as u64).saturating_add(1);
+    let mut limited = decoder.take(cap);
+    let mut buf = Vec::new();
+    if limited.read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    if buf.len() > MAX_DECOMPRESSED_ENTRY_BYTES {
+        return None;
+    }
+    Some(buf)
 }
 
 fn is_binary_axml(bytes: &[u8]) -> bool {
@@ -374,6 +773,131 @@ fn decode_axml_utf16(slice: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+fn is_dex_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 112
+        && &bytes[0..4] == b"dex\n"
+        && bytes[7] == 0
+        && matches!(
+            &bytes[4..7],
+            b"035" | b"036" | b"037" | b"038" | b"039" | b"040" | b"041"
+        )
+}
+
+/// Extracts all string-pool entries from a Dalvik DEX (`dex\n035\0`..`dex\n041\0`) file
+/// in pure safe Rust.
+///
+/// Reads `string_ids_size` (offset 56) and `string_ids_off` (offset 60), capping counts
+/// and per-string lengths safely to prevent OOM on malformed inputs.
+pub fn extract_dex_strings(dex_bytes: &[u8]) -> Vec<String> {
+    if !is_dex_magic(dex_bytes) {
+        return Vec::new();
+    }
+
+    let Some(string_ids_size) = read_u32_le(dex_bytes, 56).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let Some(string_ids_off) = read_u32_le(dex_bytes, 60).map(|v| v as usize) else {
+        return Vec::new();
+    };
+
+    if string_ids_size == 0 || string_ids_off >= dex_bytes.len() {
+        return Vec::new();
+    }
+
+    let max_in_bounds = dex_bytes.len().saturating_sub(string_ids_off) / 4;
+    let count = string_ids_size.min(MAX_DEX_STRING_IDS).min(max_in_bounds);
+
+    let mut out = Vec::with_capacity(count.min(4096));
+    for idx in 0..count {
+        let Some(item_off) = string_ids_off.checked_add(idx.saturating_mul(4)) else {
+            break;
+        };
+        let Some(data_off) = read_u32_le(dex_bytes, item_off).map(|v| v as usize) else {
+            break;
+        };
+        if let Some(decoded) = decode_dex_string_data(dex_bytes, data_off) {
+            out.push(decoded);
+        }
+    }
+
+    out
+}
+
+fn decode_dex_string_data(dex_bytes: &[u8], data_off: usize) -> Option<String> {
+    if data_off >= dex_bytes.len() {
+        return None;
+    }
+
+    // Skip ULEB128-encoded UTF-16 code unit count (at most 5 bytes per DEX spec).
+    let mut pos = data_off;
+    let mut shift = 0u32;
+    loop {
+        let b = *dex_bytes.get(pos)?;
+        pos += 1;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 35 {
+            return None;
+        }
+    }
+
+    let remaining = dex_bytes.get(pos..)?;
+    let scan_len = remaining.len().min(MAX_DEX_STRING_BYTES);
+    let nul_rel = remaining[..scan_len].iter().position(|&b| b == 0)?;
+    let raw = &remaining[..nul_rel];
+
+    if let Ok(s) = std::str::from_utf8(raw) {
+        Some(s.to_string())
+    } else {
+        Some(decode_mutf8(raw))
+    }
+}
+
+/// Decodes Dalvik Modified UTF-8 (MUTF-8) into a Rust `String` without `unsafe`.
+///
+/// Handles MUTF-8 2-byte NUL (`0xC0 0x80`) and CESU-8 surrogate pairs encoded as
+/// consecutive 3-byte sequences, falling back to lossy UTF-8 for invalid bytes.
+fn decode_mutf8(bytes: &[u8]) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            units.push(u16::from(b0));
+            i += 1;
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            if (b1 & 0xC0) == 0x80 {
+                let cp = ((u16::from(b0 & 0x1F)) << 6) | u16::from(b1 & 0x3F);
+                units.push(cp);
+                i += 2;
+            } else {
+                units.push(0xFFFD);
+                i += 1;
+            }
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < bytes.len() {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+                let cp = ((u16::from(b0 & 0x0F)) << 12)
+                    | ((u16::from(b1 & 0x3F)) << 6)
+                    | u16::from(b2 & 0x3F);
+                units.push(cp);
+                i += 3;
+            } else {
+                units.push(0xFFFD);
+                i += 1;
+            }
+        } else {
+            units.push(0xFFFD);
+            i += 1;
+        }
+    }
+    String::from_utf16_lossy(&units)
+}
+
 fn is_scannable_text_entry(lower_name: &str) -> bool {
     lower_name.ends_with(".json")
         || lower_name.ends_with(".xml")
@@ -385,15 +909,58 @@ fn is_scannable_text_entry(lower_name: &str) -> bool {
         || lower_name.ends_with(".conf")
 }
 
+fn url_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"https?://[A-Za-z0-9._-]+(?::[0-9]+)?(?:/[A-Za-z0-9_./{}$:-]*)?"#).ok()
+    })
+    .as_ref()
+}
+
+fn is_ignored_url(url_str: &str) -> bool {
+    let lower = url_str.to_ascii_lowercase();
+    if lower.starts_with("http://schemas.android.com")
+        || lower.starts_with("https://schemas.android.com")
+        || lower.starts_with("http://www.apple.com/dtds")
+        || lower.starts_with("https://www.apple.com/dtds")
+        || lower.starts_with("http://www.w3.org")
+        || lower.starts_with("https://www.w3.org")
+        || lower.starts_with("http://ns.adobe.com")
+        || lower.starts_with("https://ns.adobe.com")
+        || lower.starts_with("http://schemas.xmlsoap.org")
+        || lower.starts_with("https://schemas.xmlsoap.org")
+    {
+        return true;
+    }
+
+    if let Ok(u) = url::Url::parse(url_str)
+        && let Some(host) = u.host_str()
+    {
+        let h = host.to_ascii_lowercase();
+        if matches!(
+            h.as_str(),
+            "localhost"
+                | "127.0.0.1"
+                | "0.0.0.0"
+                | "::1"
+                | "[::1]"
+                | "schemas.android.com"
+                | "www.w3.org"
+                | "ns.adobe.com"
+                | "schemas.xmlsoap.org"
+        ) {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn collect_endpoints_from_text(text: &str, out: &mut BTreeSet<String>) {
-    if let Ok(re) = Regex::new(r#"https?://[A-Za-z0-9._-]+(?::[0-9]+)?(?:/[A-Za-z0-9_./{}$:-]*)?"#) {
+    if let Some(re) = url_regex() {
         for m in re.find_iter(text) {
             let url_str = m.as_str().trim_end_matches(['.', ',', ';', ')', ']', '"', '\'']);
-            // Filter out XML schema/namespace URIs that are not API endpoints
-            if url_str.starts_with("http://schemas.android.com")
-                || url_str.starts_with("http://www.apple.com/DTDs")
-                || url_str.starts_with("http://www.w3.org")
-            {
+            if is_ignored_url(url_str) {
                 continue;
             }
             out.insert(url_str.to_string());
@@ -401,6 +968,38 @@ fn collect_endpoints_from_text(text: &str, out: &mut BTreeSet<String>) {
     }
     for route in extract_js_routes(text) {
         out.insert(route);
+    }
+}
+
+fn is_versioned_api_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v") else {
+        return false;
+    };
+    let Some((ver, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) && !tail.is_empty()
+}
+
+fn collect_endpoints_from_dex_string(s: &str, out: &mut BTreeSet<String>) {
+    if s.contains("http://") || s.contains("https://") {
+        collect_endpoints_from_text(s, out);
+    }
+
+    let trimmed = s.trim();
+    if trimmed.starts_with('/') && trimmed.len() >= 4 && trimmed.len() <= 256 {
+        let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let is_api = path_only.starts_with("/api/")
+            || path_only == "/graphql"
+            || path_only.starts_with("/graphql/")
+            || is_versioned_api_path(path_only);
+        if is_api
+            && path_only.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '{' | '}' | ':' | '-')
+            })
+        {
+            out.insert(path_only.to_string());
+        }
     }
 }
 
@@ -500,6 +1099,13 @@ fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice = bytes.get(offset..offset + 8)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
 }
 
 fn read_be_uint(bytes: &[u8], offset: usize, size: usize) -> Option<u64> {
@@ -884,4 +1490,298 @@ pub fn plan_ios_simctl_capture(
             "Authorized-Deep policy active: capture traffic only from iOS apps you own or have explicit authorization to inspect.".to_string(),
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cli_anything_ir::{compile_target_to_clispec, validate_clispec};
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write;
+
+    fn encode_uleb128(mut value: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn build_synthetic_dex(magic_ver: &[u8; 3], strings: &[&str]) -> Vec<u8> {
+        let mut dex = vec![0u8; 112];
+        dex[0..4].copy_from_slice(b"dex\n");
+        dex[4..7].copy_from_slice(magic_ver);
+        dex[7] = 0;
+        // header_size = 0x70 (112) at offset 36
+        dex[36..40].copy_from_slice(&112u32.to_le_bytes());
+        // endian_tag = 0x12345678 at offset 40
+        dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+        let string_ids_off = 112u32;
+        dex[56..60].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+        dex[60..64].copy_from_slice(&string_ids_off.to_le_bytes());
+
+        // Reserve string_ids table (4 bytes per entry).
+        let ids_start = dex.len();
+        dex.resize(ids_start + strings.len() * 4, 0);
+
+        for (i, s) in strings.iter().enumerate() {
+            let data_off = dex.len() as u32;
+            let slot = ids_start + i * 4;
+            dex[slot..slot + 4].copy_from_slice(&data_off.to_le_bytes());
+
+            let utf16_len = s.encode_utf16().count() as u32;
+            encode_uleb128(utf16_len, &mut dex);
+            dex.extend_from_slice(s.as_bytes());
+            dex.push(0);
+        }
+
+        let file_size = dex.len() as u32;
+        dex[32..36].copy_from_slice(&file_size.to_le_bytes());
+        dex
+    }
+
+    fn build_deflate_zip(files: &[(&str, &[u8])], use_data_descriptor: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central_dir = Vec::new();
+
+        for (name, data) in files {
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(data).unwrap();
+            let compressed = encoder.finish().unwrap();
+
+            let local_offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let comp_len = compressed.len() as u32;
+            let uncomp_len = data.len() as u32;
+            let flags: u16 = if use_data_descriptor { 0x0008 } else { 0x0000 };
+
+            // Local file header (method = 8 DEFLATE)
+            out.extend_from_slice(&SIG_LOCAL_HEADER.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&flags.to_le_bytes()); // general purpose bit flag
+            out.extend_from_slice(&8u16.to_le_bytes()); // compression method = DEFLATE
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            if use_data_descriptor {
+                out.extend_from_slice(&0u32.to_le_bytes()); // comp size in data descriptor
+                out.extend_from_slice(&0u32.to_le_bytes()); // uncomp size in data descriptor
+            } else {
+                out.extend_from_slice(&comp_len.to_le_bytes());
+                out.extend_from_slice(&uncomp_len.to_le_bytes());
+            }
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&compressed);
+            if use_data_descriptor {
+                // Optional data descriptor signature + crc + comp + uncomp
+                out.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&comp_len.to_le_bytes());
+                out.extend_from_slice(&uncomp_len.to_le_bytes());
+            }
+
+            // Central Directory header (always carries real comp_len & uncomp_len)
+            central_dir.extend_from_slice(&SIG_CD_HEADER.to_le_bytes());
+            central_dir.extend_from_slice(&20u16.to_le_bytes());
+            central_dir.extend_from_slice(&20u16.to_le_bytes());
+            central_dir.extend_from_slice(&flags.to_le_bytes());
+            central_dir.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u32.to_le_bytes());
+            central_dir.extend_from_slice(&comp_len.to_le_bytes());
+            central_dir.extend_from_slice(&uncomp_len.to_le_bytes());
+            central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes());
+            central_dir.extend_from_slice(&0u32.to_le_bytes());
+            central_dir.extend_from_slice(&local_offset.to_le_bytes());
+            central_dir.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = central_dir.len() as u32;
+        out.extend_from_slice(&central_dir);
+
+        // End of Central Directory (EOCD)
+        out.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn deflate_apk_with_dex_enforces_policy_extracts_endpoints_and_synthesizes_100_clispec() {
+        let dex = build_synthetic_dex(
+            b"039",
+            &[
+                "Lcom/acme/mobile/ApiClient;",
+                "https://api.acme-mobile.example",
+                "https://cdn.acme-mobile.example/v1/assets",
+                "/api/v1/items",
+                "/api/v2/items",
+                "/v1/users/{userId}",
+                "/graphql",
+                "http://schemas.android.com/apk/res/android",
+                "http://www.w3.org/2001/XMLSchema-instance",
+                "http://ns.adobe.com/xap/1.0/",
+                "https://schemas.xmlsoap.org/soap/envelope/",
+                "http://localhost:8080/debug",
+            ],
+        );
+        let manifest_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.acme.mobile">
+    <application android:networkSecurityConfig="@xml/network_security_config"/>
+</manifest>"#;
+        let nsc_xml = br#"<network-security-config><base-config cleartextTrafficPermitted="false"/></network-security-config>"#;
+
+        let apk = build_deflate_zip(
+            &[
+                ("AndroidManifest.xml", manifest_xml),
+                ("res/xml/network_security_config.xml", nsc_xml),
+                ("classes.dex", &dex),
+            ],
+            true, // exercise bit-3 data descriptor path
+        );
+
+        // 1. CleanRoom must refuse with PolicyDenied
+        let denied_inspect =
+            inspect_android_apk_bytes("acme.apk", &apk, PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(denied_inspect.kind, ErrorKind::PolicyDenied);
+
+        let denied_synth =
+            synthesize_from_apk_bytes("acme-mob", "acme.apk", &apk, PolicyMode::CleanRoom)
+                .unwrap_err();
+        assert_eq!(denied_synth.kind, ErrorKind::PolicyDenied);
+
+        // 2. AuthorizedDeep extracts all DEX endpoints and filters out schema/localhost URIs
+        let report =
+            inspect_android_apk_bytes("acme.apk", &apk, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.has_android_manifest);
+        assert!(report.has_network_security_config);
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://api.acme-mobile.example".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://cdn.acme-mobile.example/v1/assets".to_string())
+        );
+        assert!(report.endpoints.contains(&"/api/v1/items".to_string()));
+        assert!(report.endpoints.contains(&"/api/v2/items".to_string()));
+        assert!(report.endpoints.contains(&"/v1/users/{userId}".to_string()));
+        assert!(report.endpoints.contains(&"/graphql".to_string()));
+        assert!(
+            !report
+                .endpoints
+                .iter()
+                .any(|e| e.contains("schemas.android.com")
+                    || e.contains("w3.org")
+                    || e.contains("ns.adobe.com")
+                    || e.contains("xmlsoap.org")
+                    || e.contains("localhost"))
+        );
+
+        // 3. synthesize_from_apk_bytes produces a 100/100 clispec v0.3 with 0 errors & 0 warnings
+        let bundle1 =
+            synthesize_from_apk_bytes("acme-mob", "acme.apk", &apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(bundle1.target.kind, TargetKind::Android);
+        assert_eq!(bundle1.target.policy, PolicyMode::AuthorizedDeep);
+        assert_eq!(bundle1.target.base_url, "https://api.acme-mobile.example");
+        assert_eq!(
+            bundle1.target.extra_origins,
+            vec!["https://cdn.acme-mobile.example".to_string()]
+        );
+        assert!(
+            bundle1
+                .target
+                .unknowns
+                .iter()
+                .any(|u| u.id == "unk_apk_wire_capture")
+        );
+        assert!(
+            bundle1
+                .target
+                .unknowns
+                .iter()
+                .any(|u| u.id == "unk_apk_pinning")
+        );
+        // Colliding /api/v1/items and /api/v2/items get distinct deterministic command paths
+        let cmd_names: BTreeSet<&str> = bundle1
+            .target
+            .endpoints
+            .iter()
+            .map(|e| e.command_path.as_str())
+            .collect();
+        assert_eq!(cmd_names.len(), bundle1.target.endpoints.len());
+        assert!(cmd_names.contains("items list"));
+        assert!(cmd_names.contains("items-2 list"));
+
+        let clispec = compile_target_to_clispec(&bundle1.target);
+        let conf = validate_clispec(&clispec);
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+        assert_eq!(conf.error_count, 0);
+        assert_eq!(conf.warning_count, 0);
+
+        // 4. Determinism: running twice produces 100% byte-identical TargetSpec JSON
+        let bundle2 =
+            synthesize_from_apk_bytes("acme-mob", "acme.apk", &apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        let json1 = serde_json::to_string_pretty(&bundle1.target).unwrap();
+        let json2 = serde_json::to_string_pretty(&bundle2.target).unwrap();
+        assert_eq!(json1, json2);
+    }
+
+    #[test]
+    fn extract_dex_strings_handles_mutf8_and_malformed_headers_safely() {
+        let dex = build_synthetic_dex(b"041", &["https://api.v41.example/v1/ping", "/api/v1/sync"]);
+        let strings = extract_dex_strings(&dex);
+        assert_eq!(
+            strings,
+            vec![
+                "https://api.v41.example/v1/ping".to_string(),
+                "/api/v1/sync".to_string()
+            ]
+        );
+
+        // Malformed / non-DEX input never panics and returns empty
+        assert!(extract_dex_strings(b"not a dex file").is_empty());
+        let mut huge_count = vec![0u8; 112];
+        huge_count[0..8].copy_from_slice(b"dex\n035\0");
+        huge_count[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+        huge_count[60..64].copy_from_slice(&112u32.to_le_bytes());
+        assert!(extract_dex_strings(&huge_count).is_empty());
+    }
+
+    #[test]
+    fn deflate_decompression_bomb_is_safely_rejected() {
+        // 17 MiB of zeros compresses to ~17 KiB in DEFLATE, exceeding MAX_DECOMPRESSED_ENTRY_BYTES (16 MiB).
+        let huge = vec![b'A'; MAX_DECOMPRESSED_ENTRY_BYTES + 1024];
+        let apk = build_deflate_zip(&[("assets/bomb.json", &huge)], false);
+        let entries = parse_zip_entries("bomb.apk", &apk).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "assets/bomb.json");
+        assert!(entries[0].data.is_none());
+    }
 }

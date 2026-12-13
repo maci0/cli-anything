@@ -25,9 +25,9 @@ pub use ipc_pipes::{
 };
 pub use js_ast::{JsEndpointCandidate, extract_js_ast_endpoints};
 pub use mobile::{
-    AndroidApkReport, DeviceCapturePlan, IosBundleReport, inspect_android_apk_bytes,
-    inspect_ios_ipa_bytes, parse_bplist00_strings, plan_adb_debug_capture,
-    plan_ios_simctl_capture,
+    AndroidApkReport, DeviceCapturePlan, IosBundleReport, extract_dex_strings,
+    inspect_android_apk_bytes, inspect_ios_ipa_bytes, parse_bplist00_strings,
+    plan_adb_debug_capture, plan_ios_simctl_capture, synthesize_from_apk_bytes,
 };
 pub use taint::{TaintEdge, analyze_dataflow_taint};
 
@@ -779,7 +779,7 @@ fn is_dynamic_id_segment(seg: &str) -> bool {
     seg.len() == 36 && seg.chars().filter(|&c| c == '-').count() == 4
 }
 
-fn derive_command_path(method: &str, path_template: &str) -> String {
+pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
     let segs: Vec<&str> = path_template
         .split('/')
         .filter(|s| !s.is_empty() && !s.starts_with('{'))
@@ -800,7 +800,7 @@ fn derive_command_path(method: &str, path_template: &str) -> String {
     format!("{resource} {verb}")
 }
 
-fn describe_verb(cmd: &str) -> &'static str {
+pub(crate) fn describe_verb(cmd: &str) -> &'static str {
     if cmd.ends_with(" list") {
         "List resources from"
     } else if cmd.ends_with(" get") {

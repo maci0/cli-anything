@@ -9,6 +9,7 @@ rust-version.workspace = true
 cli-anything-evidence.workspace = true
 cli-anything-ir.workspace = true
 cli-anything-wire.workspace = true
+flate2.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
 oxc_parser.workspace = true

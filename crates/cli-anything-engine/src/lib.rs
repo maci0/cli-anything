@@ -1161,4 +1161,181 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
     }
+
+    fn encode_rfc1951_deflate_stored(data: &[u8]) -> Vec<u8> {
+        // Genuine RFC 1951 DEFLATE stream (method 8) using non-compressed blocks (BTYPE=00),
+        // decompressed through flate2::read::DeflateDecoder.
+        let mut out = Vec::new();
+        if data.is_empty() {
+            out.push(0x01); // BFINAL=1, BTYPE=00
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(!0u16).to_le_bytes());
+            return out;
+        }
+        let chunks: Vec<&[u8]> = data.chunks(u16::MAX as usize).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            out.push(u8::from(is_last)); // BFINAL=is_last, BTYPE=00
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    fn build_engine_test_dex(strings: &[&str]) -> Vec<u8> {
+        let mut dex = vec![0u8; 112];
+        dex[0..8].copy_from_slice(b"dex\n039\0");
+        dex[36..40].copy_from_slice(&112u32.to_le_bytes());
+        dex[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        dex[56..60].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+        dex[60..64].copy_from_slice(&112u32.to_le_bytes());
+        let ids_start = dex.len();
+        dex.resize(ids_start + strings.len() * 4, 0);
+        for (i, s) in strings.iter().enumerate() {
+            let data_off = dex.len() as u32;
+            let slot = ids_start + i * 4;
+            dex[slot..slot + 4].copy_from_slice(&data_off.to_le_bytes());
+            let mut val = s.encode_utf16().count() as u32;
+            loop {
+                let mut byte = (val & 0x7f) as u8;
+                val >>= 7;
+                if val != 0 {
+                    byte |= 0x80;
+                }
+                dex.push(byte);
+                if val == 0 {
+                    break;
+                }
+            }
+            dex.extend_from_slice(s.as_bytes());
+            dex.push(0);
+        }
+        let file_size = dex.len() as u32;
+        dex[32..36].copy_from_slice(&file_size.to_le_bytes());
+        dex
+    }
+
+    fn build_engine_test_deflate_apk(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in files {
+            let compressed = encode_rfc1951_deflate_stored(data);
+            let local_off = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let comp_len = compressed.len() as u32;
+            let uncomp_len = data.len() as u32;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&comp_len.to_le_bytes());
+            out.extend_from_slice(&uncomp_len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&compressed);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&comp_len.to_le_bytes());
+            cd.extend_from_slice(&uncomp_len.to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn synthesize_and_generate_deflate_dex_apk_end_to_end() {
+        let dir = temp_ws("apk_e2e");
+        let apk_path = dir.join("acme-mobile.apk");
+        let dex = build_engine_test_dex(&[
+            "https://api.acme-mobile.example",
+            "/api/v1/orders",
+            "/api/v1/orders/{orderId}",
+            "/graphql",
+            "http://schemas.android.com/apk/res/android",
+        ]);
+        let apk = build_engine_test_deflate_apk(&[
+            ("AndroidManifest.xml", b"<manifest package=\"com.acme.mobile\"/>"),
+            (
+                "res/xml/network_security_config.xml",
+                b"<network-security-config><base-config/></network-security-config>",
+            ),
+            ("classes.dex", &dex),
+        ]);
+        fs::write(&apk_path, &apk).unwrap();
+
+        let ws = dir.join("ws");
+
+        // CleanRoom must refuse .apk synthesis
+        let denied =
+            synthesize_workspace(&apk_path, "acme-mobile", &ws, PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(denied.kind, ErrorKind::PolicyDenied);
+
+        // AuthorizedDeep synthesizes full workspace
+        let res =
+            synthesize_workspace(&apk_path, "acme-mobile", &ws, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(res.cli_name, "acme-mobile");
+        assert_eq!(res.endpoints, 3);
+        assert_eq!(res.cassettes_written, 0);
+        assert_eq!(res.clispec_score, 100);
+        assert!(res.unknowns >= 1);
+
+        for rel in [
+            "cli-anything.toml",
+            "specs/target-ir.json",
+            "specs/clispec.v0.3.json",
+            "evidence/ledger.jsonl",
+            "obligations.toml",
+            "cassettes/cases.json",
+        ] {
+            assert!(ws.join(rel).is_file(), "expected {rel} to exist");
+        }
+
+        let clispec_path = ws.join("specs/clispec.v0.3.json");
+        let conf = score_clispec_file(&clispec_path).unwrap();
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+        assert_eq!(conf.error_count, 0);
+        assert_eq!(conf.warning_count, 0);
+
+        // Generate CLI + SKILL.md and confirm SKILL.md passes lint_skill
+        let artifacts = generate_for_workspace(&ws).unwrap();
+        assert!(artifacts.skill_path.is_file());
+        let lint = lint_skill_file(&artifacts.skill_path, Some(&clispec_path), None, None).unwrap();
+        assert!(lint.passed, "SKILL.md lint findings: {:#?}", lint.findings);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
