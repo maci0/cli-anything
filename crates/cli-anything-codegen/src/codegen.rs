@@ -479,6 +479,79 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         .collect::<Vec<_>>()
         .join(", ");
 
+    let mut redact_auth_headers: Vec<String> = Vec::new();
+    let mut redact_auth_query_params: Vec<String> = Vec::new();
+    let mut oauth_authorize_url = String::new();
+    let mut oauth_token_url = String::new();
+    let mut oauth_scopes: Vec<String> = Vec::new();
+    let mut auth_refresh_url = String::new();
+    match &target.auth {
+        AuthFlow::ApiKey {
+            placement: ParamLocation::Header,
+            name,
+            ..
+        } => {
+            redact_auth_headers.push(name.clone());
+        }
+        AuthFlow::ApiKey {
+            placement: ParamLocation::Query,
+            name,
+            ..
+        } => {
+            redact_auth_query_params.push(name.clone());
+        }
+        AuthFlow::BrowserSession {
+            csrf_header: Some(csrf),
+            ..
+        } => {
+            redact_auth_headers.push(csrf.clone());
+        }
+        AuthFlow::BearerToken {
+            refresh_url: Some(refresh),
+            ..
+        } => {
+            auth_refresh_url = refresh.clone();
+        }
+        AuthFlow::OAuth2Pkce {
+            authorize_url,
+            token_url,
+            scopes,
+        } => {
+            oauth_authorize_url = authorize_url.clone();
+            oauth_token_url = token_url.clone();
+            oauth_scopes = scopes.clone();
+        }
+        AuthFlow::OAuth2DeviceCode {
+            device_code_url,
+            token_url,
+            scopes,
+        } => {
+            oauth_authorize_url = device_code_url.clone();
+            oauth_token_url = token_url.clone();
+            oauth_scopes = scopes.clone();
+        }
+        _ => {}
+    }
+
+    let redact_headers_slice = redact_auth_headers
+        .iter()
+        .map(|s| rust_str_lit(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let redact_query_slice = redact_auth_query_params
+        .iter()
+        .map(|s| rust_str_lit(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let oauth_authorize_url_lit = rust_str_lit(&oauth_authorize_url);
+    let oauth_token_url_lit = rust_str_lit(&oauth_token_url);
+    let oauth_scopes_slice = oauth_scopes
+        .iter()
+        .map(|s| rust_str_lit(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let auth_refresh_url_lit = rust_str_lit(&auth_refresh_url);
+
     let cli_name_lit = rust_str_lit(cli_name);
     let version_lit = rust_str_lit(version);
     let desc_lit = rust_str_lit(&target.description);
@@ -508,6 +581,18 @@ const TEST_CLOCK_ENV: &str = {test_clock_env_lit};
 const TEST_RNG_SEED_ENV: &str = {test_rng_seed_env_lit};
 #[allow(dead_code)]
 const PRIMARY_AUTH_ENV: &str = {primary_auth_env_lit};
+#[allow(dead_code)]
+const REDACT_AUTH_HEADERS: &[&str] = &[{redact_headers_slice}];
+#[allow(dead_code)]
+const REDACT_AUTH_QUERY_PARAMS: &[&str] = &[{redact_query_slice}];
+#[allow(dead_code)]
+const OAUTH_AUTHORIZE_URL: &str = {oauth_authorize_url_lit};
+#[allow(dead_code)]
+const OAUTH_TOKEN_URL: &str = {oauth_token_url_lit};
+#[allow(dead_code)]
+const OAUTH_SCOPES: &[&str] = &[{oauth_scopes_slice}];
+#[allow(dead_code)]
+const AUTH_REFRESH_URL: &str = {auth_refresh_url_lit};
 const COMPLETION_COMMANDS: &[&str] = &[{completion_slice}];
 const EMBEDDED_CLISPEC: &str = {raw_spec_lit};
 
@@ -700,6 +785,35 @@ fn handle_doctor(global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime:
 }}
 
 #[allow(dead_code)]
+fn auth_login_hint(auth_kind: &str) -> String {{
+    let sample = if auth_kind == "basic_auth" {{
+        "user:pass"
+    }} else {{
+        "$TOKEN"
+    }};
+    let mut hint = format!(
+        "Run `printf '%s' \"{{sample}}\" | {{CLI_NAME}} auth login --token-stdin` or set {{PRIMARY_AUTH_ENV}}"
+    );
+    let mut meta: Vec<String> = Vec::new();
+    if !OAUTH_AUTHORIZE_URL.is_empty() {{
+        meta.push(format!("authorize_url={{OAUTH_AUTHORIZE_URL}}"));
+    }}
+    if !OAUTH_TOKEN_URL.is_empty() {{
+        meta.push(format!("token_url={{OAUTH_TOKEN_URL}}"));
+    }}
+    if !OAUTH_SCOPES.is_empty() {{
+        meta.push(format!("scopes={{}}", OAUTH_SCOPES.join(" ")));
+    }}
+    if !AUTH_REFRESH_URL.is_empty() {{
+        meta.push(format!("refresh_url={{AUTH_REFRESH_URL}}"));
+    }}
+    if !meta.is_empty() {{
+        hint.push_str(&format!(" ({{}})", meta.join(", ")));
+    }}
+    hint
+}}
+
+#[allow(dead_code)]
 fn handle_auth_status(profile: Option<&str>) -> Result<runtime::CommandOutput, runtime::CliError> {{
     let (auth_kind, env_ok) = check_auth_env_state();
     let (active_profile, _) = runtime::auth_store_list(CLI_NAME);
@@ -715,12 +829,24 @@ fn handle_auth_status(profile: Option<&str>) -> Result<runtime::CommandOutput, r
     }} else {{
         "none"
     }};
-    Ok(runtime::CommandOutput::Data(json!({{
-        "authenticated": authenticated,
-        "profile": target_profile,
-        "auth_kind": auth_kind,
-        "source": source,
-    }})))
+    let mut payload = serde_json::Map::new();
+    payload.insert("authenticated".to_string(), json!(authenticated));
+    payload.insert("profile".to_string(), json!(target_profile));
+    payload.insert("auth_kind".to_string(), json!(auth_kind));
+    payload.insert("source".to_string(), json!(source));
+    if !OAUTH_AUTHORIZE_URL.is_empty() {{
+        payload.insert("authorize_url".to_string(), json!(OAUTH_AUTHORIZE_URL));
+    }}
+    if !OAUTH_TOKEN_URL.is_empty() {{
+        payload.insert("token_url".to_string(), json!(OAUTH_TOKEN_URL));
+    }}
+    if !OAUTH_SCOPES.is_empty() {{
+        payload.insert("scopes".to_string(), json!(OAUTH_SCOPES));
+    }}
+    if !AUTH_REFRESH_URL.is_empty() {{
+        payload.insert("refresh_url".to_string(), json!(AUTH_REFRESH_URL));
+    }}
+    Ok(runtime::CommandOutput::Data(Value::Object(payload)))
 }}
 
 #[allow(dead_code)]
@@ -737,9 +863,7 @@ fn handle_auth_login(token_stdin: bool, profile: &str) -> Result<runtime::Comman
                 runtime::ErrorKind::Usage,
                 "no token received on stdin",
             )
-            .with_hint(format!(
-                "Pipe token via stdin: printf '%s' \"$TOKEN\" | {{CLI_NAME}} auth login --token-stdin"
-            )));
+            .with_hint(auth_login_hint(auth_kind)));
         }}
         trimmed
     }} else if !PRIMARY_AUTH_ENV.is_empty()
@@ -752,9 +876,7 @@ fn handle_auth_login(token_stdin: bool, profile: &str) -> Result<runtime::Comman
             runtime::ErrorKind::Usage,
             "credentials must be supplied via --token-stdin or environment variable (never argv)",
         )
-        .with_hint(format!(
-            "Run `printf '%s' \"$TOKEN\" | {{CLI_NAME}} auth login --token-stdin` or set {{PRIMARY_AUTH_ENV}}"
-        )));
+        .with_hint(auth_login_hint(auth_kind)));
     }};
 
     runtime::auth_store_save(CLI_NAME, profile, &token, auth_kind)?;
@@ -1388,6 +1510,31 @@ mod runtime {
         out
     }
 
+    pub fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+            let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
     pub fn confirm_destructive(cmd: &str, yes: bool, no_input: bool) -> Result<(), CliError> {
         if yes {
             return Ok(());
@@ -1440,11 +1587,19 @@ mod runtime {
             .iter()
             .map(|(k, v)| {
                 let lower = k.to_ascii_lowercase();
-                let value = if SENSITIVE.contains(&lower.as_str()) {
+                let is_sensitive = SENSITIVE.contains(&lower.as_str())
+                    || super::REDACT_AUTH_HEADERS
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(k));
+                let value = if is_sensitive {
                     if (lower == "authorization" || lower == "proxy-authorization")
-                        && let Some((scheme, _)) = v.split_once(' ')
+                        && let Some((scheme, _)) = v.trim().split_once(' ')
                     {
-                        format!("{scheme} <REDACTED>")
+                        if scheme.eq_ignore_ascii_case("basic") {
+                            "Basic <REDACTED>".to_string()
+                        } else {
+                            format!("{scheme} <REDACTED>")
+                        }
                     } else {
                         "<REDACTED>".to_string()
                     }
@@ -1454,6 +1609,33 @@ mod runtime {
                 json!({"name": k, "value": value})
             })
             .collect()
+    }
+
+    pub fn redact_query_url(url: &str) -> String {
+        if super::REDACT_AUTH_QUERY_PARAMS.is_empty() {
+            return url.to_string();
+        }
+        let Some((base, query)) = url.split_once('?') else {
+            return url.to_string();
+        };
+        let redacted_pairs: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if let Some((k, _)) = pair.split_once('=') {
+                    let is_secret = super::REDACT_AUTH_QUERY_PARAMS.iter().any(|p| {
+                        p.eq_ignore_ascii_case(k) || percent_encode(p).eq_ignore_ascii_case(k)
+                    });
+                    if is_secret {
+                        format!("{k}=<REDACTED>")
+                    } else {
+                        pair.to_string()
+                    }
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect();
+        format!("{base}?{}", redacted_pairs.join("&"))
     }
 
     pub struct WireRequestSpec {
@@ -1472,11 +1654,11 @@ mod runtime {
     }
 
     pub fn build_dry_run_preview(req: &WireRequestSpec) -> Value {
-        let full_url = format!(
+        let full_url = redact_query_url(&format!(
             "{}{}",
             req.base_url.trim_end_matches('/'),
             req.path_and_query
-        );
+        ));
         json!({
             "dry_run": true,
             "command": req.command,
@@ -3085,7 +3267,9 @@ fn emit_endpoint_struct_and_handler(
 fn primary_auth_env_var(auth: &AuthFlow, env_prefix: &str) -> String {
     match auth {
         AuthFlow::None => String::new(),
-        AuthFlow::BearerToken { env_var, .. } | AuthFlow::ApiKey { env_var, .. } => env_var.clone(),
+        AuthFlow::BearerToken { env_var, .. }
+        | AuthFlow::BasicAuth { env_var }
+        | AuthFlow::ApiKey { env_var, .. } => env_var.clone(),
         AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => {
             format!("{env_prefix}_TOKEN")
         }
@@ -3102,6 +3286,10 @@ fn render_auth_check_fn(auth: &AuthFlow, env_prefix: &str) -> String {
         }
         AuthFlow::BearerToken { env_var, .. } => format!(
             "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"bearer_token\", ok)\n}}\n",
+            rust_str_lit(env_var)
+        ),
+        AuthFlow::BasicAuth { env_var } => format!(
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"basic_auth\", ok)\n}}\n",
             rust_str_lit(env_var)
         ),
         AuthFlow::ApiKey { env_var, .. } => format!(
@@ -3147,6 +3335,10 @@ fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
         AuthFlow::None | AuthFlow::MutualTls { .. } | AuthFlow::HmacSigning { .. } => String::new(),
         AuthFlow::BearerToken { env_var, .. } => format!(
             "    let tok = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(tok) = tok {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{tok}}\")));\n    }}\n",
+            rust_str_lit(env_var)
+        ),
+        AuthFlow::BasicAuth { env_var } => format!(
+            "    let creds = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(creds) = creds {{\n        let encoded = runtime::base64_encode(creds.as_bytes());\n        headers.push((\"Authorization\".to_string(), format!(\"Basic {{encoded}}\")));\n    }}\n",
             rust_str_lit(env_var)
         ),
         AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => format!(
@@ -3740,5 +3932,315 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }
+
+    fn build_auth_test_target(cli_name: &str, auth: AuthFlow) -> TargetSpec {
+        TargetSpec {
+            schema_version: 1,
+            cli_name: cli_name.to_string(),
+            version: "0.1.0".to_string(),
+            description: "Auth regression test CLI".to_string(),
+            kind: TargetKind::Spec,
+            policy: PolicyMode::CleanRoom,
+            base_url: "https://api.example.com".to_string(),
+            extra_origins: Vec::new(),
+            auth,
+            endpoints: vec![EndpointSpec {
+                command_path: "items create".to_string(),
+                description: "Create an item".to_string(),
+                method: "POST".to_string(),
+                path_template: "/v1/items".to_string(),
+                effects: Effects::Idempotent,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                destructive: false,
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params: Vec::new(),
+                output_fields: Vec::new(),
+                media_type: None,
+                evidence_ids: Vec::new(),
+            }],
+            unknowns: Vec::new(),
+        }
+    }
+
+    fn build_and_clippy_generated_cli(
+        target: &TargetSpec,
+        tag: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::process::Command;
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "cli_anything_auth_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let artifacts = crate::generate_workspace_artifacts(target, &out_dir)
+            .expect("generate_workspace_artifacts failed");
+        let shared_target = std::env::temp_dir().join("cli_anything_codegen_e2e_target");
+
+        let clippy = Command::new("cargo")
+            .args(["clippy", "--all-targets", "--", "-D", "warnings"])
+            .current_dir(&artifacts.cli_dir)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .output()
+            .expect("failed to invoke cargo clippy");
+        assert!(
+            clippy.status.success(),
+            "generated crate '{tag}' failed clippy:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&clippy.stdout),
+            String::from_utf8_lossy(&clippy.stderr)
+        );
+
+        let build = Command::new("cargo")
+            .args(["build"])
+            .current_dir(&artifacts.cli_dir)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .output()
+            .expect("failed to invoke cargo build");
+        assert!(
+            build.status.success(),
+            "generated crate '{tag}' failed build:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let bin = shared_target
+            .join("debug")
+            .join(sanitize_crate_name(&target.cli_name));
+        (out_dir, bin)
+    }
+
+    #[test]
+    fn query_api_key_dry_run_redacts_secret_in_url() {
+        use std::process::Command;
+
+        let target = build_auth_test_target(
+            "query-key-cli",
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Query,
+                name: "api_key".to_string(),
+                env_var: "QUERY_KEY_CLI_API_KEY".to_string(),
+            },
+        );
+        let (out_dir, bin) = build_and_clippy_generated_cli(&target, "query_api_key");
+
+        let secret = "super_secret_query_token_987654";
+        let out = Command::new(&bin)
+            .args(["items", "create", "--dry-run", "-o", "json"])
+            .env("QUERY_KEY_CLI_API_KEY", secret)
+            .output()
+            .expect("failed to execute --dry-run");
+        assert!(
+            out.status.success(),
+            "dry-run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(secret),
+            "query API key leaked in --dry-run output:\n{stdout}"
+        );
+        let val: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("dry-run must emit valid JSON");
+        let url = val["url"].as_str().expect("dry-run url must be a string");
+        assert!(
+            url.contains("api_key=<REDACTED>"),
+            "expected api_key=<REDACTED> in url, got: {url}"
+        );
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn custom_header_api_key_dry_run_redacts_secret() {
+        use std::process::Command;
+
+        let target = build_auth_test_target(
+            "custom-hdr-cli",
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Header,
+                name: "X-Custom-Api-Secret".to_string(),
+                env_var: "CUSTOM_HDR_CLI_API_KEY".to_string(),
+            },
+        );
+        let (out_dir, bin) = build_and_clippy_generated_cli(&target, "custom_hdr_key");
+
+        let secret = "custom_header_secret_xyz_42";
+        let out = Command::new(&bin)
+            .args(["items", "create", "--dry-run", "-o", "json"])
+            .env("CUSTOM_HDR_CLI_API_KEY", secret)
+            .output()
+            .expect("failed to execute --dry-run");
+        assert!(
+            out.status.success(),
+            "dry-run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains(secret),
+            "custom header API key leaked in --dry-run output:\n{stdout}"
+        );
+        let val: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("dry-run must emit valid JSON");
+        let headers = val["headers"]
+            .as_array()
+            .expect("dry-run headers must be an array");
+        let found = headers.iter().find(|h| h["name"] == "X-Custom-Api-Secret");
+        assert_eq!(
+            found.and_then(|h| h["value"].as_str()),
+            Some("<REDACTED>"),
+            "expected X-Custom-Api-Secret to be redacted, got: {headers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn basic_auth_compiles_cleanly_encodes_on_wire_and_redacts_in_dry_run() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::process::Command;
+
+        let auth = AuthFlow::BasicAuth {
+            env_var: "BASIC_AUTH_CLI_BASIC_AUTH".to_string(),
+        };
+        let serialized = serde_json::to_value(&auth).expect("serialize BasicAuth");
+        assert_eq!(serialized["kind"], "basic_auth");
+        assert_eq!(serialized["env_var"], "BASIC_AUTH_CLI_BASIC_AUTH");
+
+        let target = build_auth_test_target("basic-auth-cli", auth);
+        let (out_dir, bin) = build_and_clippy_generated_cli(&target, "basic_auth");
+
+        // 1. Verify --dry-run redacts Authorization as `Basic <REDACTED>` with zero secret leak.
+        let dry_out = Command::new(&bin)
+            .args(["items", "create", "--dry-run", "-o", "json"])
+            .env("BASIC_AUTH_CLI_BASIC_AUTH", "user:pass")
+            .output()
+            .expect("failed to execute --dry-run");
+        assert!(
+            dry_out.status.success(),
+            "dry-run failed: {}",
+            String::from_utf8_lossy(&dry_out.stderr)
+        );
+        let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+        assert!(
+            !dry_stdout.contains("user:pass") && !dry_stdout.contains("dXNlcjpwYXNz"),
+            "basic auth credentials leaked in --dry-run:\n{dry_stdout}"
+        );
+        let dry_val: serde_json::Value =
+            serde_json::from_slice(&dry_out.stdout).expect("dry-run must emit valid JSON");
+        let headers = dry_val["headers"]
+            .as_array()
+            .expect("dry-run headers must be an array");
+        let auth_hdr = headers
+            .iter()
+            .find(|h| h["name"] == "Authorization")
+            .and_then(|h| h["value"].as_str());
+        assert_eq!(
+            auth_hdr,
+            Some("Basic <REDACTED>"),
+            "expected Authorization: Basic <REDACTED>, got: {headers:?}"
+        );
+
+        // 2. Verify live wire request sends `Authorization: Basic dXNlcjpwYXNz`.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local mock server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).expect("read request");
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            stream.write_all(resp.as_bytes()).expect("write response");
+            req_text
+        });
+
+        let live_out = Command::new(&bin)
+            .args(["items", "create", "-o", "json"])
+            .env("BASIC_AUTH_CLI_BASE_URL", format!("http://{addr}"))
+            .env("BASIC_AUTH_CLI_BASIC_AUTH", "user:pass")
+            .output()
+            .expect("failed to execute live request");
+        assert!(
+            live_out.status.success(),
+            "live request failed: {}",
+            String::from_utf8_lossy(&live_out.stderr)
+        );
+        let wire_req = server.join().expect("join mock server");
+        assert!(
+            wire_req.contains("Authorization: Basic dXNlcjpwYXNz\r\n"),
+            "expected base64 Basic auth header on wire, got:\n{wire_req}"
+        );
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn oauth2_pkce_embeds_endpoints_and_scopes_in_auth_status_and_login_hint() {
+        use std::process::Command;
+
+        let target = build_auth_test_target(
+            "oauth-pkce-cli",
+            AuthFlow::OAuth2Pkce {
+                authorize_url: "https://auth.example.com/oauth/authorize".to_string(),
+                token_url: "https://auth.example.com/oauth/token".to_string(),
+                scopes: vec!["read:items".to_string(), "write:items".to_string()],
+            },
+        );
+        let (out_dir, bin) = build_and_clippy_generated_cli(&target, "oauth2_pkce");
+
+        let xdg_dir = out_dir.join("xdg");
+        let status_out = Command::new(&bin)
+            .args(["auth", "status", "-o", "json"])
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .env_remove("OAUTH_PKCE_CLI_TOKEN")
+            .output()
+            .expect("failed to run auth status");
+        assert!(
+            status_out.status.success(),
+            "auth status failed: {}",
+            String::from_utf8_lossy(&status_out.stderr)
+        );
+        let status_val: serde_json::Value =
+            serde_json::from_slice(&status_out.stdout).expect("auth status JSON");
+        assert_eq!(status_val["auth_kind"], "oauth2_pkce");
+        assert_eq!(
+            status_val["authorize_url"],
+            "https://auth.example.com/oauth/authorize"
+        );
+        assert_eq!(
+            status_val["token_url"],
+            "https://auth.example.com/oauth/token"
+        );
+        assert_eq!(
+            status_val["scopes"],
+            serde_json::json!(["read:items", "write:items"])
+        );
+
+        // Also verify `auth login` remediation hint includes the OAuth2 metadata.
+        let login_out = Command::new(&bin)
+            .args(["auth", "login", "-o", "json"])
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .env_remove("OAUTH_PKCE_CLI_TOKEN")
+            .output()
+            .expect("failed to run auth login");
+        assert!(!login_out.status.success());
+        let login_err: serde_json::Value =
+            serde_json::from_slice(&login_out.stderr).expect("auth login error JSON");
+        let hint = login_err["error"]["hint"]
+            .as_str()
+            .expect("auth login error hint must be present");
+        assert!(
+            hint.contains("https://auth.example.com/oauth/authorize")
+                && hint.contains("https://auth.example.com/oauth/token")
+                && hint.contains("read:items write:items"),
+            "expected OAuth2 endpoints and scopes in auth login hint, got: {hint}"
+        );
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
 }
+
 

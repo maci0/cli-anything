@@ -330,6 +330,7 @@ fn auth_kind_str(auth: &AuthFlow) -> &'static str {
         AuthFlow::None => "none",
         AuthFlow::ApiKey { .. } => "api_key",
         AuthFlow::BearerToken { .. } => "bearer_token",
+        AuthFlow::BasicAuth { .. } => "basic_auth",
         AuthFlow::OAuth2Pkce { .. } => "oauth2_pkce",
         AuthFlow::OAuth2DeviceCode { .. } => "oauth2_device_code",
         AuthFlow::BrowserSession { .. } => "browser_session",

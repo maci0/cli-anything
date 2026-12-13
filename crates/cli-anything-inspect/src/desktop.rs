@@ -66,8 +66,8 @@ const MAX_MACOS_ZIP_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MACOS_ZIP_ASAR_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum decompressed size for a top-level Mach-O executable inside a macOS `.app.zip` (64 MiB).
 const MAX_MACOS_ZIP_BINARY_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum byte slice scanned in a native ELF/PE/Mach-O binary (128 MiB).
-const MAX_NATIVE_BINARY_SCAN_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum byte slice scanned in a native ELF/PE/Mach-O binary (512 MiB).
+const MAX_NATIVE_BINARY_SCAN_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of endpoints returned from a single native binary inspection.
 const MAX_NATIVE_BINARY_ENDPOINTS: usize = 256;
 
@@ -266,17 +266,118 @@ fn is_valid_ipc_channel(ch: &str) -> bool {
 }
 
 fn is_valid_http_host(host: &str) -> bool {
-    host.contains('.')
-        && !host.starts_with('.')
-        && !host.ends_with('.')
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
+    if host.is_empty()
+        || host.len() > 253
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+    {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let valid_labels = labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    });
+    if !valid_labels {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let tld = labels[labels.len() - 1].to_ascii_lowercase();
+    let valid_tld_syntax = (tld.len() >= 2
+        && tld.len() <= 24
+        && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (tld.starts_with("xn--") && tld.len() >= 6);
+    valid_tld_syntax && !is_malformed_pseudo_tld(&tld)
+}
+
+fn is_malformed_pseudo_tld(tld: &str) -> bool {
+    if matches!(
+        tld,
+        "css"
+            | "hortcut"
+            | "icon"
+            | "language"
+            | "style"
+            | "years"
+            | "deverror"
+            | "tld"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "ico"
+            | "html"
+            | "htm"
+            | "xml"
+            | "json"
+            | "txt"
+            | "js"
+            | "ts"
+            | "kt"
+            | "java"
+            | "class"
+            | "dex"
+            | "apk"
+            | "zip"
+            | "pdf"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "tgz"
+            | "dmg"
+            | "proto"
+            | "go"
+            | "rs"
+            | "placeholder"
+            | "local"
+            | "internal"
+            | "invalid"
+    ) {
+        return true;
+    }
+    if tld.starts_with("sock") || tld.starts_with("exe") || (tld.len() > 3 && tld.starts_with("dev"))
+    {
+        return true;
+    }
+    let real_longer_tlds = [
+        "community",
+        "company",
+        "computer",
+        "network",
+        "organic",
+        "compare",
+        "commerce",
+    ];
+    if !real_longer_tlds.contains(&tld) {
+        for short_tld in ["com", "org", "net", "gov", "edu"] {
+            if tld.len() > short_tld.len() && tld.starts_with(short_tld) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_archive_path(lower_path: &str) -> bool {
+    lower_path.ends_with(".tar.gz")
+        || lower_path.ends_with(".tar.bz2")
+        || lower_path.ends_with(".tar.xz")
+        || lower_path.ends_with(".tgz")
+        || lower_path.ends_with(".zip")
+        || lower_path.ends_with(".dmg")
 }
 
 fn scan_electron_js(
@@ -303,11 +404,21 @@ fn scan_electron_js(
             if let Ok(u) = url::Url::parse(candidate)
                 && let Some(host) = u.host_str()
                 && is_valid_http_host(host)
+                && !is_ignored_electron_inspect_host(host)
+                && !is_archive_path(&u.path().to_ascii_lowercase())
             {
                 api_routes.insert(candidate.to_string());
             }
         }
     }
+}
+
+fn is_ignored_electron_inspect_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    if h.ends_with(".example.com") && h != "www.example.com" && h != "home.example.com" {
+        return false;
+    }
+    is_ignored_desktop_host(&h)
 }
 
 /// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
@@ -417,11 +528,11 @@ fn push_electron_ipc_endpoint(
         ("ipc", channel)
     };
 
-    let mut group = sanitize_desktop_token(raw_group);
+    let mut group = kebab_desktop_token(raw_group);
     if is_reserved_top_level(&group) {
         group = format!("ipc-{group}");
     }
-    let action = sanitize_desktop_token(raw_action);
+    let action = kebab_desktop_token(raw_action);
     let command_path = unique_desktop_command_path(&group, &action, seen_commands);
     let (effects, destructive) = classify_desktop_method_effects(raw_action);
     let path_template = format!("/ipc/{}", encode_ipc_path_segment(channel));
@@ -650,7 +761,15 @@ pub fn inspect_macos_app_zip_bytes(
                 }
                 if let Some(re) = http_url_regex() {
                     for m in re.find_iter(xml) {
-                        api_routes.insert(m.as_str().to_string());
+                        let candidate = m.as_str();
+                        if let Ok(u) = url::Url::parse(candidate)
+                            && let Some(host) = u.host_str()
+                            && is_valid_http_host(host)
+                            && !is_ignored_desktop_host(host)
+                            && !u.path().to_ascii_lowercase().ends_with(".dtd")
+                        {
+                            api_routes.insert(candidate.to_string());
+                        }
                     }
                 }
             }
@@ -1108,7 +1227,7 @@ pub fn inspect_native_binary_bytes(
         while idx < len && (0x20..=0x7e).contains(&scan_slice[idx]) {
             idx += 1;
         }
-        if idx - start >= 6
+        if idx - start >= 4
             && let Ok(run) = std::str::from_utf8(&scan_slice[start..idx])
         {
             scan_native_binary_ascii_run(run, &mut origins, &mut endpoints);
@@ -1165,12 +1284,13 @@ pub fn synthesize_from_native_binary_bytes(
 
     endpoints.sort_by(|a, b| a.command_path.cmp(&b.command_path));
 
-    let base_url = report
+    let base_url = select_native_base_url(cli_name, source_name, &report.origins);
+    let extra_origins = report
         .origins
-        .first()
+        .iter()
+        .filter(|o| o.as_str() != base_url.as_str())
         .cloned()
-        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-    let extra_origins = report.origins.iter().skip(1).cloned().collect();
+        .collect();
 
     let unknowns = vec![ResidualUnknown {
         id: "unk_native_binary_runtime".to_string(),
@@ -1207,6 +1327,56 @@ pub fn synthesize_from_native_binary_bytes(
     })
 }
 
+fn select_native_base_url(cli_name: &str, source_name: &str, origins: &[String]) -> String {
+    // 1. Prefer explicit loopback server origins with a port (e.g. `http://localhost:7700`,
+    // `http://127.0.0.1:8384`), ordered by numeric port ascending so standard app ports like
+    // 7700/8080/8090/8384 are preferred over auxiliary client ports like 11434.
+    let mut loopback: Vec<(u16, &str)> = Vec::new();
+    for origin in origins {
+        if let Ok(u) = url::Url::parse(origin)
+            && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+            && let Some(port) = u.port()
+        {
+            loopback.push((port, origin.as_str()));
+        }
+    }
+    loopback.sort_by_key(|(port, origin)| (*port, *origin));
+    if let Some((_, best)) = loopback.first() {
+        return (*best).to_string();
+    }
+
+    // 2. Next, prefer an origin whose host mentions the CLI or binary stem (e.g. `caddyserver.com`).
+    let cli_stem = cli_name
+        .trim_end_matches("-cli")
+        .to_ascii_lowercase();
+    let src_stem = source_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(source_name)
+        .split(['.', '-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for stem in [cli_stem.as_str(), src_stem.as_str()] {
+        if stem.len() >= 4
+            && let Some(found) = origins.iter().find(|o| {
+                url::Url::parse(o)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                    .is_some_and(|h| h.contains(stem))
+            })
+        {
+            return found.clone();
+        }
+    }
+
+    // 3. Fallback to first discovered origin or default local server origin.
+    origins
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+}
+
 fn push_native_binary_http_endpoint(
     ledger: &mut EvidenceLedger,
     endpoints: &mut Vec<EndpointSpec>,
@@ -1221,10 +1391,9 @@ fn push_native_binary_http_endpoint(
 
     for seg in path_template.split('/').filter(|s| !s.is_empty()) {
         if let Some(param_raw) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            let clean_name = sanitize_desktop_token(param_raw);
-            let cli_flag = unique_param_flag(&clean_name, &mut seen_flags);
+            let cli_flag = unique_param_flag(param_raw, &mut seen_flags);
             params.push(ParamSpec {
-                name: clean_name,
+                name: param_raw.to_string(),
                 cli_flag,
                 location: ParamLocation::Path,
                 param_type: "string".to_string(),
@@ -1305,25 +1474,94 @@ fn push_native_binary_http_endpoint(
     });
 }
 
+/// Standard Go/Rust HTTP monitoring, health, and metrics routes (e.g. NATS, Kubernetes, Prometheus).
+const NATIVE_MONITORING_ROUTES: &[&str] = &[
+    "/healthz",
+    "/readyz",
+    "/livez",
+    "/varz",
+    "/connz",
+    "/routez",
+    "/gatewayz",
+    "/leafz",
+    "/subsz",
+    "/jsz",
+    "/accountz",
+    "/metrics",
+];
+
+fn contains_native_monitoring_route(run: &str) -> bool {
+    run.contains('/') && NATIVE_MONITORING_ROUTES.iter().any(|r| run.contains(r))
+}
+
+fn scan_native_monitoring_routes(run: &str, endpoints: &mut BTreeSet<String>) {
+    let bytes = run.as_bytes();
+    const FS_PREFIXES: &[&str] = &[
+        "src", "pkg", "lib", "internal", "vendor", "cmd", "usr", "var", "etc", "opt", "test",
+        "tests", "docs",
+    ];
+
+    for &route in NATIVE_MONITORING_ROUTES {
+        let mut search_pos = 0usize;
+        while let Some(rel) = run[search_pos..].find(route) {
+            let match_start = search_pos + rel;
+            let match_end = match_start + route.len();
+            search_pos = match_start + 1;
+
+            // Check following character boundary: reject longer identifier/file tokens like
+            // `/jszip`, `/metrics.go`, `/metrics_test`, `/healthz-v2`.
+            if let Some(&next) = bytes.get(match_end)
+                && (next.is_ascii_lowercase()
+                    || next.is_ascii_digit()
+                    || matches!(next, b'_' | b'-' | b'.'))
+            {
+                continue;
+            }
+
+            // Reject filesystem/source-tree paths like `pkg/metrics/counter.go` or `src/healthz`.
+            let prev_slice = &run[..match_start];
+            let preceded_by_fs = FS_PREFIXES.iter().any(|p| {
+                prev_slice.ends_with(p)
+                    && prev_slice
+                        .len()
+                        .checked_sub(p.len())
+                        .is_none_or(|idx| {
+                            idx == 0 || !prev_slice.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                        })
+            });
+            if preceded_by_fs {
+                continue;
+            }
+
+            endpoints.insert(route.to_string());
+            break;
+        }
+    }
+}
+
 fn scan_native_binary_ascii_run(
     run: &str,
     origins: &mut BTreeSet<String>,
     endpoints: &mut BTreeSet<String>,
 ) {
-    // Fast pre-check: skip ASCII runs that contain neither a URL scheme nor an API route prefix.
-    if !run.contains("http://")
+    let has_monitoring = contains_native_monitoring_route(run);
+    // Fast pre-check: skip ASCII runs that contain no URL scheme, API prefix, templated route,
+    // or standard monitoring route.
+    if !has_monitoring
+        && !run.contains("http://")
         && !run.contains("https://")
         && !run.contains("/api/")
         && !run.contains("/rest/")
         && !run.contains("/v1/")
         && !run.contains("/v2/")
         && !run.contains("/v3/")
+        && !run.contains("/{")
     {
         return;
     }
 
     // 1. Extract HTTP/HTTPS URLs, splitting before any concatenated `http://` or `https://`
-    // (common in Go packed `.rodata` string tables).
+    // (common in Go/Rust packed `.rodata` string tables).
     let mut search_pos = 0usize;
     while search_pos < run.len() {
         let rest = &run[search_pos..];
@@ -1434,6 +1672,119 @@ fn scan_native_binary_ascii_run(
 
         pos = route_start + prefix_len + end_rel.max(1);
     }
+
+    // 3. Extract templated REST routes containing `/{param}` segments (common in Rust Actix/Axum
+    // and Go Gin/Chi/OpenAPI servers without an `/api/` prefix, e.g. `/indexes/{index_uid}/search`,
+    // `/{index_uid}/documents`, `/application/{id}/message`, `/client/{id}/elevate`).
+    if run.contains("/{") {
+        scan_templated_native_routes(run, endpoints);
+    }
+
+    // 4. Extract standard Go/Rust HTTP monitoring & health endpoints (`/varz`, `/healthz`,
+    // `/connz`, `/metrics`, etc.) used by servers like NATS without `/api/` prefixes.
+    if has_monitoring {
+        scan_native_monitoring_routes(run, endpoints);
+    }
+}
+
+fn scan_templated_native_routes(run: &str, endpoints: &mut BTreeSet<String>) {
+    let bytes = run.as_bytes();
+    let mut pos = 0usize;
+    while pos < run.len() {
+        let Some(rel) = run[pos..].find("/{") else {
+            break;
+        };
+        let slash_pos = pos + rel;
+        let param_start = slash_pos + 2;
+        let Some(close_rel) = run[param_start..].find('}') else {
+            break;
+        };
+        let close_pos = param_start + close_rel;
+        let param = &run[param_start..close_pos];
+
+        // Require a clean snake_case identifier inside `{...}` (e.g. `id`, `index_uid`).
+        let valid_param = (2..=24).contains(&param.len())
+            && param.as_bytes()[0].is_ascii_lowercase()
+            && param
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !valid_param {
+            pos = slash_pos + 2;
+            continue;
+        }
+
+        // Look backwards for at most one clean lowercase static prefix segment (`/indexes`, `/application`).
+        let mut route_start = slash_pos;
+        if slash_pos >= 3 {
+            let mut back = slash_pos;
+            while back > 0
+                && (bytes[back - 1].is_ascii_lowercase()
+                    || bytes[back - 1].is_ascii_digit()
+                    || matches!(bytes[back - 1], b'-' | b'_'))
+            {
+                back -= 1;
+            }
+            if back > 0
+                && bytes[back - 1] == b'/'
+                && slash_pos - back >= 2
+                && slash_pos - back <= 24
+                && bytes[back].is_ascii_lowercase()
+            {
+                let candidate_start = back - 1;
+                // Avoid grabbing URL hosts or filesystem roots like `.com/foo/{id}` or `/etc/foo/{id}`.
+                let prev_is_url = candidate_start >= 4
+                    && (run[..candidate_start].ends_with(".com")
+                        || run[..candidate_start].ends_with(".org")
+                        || run[..candidate_start].ends_with(".net")
+                        || run[..candidate_start].ends_with(".io")
+                        || run[..candidate_start].ends_with(".dev"));
+                if !prev_is_url {
+                    route_start = candidate_start;
+                }
+            }
+        }
+
+        // Look forwards for up to 2 trailing lowercase static segments (e.g. `/documents/fetch`).
+        let mut route_end = close_pos + 1;
+        let mut trailing_segs = 0usize;
+        while route_end < run.len() && bytes[route_end] == b'/' && trailing_segs < 2 {
+            // Stop before a concatenated template segment `/{...}` or scheme.
+            if run[route_end..].starts_with("/{")
+                || run[route_end..].starts_with("/http://")
+                || run[route_end..].starts_with("/https://")
+            {
+                break;
+            }
+            let seg_start = route_end + 1;
+            let mut seg_end = seg_start;
+            while seg_end < run.len()
+                && (bytes[seg_end].is_ascii_alphanumeric()
+                    || matches!(bytes[seg_end], b'-' | b'_'))
+            {
+                seg_end += 1;
+            }
+            if seg_end == seg_start {
+                break;
+            }
+            let seg = &run[seg_start..seg_end];
+            if !seg.as_bytes()[0].is_ascii_lowercase() || seg.len() > 24 {
+                break;
+            }
+            // Reject glued trailing Rust/Go keywords when the segment isn't separated by delimiter/EOF
+            if seg.bytes().any(|b| b.is_ascii_uppercase()) {
+                break;
+            }
+            route_end = seg_end;
+            trailing_segs += 1;
+        }
+
+        let candidate = &run[route_start..route_end];
+        if let Some(clean) = normalize_native_binary_route(candidate) {
+            endpoints.insert(clean);
+        }
+
+        pos = close_pos + 1;
+    }
 }
 
 fn extract_native_url_candidate(
@@ -1456,14 +1807,15 @@ fn extract_native_url_candidate(
     // Allow explicit loopback API origins with a port (e.g. `http://127.0.0.1:8384`).
     let is_loopback_with_port = matches!(host, "127.0.0.1" | "localhost") && u.port().is_some();
     if !is_loopback_with_port
-        && (!is_valid_http_host(host) || is_ignored_native_binary_host(host))
+        && (!is_clean_native_binary_host(host) || is_ignored_native_binary_host(host))
     {
         return;
     }
 
     let path = u.path();
     let lower_path = path.to_ascii_lowercase();
-    if lower_path.ends_with(".html")
+    if is_archive_path(&lower_path)
+        || lower_path.ends_with(".html")
         || lower_path.ends_with(".htm")
         || lower_path.ends_with(".md")
         || lower_path.ends_with(".txt")
@@ -1485,7 +1837,9 @@ fn extract_native_url_candidate(
 
     origins.insert(u.origin().ascii_serialization());
 
-    if (path.starts_with("/api/")
+    if NATIVE_MONITORING_ROUTES.contains(&path) {
+        endpoints.insert(path.to_string());
+    } else if (path.starts_with("/api/")
         || path.starts_with("/rest/")
         || path.starts_with("/v1/")
         || path.starts_with("/v2/")
@@ -1494,6 +1848,28 @@ fn extract_native_url_candidate(
     {
         endpoints.insert(clean);
     }
+}
+
+/// Validates that a host extracted from a native binary is a clean public domain or IPv4 address,
+/// rejecting Go/Rust `.rodata` glued suffixes (e.g. `127.0.0.1application`, `ocsp.accv.es0`,
+/// `accounts.google.comerror`, `huggingface.couser-agentauthorization`, `local-tailscaled.sockhpke`).
+fn is_clean_native_binary_host(host: &str) -> bool {
+    if !is_valid_http_host(host) || host.len() > 80 {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.len() > 40) {
+        return false;
+    }
+    let tld = labels.last().copied().unwrap_or("");
+    // Reject non-alphabetic TLDs (e.g. `es0`, `1application`, `comoauth2`, `couser-agentauthorization`).
+    if !(2..=10).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    !is_malformed_pseudo_tld(tld)
 }
 
 fn trim_glued_port_suffix(raw: &str) -> &str {
@@ -1525,7 +1901,12 @@ fn is_ignored_native_binary_host(host: &str) -> bool {
     if h.starts_with("192.0.2.")
         || h.starts_with("198.51.100.")
         || h.starts_with("203.0.113.")
+        || h.starts_with("169.254.")
+        || h.starts_with("10.")
+        || h.starts_with("192.168.")
         || h.starts_with("docs.")
+        || h.starts_with("crl.")
+        || h.starts_with("ocsp.")
     {
         return true;
     }
@@ -1568,6 +1949,16 @@ fn is_ignored_native_binary_host(host: &str) -> bool {
         "cel.dev",
         "letsencrypt.org",
         "github.com",
+        "github.io",
+        "fb.me",
+        "git.io",
+        "dub.sh",
+        "gorm.io",
+        "mui.com",
+        "react.dev",
+        "reactrouter.com",
+        "schemas.openid.net",
+        "opentelemetry.io",
     ];
     blocked_domains
         .iter()
@@ -1590,6 +1981,8 @@ fn normalize_native_binary_route(raw: &str) -> Option<String> {
     }
 
     let mut clean_segs: Vec<String> = Vec::with_capacity(raw_segs.len());
+    let mut has_param_seg = false;
+    let mut has_static_seg = false;
     for (idx, seg) in raw_segs.iter().enumerate() {
         let is_last = idx + 1 == raw_segs.len();
         let seg_str = if is_last {
@@ -1616,6 +2009,7 @@ fn normalize_native_binary_route(raw: &str) -> Option<String> {
             {
                 return None;
             }
+            has_param_seg = true;
             clean_segs.push(format!("{{{param_name}}}"));
             continue;
         }
@@ -1629,6 +2023,7 @@ fn normalize_native_binary_route(raw: &str) -> Option<String> {
             {
                 return None;
             }
+            has_param_seg = true;
             clean_segs.push(format!("{{{param_name}}}"));
             continue;
         }
@@ -1638,11 +2033,28 @@ fn normalize_native_binary_route(raw: &str) -> Option<String> {
             return None;
         }
 
+        // Reject Go package/type symbol references like `log.Error` or `render.Error`.
+        if let Some((_, after_dot)) = seg_str.split_once('.')
+            && after_dot
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_uppercase)
+        {
+            return None;
+        }
+
+        // Reject glued digit+word suffixes like `v3.0cannot` or `DV90loading`.
+        if has_glued_digit_word(seg_str) {
+            return None;
+        }
+
         let lower = seg_str.to_ascii_lowercase();
         if lower == "dist"
             || lower == "dtd"
             || lower.contains("panic")
             || lower.contains(".init")
+            || lower.contains(".proto")
+            || is_archive_path(&lower)
             || lower.ends_with(".js")
             || lower.ends_with(".css")
             || lower.ends_with(".png")
@@ -1700,32 +2112,96 @@ fn normalize_native_binary_route(raw: &str) -> Option<String> {
             return None;
         }
 
+        has_static_seg = true;
         clean_segs.push(seg_str.to_string());
     }
 
-    if clean_segs.len() < 2 {
+    if clean_segs.len() < 2 || !has_static_seg {
         return None;
     }
 
     let first = clean_segs[0].as_str();
-    if !matches!(first, "api" | "rest" | "v1" | "v2" | "v3") {
+    let is_standard_api_prefix = matches!(first, "api" | "rest" | "v1" | "v2" | "v3");
+    let is_fs_prefix = matches!(
+        first,
+        "etc" | "usr" | "var" | "tmp" | "home" | "proc" | "sys" | "dev" | "opt" | "bin" | "lib"
+            | "src" | "pkg"
+    );
+    if !is_standard_api_prefix && (!has_param_seg || is_fs_prefix) {
         return None;
     }
 
     Some(format!("/{}", clean_segs.join("/")))
 }
 
-/// Trims Go `.rodata` glued suffixes from the final path segment (e.g. `heapprofShutting` ->
+/// Returns `true` when a segment contains a digit immediately followed by 3+ ASCII lowercase
+/// letters (e.g. `v3.0cannot`, `DV90loading`), characteristic of concatenated `.rodata` strings.
+fn has_glued_digit_word(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let lower_run = bytes[i + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_lowercase())
+                .count();
+            if lower_run >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Trims Go/Rust `.rodata` glued suffixes from the final path segment (e.g. `heapprofShutting` ->
 /// `heapprof`, `fileHost` -> `file`, `deviceAccess-Control-Allow-Methods` -> `device`,
-/// `langX-Syncthing-ID` -> `lang`). Returns `None` if the segment is pure binary noise.
+/// `langX-Syncthing-ID` -> `lang`, `embeddingsFound` -> `embeddings`, `searchSearch` -> `search`,
+/// `downloaddownload` -> `download`, `itemsprotobytes` -> `items`, `field_info.protoerror` -> `None`).
+/// Returns `None` if the segment is pure binary noise.
 fn trim_glued_binary_segment_suffix(seg: &str) -> Option<&str> {
     if seg.starts_with('{') || seg.starts_with(':') {
         return Some(seg);
     }
 
+    // Trim glued HTTP CORS header suffix (`Access-Control-*`) regardless of preceding separator.
+    if let Some(idx) = seg.find("Access-Control-") {
+        let prefix = seg[..idx].trim_end_matches(['-', '_', '.']);
+        return if prefix.len() >= 2 {
+            Some(prefix)
+        } else {
+            None
+        };
+    }
+
+    // Reject or trim Go `.rodata` glued protobuf descriptor suffixes (`protobytes`, `protoerror`).
+    let lower = seg.to_ascii_lowercase();
+    if lower.ends_with(".protobytes") || lower.ends_with(".protoerror") {
+        return None;
+    }
+    for glued in ["protobytes", "protoerror"] {
+        if lower.ends_with(glued) {
+            let prefix = seg[..seg.len() - glued.len()].trim_end_matches(['-', '_', '.']);
+            return if prefix.len() >= 2 {
+                Some(prefix)
+            } else {
+                None
+            };
+        }
+    }
+
+    // Trim exact doubled lowercase words from Go `.rodata` (e.g. `downloaddownload` -> `download`).
+    if seg.len() >= 8
+        && seg.len().is_multiple_of(2)
+        && seg.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        let half = seg.len() / 2;
+        if seg[..half] == seg[half..] {
+            return Some(&seg[..half]);
+        }
+    }
+
     let bytes = seg.as_bytes();
-    // Look for a lowercase-to-uppercase boundary indicating a glued Go string literal,
-    // HTTP header, or error message (e.g. `heapprofShutting`, `fileHost`, `langX-Syncthing-ID`).
+    // Look for a lowercase-to-uppercase boundary indicating a glued Go/Rust string literal,
+    // HTTP header, or error message (e.g. `heapprofShutting`, `fileHost`, `embeddingsFound`).
     for i in 2..bytes.len() {
         if bytes[i - 1].is_ascii_lowercase() && bytes[i].is_ascii_uppercase() {
             let tail = &seg[i..];
@@ -1734,10 +2210,12 @@ fn trim_glued_binary_segment_suffix(seg: &str) -> Option<&str> {
             if tail.len() == 1 {
                 return None;
             }
-            // If the tail starts with an HTTP header, multi-cap acronym, or capitalized word
-            // glued onto a lowercase route segment, trim at the boundary.
+            // If the tail starts with an HTTP header, multi-cap acronym, duplicate word
+            // (e.g. `searchSearch`), or capitalized status/error word glued onto a lowercase
+            // route segment, trim at the boundary.
             let is_glued_tail = tail.contains('-')
                 || tail.bytes().take(2).all(|b| b.is_ascii_uppercase())
+                || (i >= 4 && tail.eq_ignore_ascii_case(&seg[..i]))
                 || matches!(
                     tail,
                     "Host"
@@ -1750,6 +2228,20 @@ fn trim_glued_binary_segment_suffix(seg: &str) -> Option<&str> {
                         | "Content"
                         | "Access"
                         | "Origin"
+                        | "Found"
+                        | "Not"
+                        | "Cannot"
+                        | "Unable"
+                        | "Missing"
+                        | "Unknown"
+                        | "Bad"
+                        | "Expected"
+                        | "Unexpected"
+                        | "Timeout"
+                        | "Internal"
+                        | "Unauthorized"
+                        | "Forbidden"
+                        | "Conflict"
                 )
                 || tail.starts_with("Access-Control")
                 || tail.starts_with("Content-Type")
@@ -2251,6 +2743,41 @@ fn sanitize_desktop_token(raw: &str) -> String {
     }
 }
 
+/// Converts camelCase / PascalCase / delimited tokens into lowercase kebab-case
+/// (e.g. `browserExtensionConnectorCloseSocket` -> `browser-extension-connector-close-socket`,
+/// `getHTTPStatus` -> `get-http-status`, `app:openDialog` -> `app-open-dialog`).
+fn kebab_desktop_token(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+            let next = chars.get(i + 1).copied();
+            let boundary = match prev {
+                Some(p) if p.is_ascii_lowercase() || p.is_ascii_digit() => true,
+                Some(p) if p.is_ascii_uppercase() => {
+                    next.is_some_and(|n| n.is_ascii_lowercase())
+                }
+                _ => false,
+            };
+            if boundary && !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "call".to_string()
+    } else {
+        trimmed
+    }
+}
+
 fn unique_param_flag(raw_name: &str, seen_flags: &mut BTreeSet<String>) -> String {
     let base = sanitize_desktop_token(&to_kebab_case(raw_name));
     let candidate = format!("--{base}");
@@ -2386,33 +2913,64 @@ fn normalize_semver_version(raw: &str) -> String {
     }
 }
 
+fn host_matches_domain(h: &str, domain: &str) -> bool {
+    h == domain
+        || (h.len() > domain.len()
+            && h.ends_with(domain)
+            && h.as_bytes()[h.len() - domain.len() - 1] == b'.')
+}
+
 fn is_ignored_desktop_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    h == "localhost"
-        || h == "127.0.0.1"
-        || h == "0.0.0.0"
-        || h == "example.com"
-        || h.ends_with(".example.com")
-        || h == "example.org"
-        || h.ends_with(".example.org")
+    if matches!(h.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "some.tld")
         || h.ends_with(".example")
         || h.ends_with(".test")
         || h.ends_with(".invalid")
         || h.ends_with(".local")
-        || h == "w3.org"
-        || h.ends_with(".w3.org")
-        || h == "xmlsoap.org"
-        || h.ends_with(".xmlsoap.org")
-        || h == "apple.com"
-        || h.ends_with(".apple.com")
-        || h == "mozilla.org"
-        || h.ends_with(".mozilla.org")
-        || h == "npmjs.org"
-        || h.ends_with(".npmjs.org")
-        || h == "json-schema.org"
-        || h.ends_with(".json-schema.org")
-        || h == "schema.org"
-        || h.ends_with(".schema.org")
+        || h.ends_with(".tld")
+    {
+        return true;
+    }
+    const IGNORED_DOMAINS: &[&str] = &[
+        "example.com",
+        "example.org",
+        "w3.org",
+        "xmlsoap.org",
+        "apple.com",
+        "mozilla.org",
+        "apache.org",
+        "ns.adobe.com",
+        "npmjs.org",
+        "json-schema.org",
+        "schema.org",
+        "liberapay.com",
+        "opencollective.com",
+        "paypal.me",
+        "patreon.com",
+        "ko-fi.com",
+        "discord.gg",
+        "t.me",
+        "reddit.com",
+        "twitter.com",
+        "instagram.com",
+        "threads.net",
+        "stackoverflow.com",
+        "choosealicense.com",
+        "unlicense.org",
+        "lwn.net",
+        "in.appcenter.ms",
+        "cdn.jsdelivr.net",
+        "openfontlicense.org",
+        "google-analytics.com",
+        "cleaninsights.org",
+        "ftp.gnome.org",
+        "download.qemu.org",
+        "gnupg.org",
+        "codemirror.net",
+        "momentjs.com",
+        "unicode.org",
+    ];
+    IGNORED_DOMAINS.iter().any(|d| host_matches_domain(&h, d))
 }
 
 fn extract_clean_desktop_origins(routes: &[String]) -> Vec<String> {
@@ -2421,8 +2979,9 @@ fn extract_clean_desktop_origins(routes: &[String]) -> Vec<String> {
         if let Ok(u) = url::Url::parse(raw)
             && matches!(u.scheme(), "http" | "https")
             && let Some(host) = u.host_str()
-            && host.contains('.')
+            && is_valid_http_host(host)
             && !is_ignored_desktop_host(host)
+            && !is_archive_path(&u.path().to_ascii_lowercase())
         {
             origins.insert(u.origin().ascii_serialization());
         }
@@ -2434,7 +2993,7 @@ fn normalize_desktop_api_route(raw: &str) -> Option<String> {
     let path_raw = if raw.starts_with("http://") || raw.starts_with("https://") {
         let u = url::Url::parse(raw).ok()?;
         let host = u.host_str()?;
-        if !host.contains('.') || is_ignored_desktop_host(host) {
+        if !is_valid_http_host(host) || is_ignored_desktop_host(host) {
             return None;
         }
         u.path().to_string()
@@ -2447,6 +3006,7 @@ fn normalize_desktop_api_route(raw: &str) -> Option<String> {
     let lower = path_raw.to_ascii_lowercase();
     if lower.is_empty()
         || lower == "/"
+        || is_archive_path(&lower)
         || lower.ends_with(".js")
         || lower.ends_with(".css")
         || lower.ends_with(".png")
@@ -4129,5 +4689,296 @@ mod tests {
         assert_eq!(report.bundle_id.as_deref(), Some("com.lwouis.alt-tab-macos"));
         assert_eq!(report.version.as_deref(), Some("11.11.0"));
         assert_eq!(report.url_schemes, vec!["com.lwouis.alt-tab-macos"]);
+    }
+
+    #[test]
+    fn rust_elf_extracts_templated_actix_routes_prioritizes_loopback_and_preserves_param_names() {
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(
+            b"\0http://atelierbram.github.io/theme\0\
+            http://localhost:11434/api/embed\0\
+            http://localhost:7700\0\
+            https://huggingface.couser-agentauthorization\0\
+            /indexes/{index_uid}/documents/fetch\0\
+            /indexes/{index_uid}/facet-search\0\
+            /{index_uid}/documents\0\
+            /v1/embeddingsFound\0\
+            /api/searchSearch\0\
+            /v1/rerankrerank-english-v3.0cannot\0",
+        );
+
+        let report =
+            inspect_native_binary_bytes("meilisearch-linux-amd64", &elf, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert!(report.origins.contains(&"http://localhost:7700".to_string()));
+        assert!(report.origins.contains(&"http://localhost:11434".to_string()));
+        assert!(!report.origins.iter().any(|o| o.contains("github.io") || o.contains("couser-agent")));
+
+        assert!(report.endpoints.contains(&"/indexes/{index_uid}/documents/fetch".to_string()));
+        assert!(report.endpoints.contains(&"/indexes/{index_uid}/facet-search".to_string()));
+        assert!(report.endpoints.contains(&"/{index_uid}/documents".to_string()));
+        assert!(report.endpoints.contains(&"/v1/embeddings".to_string()));
+        assert!(report.endpoints.contains(&"/api/search".to_string()));
+        assert!(!report.endpoints.iter().any(|e| e.contains("0cannot") || e.contains("Found")));
+
+        let bundle = synthesize_from_native_binary_bytes(
+            "meilisearch-cli",
+            "meilisearch-linux-amd64",
+            &elf,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        // Loopback port 7700 must be prioritized over 11434 and third-party URLs.
+        assert_eq!(bundle.target.base_url, "http://localhost:7700");
+        // Path param name must preserve raw placeholder `index_uid` while cli_flag is kebab-case.
+        let fetch_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/indexes/{index_uid}/documents/fetch")
+            .expect("missing fetch endpoint");
+        assert!(fetch_ep.params.iter().any(|p| {
+            p.location == ParamLocation::Path
+                && p.name == "index_uid"
+                && p.cli_flag == "--index-uid"
+                && p.required
+        }));
+
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert_eq!(validate_clispec(&spec).score, 100);
+    }
+
+    #[test]
+    fn go_pe_extracts_non_api_templated_routes_and_rejects_glued_hosts_and_symbols() {
+        let pe = build_minimal_pe(
+            b"\0http://127.0.0.1application\0\
+            http://169.254.169.254/latest/meta-data\0\
+            http://crl.certigna.fr/ca.crl\0\
+            http://ocsp.accv.es0\0\
+            http://local-tailscaled.sockhpke\0\
+            https://accounts.google.comerror\0\
+            https://check-proxy-existence.comoauth2\0\
+            https://caddyserver.com/docs\0\
+            /api/log.Error\0\
+            /v2/DV90loading\0\
+            /api/downloaddownload\0\
+            /application/{id}/message\0\
+            /client/{id}/elevate\0\
+            /plugin/{id}/enable\0",
+        );
+
+        let report =
+            inspect_native_binary_bytes("gotify-windows-amd64.exe", &pe, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(report.origins, vec!["https://caddyserver.com".to_string()]);
+        assert!(report.endpoints.contains(&"/api/download".to_string()));
+        assert!(report.endpoints.contains(&"/application/{id}/message".to_string()));
+        assert!(report.endpoints.contains(&"/client/{id}/elevate".to_string()));
+        assert!(report.endpoints.contains(&"/plugin/{id}/enable".to_string()));
+        assert!(!report.endpoints.iter().any(|e| {
+            e.contains("log.Error") || e.contains("DV90") || e.contains("downloaddownload")
+        }));
+
+        let bundle = synthesize_from_native_binary_bytes(
+            "caddy-cli",
+            "caddy.exe",
+            &pe,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "https://caddyserver.com");
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert_eq!(validate_clispec(&spec).score, 100);
+    }
+
+    #[test]
+    fn macos_app_zip_filters_xml_plist_apple_dtd_origin() {
+        let xml_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.p0deje.Maccy</string>
+  <key>CFBundleName</key><string>Maccy</string>
+  <key>CFBundleShortVersionString</key><string>2.8.0</string>
+  <key>SUFeedURL</key><string>https://raw.githubusercontent.com/p0deje/Maccy/master/appcast.xml</string>
+</dict></plist>"#;
+
+        let zip = build_stored_zip(&[("Maccy.app/Contents/Info.plist", xml_plist)]);
+        let report =
+            inspect_macos_app_zip_bytes("Maccy.app.zip", &zip, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(!report.api_routes.iter().any(|r| r.contains("apple.com")));
+        assert!(report
+            .api_routes
+            .iter()
+            .any(|r| r.contains("raw.githubusercontent.com")));
+    }
+
+    #[test]
+    fn native_elf_discovers_nats_monitoring_routes_and_synthesizes_cleanly() {
+        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        elf.extend_from_slice(&[0u8; 56]);
+        // Simulate Go packed `.rodata` monitoring routes + standalone NUL-terminated routes
+        // plus false-positive traps (`/jszip`, `pkg/metrics/counter.go`, `src/healthz`).
+        elf.extend_from_slice(
+            b"\0http://127.0.0.1:8222\0\
+            /varz/connz/routez/gatewayz/leafz/subsz\0\
+            /jsz\0/accountz\0/healthz\0/readyz\0/livez\0/metrics\0\
+            /jszip\0pkg/metrics/counter.go\0src/healthz\0",
+        );
+
+        let report =
+            inspect_native_binary_bytes("nats-server", &elf, PolicyMode::AuthorizedDeep).unwrap();
+        for expected in [
+            "/varz",
+            "/connz",
+            "/routez",
+            "/gatewayz",
+            "/leafz",
+            "/subsz",
+            "/jsz",
+            "/accountz",
+            "/healthz",
+            "/readyz",
+            "/livez",
+            "/metrics",
+        ] {
+            assert!(
+                report.endpoints.contains(&expected.to_string()),
+                "missing monitoring route {expected} in {:?}",
+                report.endpoints
+            );
+        }
+        assert!(!report.endpoints.iter().any(|e| e.contains("jszip")));
+
+        let bundle = synthesize_from_native_binary_bytes(
+            "nats-cli",
+            "nats-server",
+            &elf,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "http://127.0.0.1:8222");
+        assert!(bundle
+            .target
+            .endpoints
+            .iter()
+            .any(|e| e.command_path == "varz get" && e.path_template == "/varz"));
+        assert!(bundle
+            .target
+            .endpoints
+            .iter()
+            .any(|e| e.command_path == "healthz get" && e.path_template == "/healthz"));
+        let spec = compile_target_to_clispec(&bundle.target);
+        let conf = validate_clispec(&spec);
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+    }
+
+    #[test]
+    fn native_binary_filters_go_bleed_pseudo_tlds_tarballs_and_social_hosts() {
+        let pe = build_minimal_pe(
+            b"\0https://api.realservice.io/v1/status\0\
+            http://www.css\0http://www.hortcut\0http://www.icon\0\
+            http://www.language\0http://www.style\0http://www.years\0\
+            https://tuf-repo-cdn.sigstore.deverror\0\
+            https://liberapay.com/project\0https://opencollective.com/project\0\
+            https://paypal.me/dev\0https://patreon.com/dev\0https://ko-fi.com/dev\0\
+            https://discord.gg/abc123\0https://t.me/channel\0https://reddit.com/r/app\0\
+            https://twitter.com/app\0https://instagram.com/app\0https://threads.net/@app\0\
+            https://stackoverflow.com/questions/1\0https://example.com/test\0\
+            https://example.org/test\0https://choosealicense.com/licenses/mit\0\
+            https://unlicense.org/\0https://lwn.net/Articles/1\0http://some.tld/x\0\
+            https://in.appcenter.ms/logs\0https://cdn.jsdelivr.net/npm/pkg\0\
+            https://openfontlicense.org/\0https://www.google-analytics.com/collect\0\
+            https://metrics.cleaninsights.org/ci\0https://ftp.gnome.org/pub/app.tar.xz\0\
+            https://download.qemu.org/qemu-9.0.tar.bz2\0https://www.gnupg.org/gnupg.tar.gz\0\
+            https://codemirror.net/\0https://momentjs.com/\0https://unicode.org/\0\
+            https://releases.realservice.io/pkg-1.0.tar.gz\0\
+            https://releases.realservice.io/pkg-1.0.tgz\0\
+            https://releases.realservice.io/pkg-1.0.zip\0\
+            https://releases.realservice.io/pkg-1.0.dmg\0\
+            /api/v1/annotations.protobytes\0\
+            /api/v1/field_info.protoerror\0\
+            /api/v1/itemsprotobytes\0\
+            /api/v1/records-Access-Control-Allow-Origin\0",
+        );
+
+        let report =
+            inspect_native_binary_bytes("service.exe", &pe, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.origins, vec!["https://api.realservice.io".to_string()]);
+        assert!(report.endpoints.contains(&"/v1/status".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/items".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/records".to_string()));
+        assert!(!report.endpoints.iter().any(|e| {
+            e.contains("protobytes")
+                || e.contains("protoerror")
+                || e.contains("Access-Control")
+                || e.contains(".tar")
+                || e.contains(".tgz")
+                || e.contains(".zip")
+                || e.contains(".dmg")
+        }));
+
+        let bundle = synthesize_from_native_binary_bytes(
+            "realservice-cli",
+            "service.exe",
+            &pe,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert_eq!(validate_clispec(&spec).score, 100);
+    }
+
+    #[test]
+    fn electron_asar_splits_camelcase_ipc_channels_and_filters_vendor_noise() {
+        let asar = build_test_asar(&[(
+            "src/main.js",
+            br#"
+                ipcMain.handle('browserExtensionConnectorCloseSocket', () => {});
+                ipcMain.handle('hardwareCryptoDeleteKey', () => {});
+                ipcMain.handle('vault:openEntry', () => {});
+                const doc1 = 'http://codemirror.net/doc/manual';
+                const doc2 = 'http://momentjs.com/docs';
+                const doc3 = 'https://unicode.org/reports/tr35';
+                const donate = 'https://liberapay.com/keeweb';
+                const tarball = 'https://downloads.keeweb.info/keeweb-1.18.tar.gz';
+                const api = 'https://sync.keeweb.info/v1/vaults';
+            "#,
+        )]);
+
+        let report =
+            inspect_electron_asar_bytes("app.asar", &asar, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.api_routes.iter().any(|u| u.contains("sync.keeweb.info")));
+        assert!(!report.api_routes.iter().any(|u| {
+            u.contains("codemirror.net")
+                || u.contains("momentjs.com")
+                || u.contains("unicode.org")
+                || u.contains("liberapay.com")
+                || u.contains(".tar.gz")
+        }));
+
+        let bundle =
+            synthesize_from_asar_bytes("keeweb", "app.asar", &asar, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        let cmds: Vec<&str> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| e.command_path.as_str())
+            .collect();
+        assert!(
+            cmds.contains(&"ipc browser-extension-connector-close-socket"),
+            "expected kebab-case IPC command in {cmds:?}"
+        );
+        assert!(
+            cmds.contains(&"ipc hardware-crypto-delete-key"),
+            "expected kebab-case IPC command in {cmds:?}"
+        );
+        assert!(
+            cmds.contains(&"vault open-entry"),
+            "expected kebab-case grouped IPC command in {cmds:?}"
+        );
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert_eq!(validate_clispec(&spec).score, 100);
     }
 }

@@ -21,6 +21,13 @@ pub struct JsEndpointCandidate {
     pub call_site: String,
 }
 
+/// A statically extracted GraphQL operation (`query` or `mutation`) from a JS/TS bundle.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct JsGraphqlOperation {
+    pub kind: String,
+    pub name: String,
+}
+
 /// Parses JavaScript, TypeScript, JSX, or TSX source into an `oxc` AST and recursively extracts
 /// `fetch`, `XMLHttpRequest.open`, `axios`, `ky`, and tRPC endpoint candidates.
 pub fn extract_js_ast_endpoints(
@@ -830,12 +837,93 @@ fn normalize_extracted_path(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    // Strip query strings / fragments.
+    // Strip query strings / fragments while preserving the scheme+host origin for absolute
+    // `http://` and `https://` URLs so downstream filters can reject noisy third-party hosts
+    // (such as `w3.org` SVG/MathML namespaces) and detect dedicated `api.*` origins.
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
     if (without_query.starts_with("http://") || without_query.starts_with("https://"))
         && let Ok(parsed) = url::Url::parse(without_query)
     {
-        return parsed.path().to_string();
+        let unescaped_path = parsed
+            .path()
+            .replace("%7B", "{")
+            .replace("%7D", "}")
+            .replace("%7b", "{")
+            .replace("%7d", "}");
+        return format!("{}{}", parsed.origin().ascii_serialization(), unescaped_path);
     }
     without_query.to_string()
+}
+
+/// Extracts named GraphQL `query` and `mutation` operations from JS/TS source,
+/// supporting `gql`/`graphql` tagged templates, template literals, and minified string definitions.
+pub fn extract_js_graphql_operations(source: &str) -> Vec<JsGraphqlOperation> {
+    let mut ops = BTreeSet::new();
+    let Ok(re) = regex::Regex::new(
+        r#"(?:^|["'`\s\\n;,(])(query|mutation)\s+([A-Z][A-Za-z0-9_]{1,60})\s*(?:\([^)]{0,400}\))?\s*\{"#,
+    ) else {
+        return Vec::new();
+    };
+    for cap in re.captures_iter(source) {
+        if let (Some(kind), Some(name)) = (cap.get(1), cap.get(2)) {
+            ops.insert(JsGraphqlOperation {
+                kind: kind.as_str().to_ascii_lowercase(),
+                name: name.as_str().to_string(),
+            });
+        }
+    }
+    ops.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_urls_preserve_origin_and_template_placeholders() {
+        let js = r#"
+            const a = (id) => fetch(`https://api.modrinth.com/v2/project/${id}?featured=true`);
+            const ns = new Map();
+            ns.get("http://www.w3.org/2000/svg");
+            ns.delete("http://www.w3.org/1998/Math/MathML");
+        "#;
+        let cands = extract_js_ast_endpoints(js, "bundle.js").unwrap();
+        assert!(cands.iter().any(|c| {
+            c.method == "GET" && c.path == "https://api.modrinth.com/v2/project/{id}"
+        }));
+        assert!(cands.iter().any(|c| {
+            c.method == "GET" && c.path == "http://www.w3.org/2000/svg"
+        }));
+        assert!(cands.iter().any(|c| {
+            c.method == "DELETE" && c.path == "http://www.w3.org/1998/Math/MathML"
+        }));
+    }
+
+    #[test]
+    fn extract_js_graphql_operations_finds_gql_tagged_and_minified_queries_and_mutations() {
+        let js = r#"
+            const Q1 = gql`query GetViewer($withEmail: Boolean) { viewer { id name } }`;
+            const M1 = graphql`mutation CreateOrder($input: OrderInput!) { createOrder(input: $input) { id } }`;
+            const min = "query ListCollectives($limit: Int){collectives(limit:$limit){slug}}";
+            const prose = "this query should not match because lowercase";
+        "#;
+        let ops = extract_js_graphql_operations(js);
+        assert_eq!(
+            ops,
+            vec![
+                JsGraphqlOperation {
+                    kind: "mutation".to_string(),
+                    name: "CreateOrder".to_string(),
+                },
+                JsGraphqlOperation {
+                    kind: "query".to_string(),
+                    name: "GetViewer".to_string(),
+                },
+                JsGraphqlOperation {
+                    kind: "query".to_string(),
+                    name: "ListCollectives".to_string(),
+                },
+            ]
+        );
+    }
 }

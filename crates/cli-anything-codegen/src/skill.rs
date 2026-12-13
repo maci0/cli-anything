@@ -311,6 +311,9 @@ pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> Stri
         AuthFlow::BearerToken { env_var, .. } => Some(format!(
             "Auth: set `{env_var}` env var. Check: `{cli} auth status`."
         )),
+        AuthFlow::BasicAuth { env_var } => Some(format!(
+            "Auth: set `{env_var}` (`user:pass`). Check: `{cli} auth status`."
+        )),
         AuthFlow::ApiKey { env_var, .. } => Some(format!(
             "Auth: set `{env_var}` env var. Check: `{cli} auth status`."
         )),
@@ -437,6 +440,11 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
         AuthFlow::BearerToken { env_var, .. } => {
             out.push_str(&format!(
                 "| `{env_var}` | Bearer token sent in `Authorization` header (never pass secrets in argv) |\n"
+            ));
+        }
+        AuthFlow::BasicAuth { env_var } => {
+            out.push_str(&format!(
+                "| `{env_var}` | HTTP Basic credentials (`user:pass`) sent in `Authorization` header (never pass secrets in argv) |\n"
             ));
         }
         AuthFlow::ApiKey {

@@ -70,10 +70,26 @@ const MAX_DECOMPRESSED_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DEX_STRING_IDS: usize = 500_000;
 /// Upper bound on a single Dalvik DEX string payload (64 KiB).
 const MAX_DEX_STRING_BYTES: usize = 64 * 1024;
+/// Upper bound on Hermes bytecode string table entries to prevent OOM on malformed headers.
+const MAX_HERMES_STRING_COUNT: usize = 500_000;
+/// Upper bound on a single Hermes bytecode string payload (64 KiB).
+const MAX_HERMES_STRING_BYTES: usize = 64 * 1024;
+/// Hermes bytecode file magic (`c6 1f bc 03 c1 03 19 1f`).
+const HERMES_BYTECODE_MAGIC: [u8; 8] = [0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f];
+/// Deterministic ABI preference order for Flutter AOT snapshots (`libapp.so`).
+const FLUTTER_LIBAPP_PRIORITY: &[&str] = &[
+    "lib/arm64-v8a/libapp.so",
+    "lib/armeabi-v7a/libapp.so",
+    "lib/x86_64/libapp.so",
+    "lib/x86/libapp.so",
+];
 
 /// Inspects raw Android APK bytes (ZIP archive) under `AuthorizedDeep` policy.
 ///
 /// Strictly refuses execution in `CleanRoom` mode and never performs SSL-pinning bypasses.
+/// Supports Dalvik DEX (`classes*.dex`), binary AXML (`AndroidManifest.xml`), Flutter AOT
+/// snapshots (`lib/<abi>/libapp.so`, deterministically selecting one ABI preferring `arm64-v8a`),
+/// and React Native bundles (`assets/index.android.bundle`, plain JS or Hermes bytecode).
 pub fn inspect_android_apk_bytes(
     source_name: &str,
     apk_bytes: &[u8],
@@ -81,16 +97,29 @@ pub fn inspect_android_apk_bytes(
 ) -> Result<AndroidApkReport, ToolError> {
     enforce_policy("android-apk", policy)?;
 
-    let zip_entries = parse_zip_entries_filtered(source_name, apk_bytes, |name| {
-        let lower = name.to_ascii_lowercase();
-        if is_noise_apk_entry(&lower) {
-            return false;
-        }
-        lower.ends_with(".dex")
-            || lower == "androidmanifest.xml"
-            || lower.ends_with("/androidmanifest.xml")
-            || is_scannable_text_entry(&lower)
-    })?;
+    let header_entries = parse_zip_entries_filtered(source_name, apk_bytes, |_| false)?;
+    let selected_libapp = select_preferred_flutter_libapp(&header_entries);
+
+    let zip_entries = parse_zip_entries_with_options(
+        source_name,
+        apk_bytes,
+        |name| {
+            let lower = name.to_ascii_lowercase();
+            if is_noise_apk_entry(&lower) {
+                return false;
+            }
+            lower.ends_with(".dex")
+                || lower == "androidmanifest.xml"
+                || lower.ends_with("/androidmanifest.xml")
+                || is_scannable_text_entry(&lower)
+                || selected_libapp.as_deref() == Some(name)
+                || is_react_native_bundle_entry(&lower)
+        },
+        |name| {
+            let lower = name.to_ascii_lowercase();
+            selected_libapp.as_deref() == Some(name) || is_react_native_bundle_entry(&lower)
+        },
+    )?;
     let mut entries = Vec::with_capacity(zip_entries.len());
     let mut endpoints = BTreeSet::new();
     let mut proto_files = Vec::new();
@@ -112,7 +141,11 @@ pub fn inspect_android_apk_bytes(
         }
 
         if let Some(payload) = entry.data.as_deref() {
-            if is_dex_magic(payload) {
+            if selected_libapp.as_deref() == Some(entry.name.as_str()) && is_elf_magic(payload) {
+                extract_flutter_libapp_endpoints(payload, &mut endpoints);
+            } else if is_react_native_bundle_entry(&lower) {
+                extract_react_native_bundle_endpoints(payload, &mut endpoints);
+            } else if is_dex_magic(payload) {
                 for s in extract_dex_strings(payload) {
                     collect_endpoints_from_dex_string(&s, &mut endpoints);
                 }
@@ -194,18 +227,11 @@ pub fn synthesize_from_apk_bytes(
     .into_iter()
     .collect();
 
+    let auth = infer_mobile_auth_flow(cli_name, &base_url, &path_templates);
+
     for path_template in path_templates {
-        let method = if path_template == "/graphql" || path_template.starts_with("/graphql/") {
-            "POST"
-        } else {
-            "GET"
-        };
+        let (method, effects, destructive) = infer_mobile_http_method(&path_template);
         let command_path = unique_apk_command_path(method, &path_template, &mut seen_commands);
-        let effects = if method == "POST" {
-            Effects::NonIdempotent
-        } else {
-            Effects::ReadOnly
-        };
         let params = extract_path_params(&path_template);
 
         let rec = EvidenceRecord::new(
@@ -231,7 +257,7 @@ pub fn synthesize_from_apk_bytes(
             output_kind: OutputKind::Data,
             cardinality: Some(Cardinality::Single),
             pagination: None,
-            destructive: false,
+            destructive,
             idempotency_header: None,
             static_headers: Vec::new(),
             params,
@@ -268,13 +294,162 @@ pub fn synthesize_from_apk_bytes(
             policy,
             base_url,
             extra_origins,
-            auth: AuthFlow::None,
+            auth,
             endpoints,
             unknowns,
         },
         scrubbed_exchanges: Vec::new(),
         ledger,
     })
+}
+
+fn segment_matches_action_verb(seg: &str, verb: &str) -> bool {
+    seg == verb
+        || seg
+            .strip_prefix(verb)
+            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'))
+}
+
+/// Infers an HTTP method, side-effect classification, and destructive flag for a statically
+/// discovered mobile endpoint path instead of defaulting every route to `GET`.
+fn infer_mobile_http_method(path_template: &str) -> (&'static str, Effects, bool) {
+    if path_template == "/graphql" || path_template.starts_with("/graphql/") {
+        return ("POST", Effects::NonIdempotent, false);
+    }
+
+    let last_static = path_template
+        .split('/')
+        .rfind(|s| !s.is_empty() && !s.starts_with('{'))
+        .map(str::to_ascii_lowercase);
+
+    if let Some(last) = last_static.as_deref() {
+        const DELETE_VERBS: &[&str] = &["delete", "remove", "revoke"];
+        if DELETE_VERBS
+            .iter()
+            .any(|v| segment_matches_action_verb(last, v))
+        {
+            return ("DELETE", Effects::Idempotent, true);
+        }
+
+        if segment_matches_action_verb(last, "put") {
+            return ("PUT", Effects::Idempotent, false);
+        }
+
+        const PATCH_VERBS: &[&str] = &["update", "edit"];
+        if PATCH_VERBS
+            .iter()
+            .any(|v| segment_matches_action_verb(last, v))
+        {
+            return ("PATCH", Effects::Idempotent, false);
+        }
+
+        const POST_VERBS: &[&str] = &[
+            "login",
+            "signin",
+            "sign-in",
+            "authenticate",
+            "logout",
+            "signout",
+            "sign-out",
+            "create",
+            "register",
+            "upload",
+            "block",
+            "follow",
+            "verify",
+        ];
+        if POST_VERBS
+            .iter()
+            .any(|v| segment_matches_action_verb(last, v))
+        {
+            return ("POST", Effects::NonIdempotent, false);
+        }
+    }
+
+    ("GET", Effects::ReadOnly, false)
+}
+
+fn cli_env_prefix(cli_name: &str) -> String {
+    let mut out = String::with_capacity(cli_name.len());
+    let mut prev_underscore = false;
+    for ch in cli_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "API".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Infers `AuthFlow::OAuth2Pkce` or `AuthFlow::BearerToken` from statically discovered mobile
+/// endpoint paths (`/oauth/authorize`, `/oauth/token`, `/auth/...`, `/login`, `/signin`, etc.).
+fn infer_mobile_auth_flow(
+    cli_name: &str,
+    base_url: &str,
+    path_templates: &BTreeSet<String>,
+) -> AuthFlow {
+    let base = base_url.trim_end_matches('/');
+    let mut oauth_authorize: Option<&str> = None;
+    let mut oauth_token: Option<&str> = None;
+    let mut has_auth_or_login = false;
+    let mut refresh_path: Option<&str> = None;
+
+    for path in path_templates {
+        let lower = path.to_ascii_lowercase();
+        if oauth_authorize.is_none()
+            && (lower.contains("/oauth/authorize") || lower.contains("/oauth2/authorize"))
+        {
+            oauth_authorize = Some(path.as_str());
+        }
+        if oauth_token.is_none()
+            && (lower.contains("/oauth/token") || lower.contains("/oauth2/token"))
+        {
+            oauth_token = Some(path.as_str());
+        }
+        if lower.contains("/auth/")
+            || lower == "/auth"
+            || lower.ends_with("/login")
+            || lower.contains("/login/")
+            || lower.ends_with("/signin")
+            || lower.ends_with("/sign-in")
+            || lower.ends_with("/authenticate")
+        {
+            has_auth_or_login = true;
+        }
+        if refresh_path.is_none()
+            && (lower.ends_with("/auth/refresh") || lower.ends_with("/token/refresh"))
+        {
+            refresh_path = Some(path.as_str());
+        }
+    }
+
+    if oauth_authorize.is_some() || oauth_token.is_some() {
+        let auth_p = oauth_authorize.unwrap_or("/oauth/authorize");
+        let tok_p = oauth_token.unwrap_or("/oauth/token");
+        return AuthFlow::OAuth2Pkce {
+            authorize_url: format!("{base}{auth_p}"),
+            token_url: format!("{base}{tok_p}"),
+            scopes: Vec::new(),
+        };
+    }
+
+    if has_auth_or_login {
+        let env_prefix = cli_env_prefix(cli_name);
+        return AuthFlow::BearerToken {
+            env_var: format!("{env_prefix}_TOKEN"),
+            refresh_url: refresh_path.map(|p| format!("{base}{p}")),
+        };
+    }
+
+    AuthFlow::None
 }
 
 fn extract_distinct_api_origins(endpoints: &[String]) -> (String, Vec<String>) {
@@ -700,18 +875,11 @@ pub fn synthesize_from_ipa_bytes(
     .into_iter()
     .collect();
 
+    let auth = infer_mobile_auth_flow(cli_name, &base_url, &path_templates);
+
     for path_template in path_templates {
-        let method = if path_template == "/graphql" || path_template.starts_with("/graphql/") {
-            "POST"
-        } else {
-            "GET"
-        };
+        let (method, effects, destructive) = infer_mobile_http_method(&path_template);
         let command_path = unique_apk_command_path(method, &path_template, &mut seen_commands);
-        let effects = if method == "POST" {
-            Effects::NonIdempotent
-        } else {
-            Effects::ReadOnly
-        };
         let params = extract_path_params(&path_template);
 
         let rec = EvidenceRecord::new(
@@ -738,7 +906,7 @@ pub fn synthesize_from_ipa_bytes(
             output_kind: OutputKind::Data,
             cardinality: Some(Cardinality::Single),
             pagination: None,
-            destructive: false,
+            destructive,
             idempotency_header: None,
             static_headers: Vec::new(),
             params,
@@ -783,7 +951,7 @@ pub fn synthesize_from_ipa_bytes(
             policy,
             base_url,
             extra_origins,
-            auth: AuthFlow::None,
+            auth,
             endpoints,
             unknowns,
         },
@@ -1281,6 +1449,207 @@ fn decode_mutf8(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+fn is_flutter_libapp_entry(lower_name: &str) -> bool {
+    lower_name.starts_with("lib/") && lower_name.ends_with("/libapp.so")
+}
+
+fn is_react_native_bundle_entry(lower_name: &str) -> bool {
+    lower_name == "assets/index.android.bundle" || lower_name.ends_with("/index.android.bundle")
+}
+
+fn is_elf_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[0..4] == b"\x7fELF"
+}
+
+fn is_hermes_bytecode(bytes: &[u8]) -> bool {
+    bytes.len() >= HERMES_BYTECODE_MAGIC.len() && bytes[..8] == HERMES_BYTECODE_MAGIC
+}
+
+/// Deterministically selects a single Flutter `lib/<abi>/libapp.so` entry from an APK,
+/// preferring `arm64-v8a` -> `armeabi-v7a` -> `x86_64` -> `x86` -> lexicographically first ABI.
+fn select_preferred_flutter_libapp(entries: &[ZipEntry<'_>]) -> Option<String> {
+    let mut candidates: Vec<(String, String)> = entries
+        .iter()
+        .filter_map(|e| {
+            let lower = e.name.to_ascii_lowercase();
+            if is_flutter_libapp_entry(&lower) {
+                Some((lower, e.name.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    for preferred in FLUTTER_LIBAPP_PRIORITY {
+        if let Some((_, orig)) = candidates.iter().find(|(lower, _)| lower == preferred) {
+            return Some(orig.clone());
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.into_iter().next().map(|(_, orig)| orig)
+}
+
+/// Scans a Flutter AOT ELF snapshot (`libapp.so`, bounded to `MAX_DECOMPRESSED_ENTRY_BYTES`)
+/// for printable ASCII/UTF-8 strings containing API URLs or REST/GraphQL paths, filtering
+/// Dart/Flutter SDK and package URI noise.
+fn extract_flutter_libapp_endpoints(bytes: &[u8], out: &mut BTreeSet<String>) {
+    if !is_elf_magic(bytes) {
+        return;
+    }
+    let bounded = &bytes[..bytes.len().min(MAX_DECOMPRESSED_ENTRY_BYTES)];
+    scan_printable_ascii_endpoints(bounded, true, out);
+}
+
+/// Extracts API URLs and REST/GraphQL routes from a React Native `assets/index.android.bundle`
+/// (either Hermes HBC bytecode or plain JavaScript, bounded to `MAX_DECOMPRESSED_ENTRY_BYTES`).
+fn extract_react_native_bundle_endpoints(bytes: &[u8], out: &mut BTreeSet<String>) {
+    let bounded = &bytes[..bytes.len().min(MAX_DECOMPRESSED_ENTRY_BYTES)];
+    if is_hermes_bytecode(bounded) {
+        if let Some(strings) = extract_hermes_strings(bounded) {
+            for s in strings {
+                collect_endpoints_from_dex_string(&s, out);
+            }
+        } else {
+            scan_printable_ascii_endpoints(bounded, false, out);
+        }
+    } else {
+        let text = match std::str::from_utf8(bounded) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(bounded),
+        };
+        collect_endpoints_from_text(&text, out);
+    }
+}
+
+fn scan_printable_ascii_endpoints(
+    bounded: &[u8],
+    filter_dart_noise: bool,
+    out: &mut BTreeSet<String>,
+) {
+    let mut start: Option<usize> = None;
+
+    for (idx, &b) in bounded.iter().enumerate() {
+        let printable = (0x20..=0x7e).contains(&b);
+        if printable {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take()
+            && idx - s >= 4
+            && let Ok(text) = std::str::from_utf8(&bounded[s..idx])
+        {
+            if filter_dart_noise && is_dart_sdk_noise_string(text) {
+                continue;
+            }
+            collect_endpoints_from_dex_string(text, out);
+        }
+    }
+    if let Some(s) = start
+        && bounded.len() - s >= 4
+        && let Ok(text) = std::str::from_utf8(&bounded[s..])
+        && !(filter_dart_noise && is_dart_sdk_noise_string(text))
+    {
+        collect_endpoints_from_dex_string(text, out);
+    }
+}
+
+fn is_dart_sdk_noise_string(text: &str) -> bool {
+    text.starts_with("package:")
+        || text.starts_with("dart:")
+        || text.starts_with("org-dartlang-")
+        || text.starts_with("file:///")
+}
+
+fn align4(offset: usize) -> Option<usize> {
+    offset.checked_add(3).map(|v| v & !3)
+}
+
+/// Decodes the string table of a Hermes HBC bytecode bundle (`c6 1f bc 03 c1 03 19 1f`)
+/// in pure safe Rust, preserving exact string boundaries even though Hermes packs strings
+/// contiguously without NUL terminators.
+fn extract_hermes_strings(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.len() < 128 || !is_hermes_bytecode(bytes) {
+        return None;
+    }
+    let version = read_u32_le(bytes, 8)?;
+    let func_count = read_u32_le(bytes, 40)? as usize;
+    let string_kind_count = read_u32_le(bytes, 44)? as usize;
+    let identifier_count = read_u32_le(bytes, 48)? as usize;
+    let string_count = read_u32_le(bytes, 52)? as usize;
+    let overflow_count = read_u32_le(bytes, 56)? as usize;
+    let string_storage_size = read_u32_le(bytes, 60)? as usize;
+
+    if string_count == 0 || string_storage_size == 0 {
+        return None;
+    }
+
+    // Hermes HBC v96+ packs SmallFuncHeader into 12 bytes (3 u32s); earlier versions use 16 bytes.
+    let func_header_size = if version >= 96 { 12usize } else { 16usize };
+    let mut pos = 128usize;
+    pos = align4(pos.checked_add(func_count.checked_mul(func_header_size)?)?)?;
+    pos = align4(pos.checked_add(string_kind_count.checked_mul(4)?)?)?;
+    pos = align4(pos.checked_add(identifier_count.checked_mul(4)?)?)?;
+    let small_str_off = pos;
+    pos = align4(pos.checked_add(string_count.checked_mul(4)?)?)?;
+    let overflow_str_off = pos;
+    pos = align4(pos.checked_add(overflow_count.checked_mul(8)?)?)?;
+    let storage_off = pos;
+
+    if storage_off >= bytes.len() {
+        return None;
+    }
+
+    let count = string_count.min(MAX_HERMES_STRING_COUNT);
+    let mut out = Vec::with_capacity(count.min(4096));
+
+    for idx in 0..count {
+        let entry_off = small_str_off.checked_add(idx.checked_mul(4)?)?;
+        let val = read_u32_le(bytes, entry_off)?;
+        let is_utf16 = (val & 1) != 0;
+        let mut off = ((val >> 1) & 0x7f_ffff) as usize;
+        let mut len = ((val >> 24) & 0xff) as usize;
+
+        if len == 0xff {
+            let ov_off = overflow_str_off.checked_add(off.checked_mul(8)?)?;
+            off = read_u32_le(bytes, ov_off)? as usize;
+            len = read_u32_le(bytes, ov_off.checked_add(4)?)? as usize;
+        }
+        if len == 0 || len > MAX_HERMES_STRING_BYTES {
+            continue;
+        }
+        let start = storage_off.checked_add(off)?;
+        if is_utf16 {
+            let byte_len = len.checked_mul(2)?;
+            if byte_len > MAX_HERMES_STRING_BYTES {
+                continue;
+            }
+            let Some(raw) = bytes.get(start..start.checked_add(byte_len)?) else {
+                continue;
+            };
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair))
+                .collect();
+            out.push(String::from_utf16_lossy(&units));
+        } else {
+            let Some(raw) = bytes.get(start..start.checked_add(len)?) else {
+                continue;
+            };
+            if let Ok(s) = std::str::from_utf8(raw) {
+                out.push(s.to_string());
+            } else {
+                out.push(String::from_utf8_lossy(raw).into_owned());
+            }
+        }
+    }
+
+    if out.is_empty() { None } else { Some(out) }
+}
+
 fn is_scannable_text_entry(lower_name: &str) -> bool {
     lower_name.ends_with(".json")
         || lower_name.ends_with(".xml")
@@ -1293,7 +1662,8 @@ fn is_scannable_text_entry(lower_name: &str) -> bool {
 }
 
 /// Identifies APK archive entries that only contain license/library metadata, well-known
-/// protobuf descriptor definitions, or word dictionaries (never real app API endpoints).
+/// protobuf descriptor definitions, word dictionaries, or unrelated native `.so` libraries
+/// (never real app API endpoints; Flutter's `lib/<abi>/libapp.so` is explicitly preserved).
 fn is_noise_apk_entry(lower_name: &str) -> bool {
     lower_name.starts_with("meta-inf/")
         || lower_name.starts_with("google/protobuf/")
@@ -1305,6 +1675,7 @@ fn is_noise_apk_entry(lower_name: &str) -> bool {
         || lower_name.ends_with("/aboutlibraries.json")
         || lower_name == "aboutlibraries.json"
         || (lower_name.contains("/dictionaries/") && lower_name.ends_with(".txt"))
+        || (lower_name.ends_with(".so") && !is_flutter_libapp_entry(lower_name))
 }
 
 /// Detects Mikepenz AboutLibraries JSON resources even when R8/aapt2 obfuscates their path
@@ -1357,9 +1728,16 @@ fn is_valid_api_host(host: &str) -> bool {
     if !valid_tld_syntax {
         return false;
     }
-    !matches!(
+    if matches!(
         tld.as_str(),
         "css"
+            | "hortcut"
+            | "icon"
+            | "language"
+            | "style"
+            | "years"
+            | "deverror"
+            | "tld"
             | "jpg"
             | "jpeg"
             | "png"
@@ -1381,12 +1759,47 @@ fn is_valid_api_host(host: &str) -> bool {
             | "apk"
             | "zip"
             | "pdf"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "tgz"
+            | "dmg"
             | "xmlconstants"
             | "placeholder"
             | "local"
             | "internal"
             | "invalid"
-    )
+    ) {
+        return false;
+    }
+    if tld.starts_with("sock") || tld.starts_with("exe") || (tld.len() > 3 && tld.starts_with("dev"))
+    {
+        return false;
+    }
+    let real_longer_tlds = [
+        "community",
+        "company",
+        "computer",
+        "network",
+        "organic",
+        "compare",
+        "commerce",
+    ];
+    if !real_longer_tlds.contains(&tld.as_str()) {
+        for short_tld in ["com", "org", "net", "gov", "edu"] {
+            if tld.len() > short_tld.len() && tld.starts_with(short_tld) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn mobile_host_matches_domain(h: &str, domain: &str) -> bool {
+    h == domain
+        || (h.len() > domain.len()
+            && h.ends_with(domain)
+            && h.as_bytes()[h.len() - domain.len() - 1] == b'.')
 }
 
 fn url_regex() -> Option<&'static Regex> {
@@ -1423,6 +1836,44 @@ fn is_ignored_url(url_str: &str) -> bool {
     };
     let h = host.to_ascii_lowercase();
     if !is_valid_api_host(&h) {
+        return true;
+    }
+    const IGNORED_MOBILE_DOMAINS: &[&str] = &[
+        "liberapay.com",
+        "opencollective.com",
+        "paypal.me",
+        "patreon.com",
+        "ko-fi.com",
+        "discord.gg",
+        "t.me",
+        "reddit.com",
+        "twitter.com",
+        "instagram.com",
+        "threads.net",
+        "stackoverflow.com",
+        "choosealicense.com",
+        "unlicense.org",
+        "lwn.net",
+        "some.tld",
+        "in.appcenter.ms",
+        "cdn.jsdelivr.net",
+        "openfontlicense.org",
+        "google-analytics.com",
+        "cleaninsights.org",
+        "ftp.gnome.org",
+        "download.qemu.org",
+        "gnupg.org",
+        "codemirror.net",
+        "momentjs.com",
+        "unicode.org",
+    ];
+    if matches!(
+        h.as_str(),
+        "example.com" | "www.example.com" | "home.example.com" | "example.org" | "www.example.org"
+    ) || IGNORED_MOBILE_DOMAINS
+        .iter()
+        .any(|d| mobile_host_matches_domain(&h, d))
+    {
         return true;
     }
     if matches!(
@@ -1524,6 +1975,60 @@ fn is_ignored_url(url_str: &str) -> bool {
             | "docs.rs"
             | "via.placeholder.com"
             | "json-schema.org"
+            | "flutter.dev"
+            | "api.flutter.dev"
+            | "docs.flutter.dev"
+            | "pub.dev"
+            | "dart.dev"
+            | "reactnative.dev"
+            | "react.dev"
+            | "reactnavigation.org"
+            | "redux.js.org"
+            | "rnfirebase.io"
+            | "expo.dev"
+            | "docs.expo.dev"
+            | "docs.swmansion.com"
+            | "electronjs.org"
+            | "registry.npmjs.org"
+            | "npms.io"
+            | "typia.io"
+            | "nitro.margelo.com"
+            | "fb.me"
+            | "www.apple.com"
+            | "itunes.apple.com"
+            | "clients3.google.com"
+            | "codeberg.org"
+            | "bugs.chromium.org"
+            | "bugzilla.mozilla.org"
+            | "html.spec.whatwg.org"
+            | "developer.microsoft.com"
+            | "www.owasp.org"
+            | "www.android.com"
+            | "cdn.mathjax.org"
+            | "www.mathjax.org"
+            | "cdnjs.cloudflare.com"
+            | "www.jsdelivr.com"
+            | "app-measurement.com"
+            | "firebase-settings.crashlytics.com"
+            | "firebaseinstallations.googleapis.com"
+            | "pagead2.googlesyndication.com"
+            | "www.googleadservices.com"
+            | "bugsnag.com"
+            | "www.bugsnag.com"
+            | "docs.bugsnag.com"
+            | "notify.bugsnag.com"
+            | "sessions.bugsnag.com"
+            | "www.example.com"
+            | "foo.com"
+            | "goo.gl"
+            | "dev.to"
+            | "mathiasbynens.be"
+            | "mths.be"
+            | "modernizr.com"
+            | "www.andismith.com"
+            | "www.thespanner.co.uk"
+            | "dontkillmyapp.com"
+            | "drift.simonbinder.eu"
     ) || h.starts_with("127.")
         || h.ends_with(".github.io")
         || h.ends_with(".googlesource.com")
@@ -1544,6 +2049,7 @@ fn is_non_api_static_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     if lower.contains("/licenses")
         || lower.contains("/license")
+        || lower.contains("/legal/")
         || lower.contains("/blob/")
         || lower.contains("/raw/")
         || lower.contains("/sax/features/")
@@ -1564,9 +2070,10 @@ fn is_non_api_static_path(path: &str) -> bool {
     }
     const STATIC_EXTS: &[&str] = &[
         ".ttf", ".otf", ".woff", ".woff2", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
-        ".ico", ".pdf", ".md", ".txt", ".kt", ".java", ".swift", ".xml", ".xsd", ".dtd", ".html",
-        ".htm", ".css", ".zip", ".apk", ".jar", ".class", ".der", ".crl", ".plist", ".dmg",
-        ".trustcache", ".crt", ".cer", ".pem",
+        ".ico", ".pdf", ".md", ".txt", ".kt", ".java", ".swift", ".dart", ".xml", ".xsd", ".dtd",
+        ".html", ".htm", ".css", ".zip", ".apk", ".jar", ".class", ".der", ".crl", ".plist",
+        ".dmg", ".trustcache", ".crt", ".cer", ".pem", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz",
+        ".tar",
     ];
     STATIC_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
@@ -2520,7 +3027,7 @@ mod tests {
                 "oauth/token",
                 "v1/status/{id}",
                 // Real origins (HTTP should sort behind HTTPS)
-                "http://legacy.example.org",
+                "http://legacy.tusky.app",
                 "https://mastodon.social",
                 // Real-world SDK / XML / license / code-hosting noise found in compiled APKs
                 "http://apache.org/xml/features/disallow-doctype-decl",
@@ -2579,7 +3086,7 @@ mod tests {
         assert_eq!(bundle.target.base_url, "https://mastodon.social");
         assert_eq!(
             bundle.target.extra_origins,
-            vec!["http://legacy.example.org".to_string()]
+            vec!["http://legacy.tusky.app".to_string()]
         );
         // Deduplicated: /api/v1/timelines/home + 4 other unique routes = 5 endpoints
         assert_eq!(bundle.target.endpoints.len(), 5);
@@ -3040,5 +3547,428 @@ mod tests {
         assert_eq!(conf.score, 100);
         assert_eq!(conf.error_count, 0);
         assert_eq!(conf.warning_count, 0);
+    }
+
+    fn build_synthetic_hermes_hbc(version: u32, strings: &[&str]) -> Vec<u8> {
+        let mut storage = Vec::new();
+        let mut small_entries: Vec<u32> = Vec::with_capacity(strings.len());
+        let mut overflow_entries: Vec<(u32, u32)> = Vec::new();
+
+        for s in strings {
+            let off = storage.len() as u32;
+            let raw = s.as_bytes();
+            storage.extend_from_slice(raw);
+            if raw.len() < 0xff && off < (1 << 23) {
+                let packed = ((raw.len() as u32) << 24) | ((off & 0x7f_ffff) << 1);
+                small_entries.push(packed);
+            } else {
+                let ov_idx = overflow_entries.len() as u32;
+                overflow_entries.push((off, raw.len() as u32));
+                let packed = (0xffu32 << 24) | ((ov_idx & 0x7f_ffff) << 1);
+                small_entries.push(packed);
+            }
+        }
+
+        let mut buf = vec![0u8; 128];
+        buf[0..8].copy_from_slice(&HERMES_BYTECODE_MAGIC);
+        buf[8..12].copy_from_slice(&version.to_le_bytes());
+        // functionCount = 0, stringKindCount = 0, identifierCount = 0
+        buf[52..56].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+        buf[56..60].copy_from_slice(&(overflow_entries.len() as u32).to_le_bytes());
+        buf[60..64].copy_from_slice(&(storage.len() as u32).to_le_bytes());
+
+        for entry in small_entries {
+            buf.extend_from_slice(&entry.to_le_bytes());
+        }
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        for (off, len) in overflow_entries {
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+        }
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+        buf.extend_from_slice(&storage);
+
+        let total_len = buf.len() as u32;
+        buf[32..36].copy_from_slice(&total_len.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn flutter_multi_abi_libapp_elf_selects_arm64_and_filters_dart_and_so_noise() {
+        let mut arm64_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        for s in [
+            "https://photos.acme-flutter.example/v1/feed",
+            "/api/v2/albums",
+            "/assets/{id}/edits",
+            "package:flutter/src/widgets/framework.dart",
+            "package:openapi/api/assets_api.dart",
+            "dart:async",
+            "https://api.flutter.dev/flutter/material/Scaffold/of.html",
+            "https://docs.flutter.dev/release/breaking-changes",
+            "https://pub.dev/packages/http",
+            "http://schemas.android.com/apk/res/android",
+        ] {
+            arm64_elf.push(0);
+            arm64_elf.extend_from_slice(s.as_bytes());
+            arm64_elf.push(0);
+        }
+
+        let mut x86_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        x86_elf.push(0);
+        x86_elf.extend_from_slice(b"https://x86-only.acme.example/api/v1/wrong-abi");
+        x86_elf.push(0);
+
+        let mut libflutter_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        libflutter_elf.push(0);
+        libflutter_elf.extend_from_slice(b"https://libflutter-decoy.acme.example/api/v1/ignored");
+        libflutter_elf.push(0);
+
+        let apk = build_deflate_zip(
+            &[
+                ("lib/x86_64/libapp.so", &x86_elf),
+                ("lib/arm64-v8a/libapp.so", &arm64_elf),
+                ("lib/arm64-v8a/libflutter.so", &libflutter_elf),
+            ],
+            false,
+        );
+
+        assert_eq!(
+            inspect_android_apk_bytes("flutter.apk", &apk, PolicyMode::CleanRoom)
+                .unwrap_err()
+                .kind,
+            ErrorKind::PolicyDenied
+        );
+
+        let report =
+            inspect_android_apk_bytes("flutter.apk", &apk, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://photos.acme-flutter.example/v1/feed".to_string())
+        );
+        assert!(report.endpoints.contains(&"/api/v2/albums".to_string()));
+        assert!(report.endpoints.contains(&"/assets/{id}/edits".to_string()));
+        assert!(
+            !report.endpoints.iter().any(|e| {
+                e.contains("x86-only.acme.example")
+                    || e.contains("libflutter-decoy.acme.example")
+                    || e.contains("flutter.dev")
+                    || e.contains("pub.dev")
+                    || e.contains("package:")
+                    || e.contains("dart:")
+            }),
+            "unexpected ABI/noise endpoints leaked: {:?}",
+            report.endpoints
+        );
+
+        let bundle1 = synthesize_from_apk_bytes(
+            "flutter-cli",
+            "flutter.apk",
+            &apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle1.target.base_url, "https://photos.acme-flutter.example");
+        let conf = validate_clispec(&compile_target_to_clispec(&bundle1.target));
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+        assert_eq!(conf.error_count, 0);
+        assert_eq!(conf.warning_count, 0);
+
+        let bundle2 = synthesize_from_apk_bytes(
+            "flutter-cli",
+            "flutter.apk",
+            &apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string_pretty(&bundle1.target).unwrap(),
+            serde_json::to_string_pretty(&bundle2.target).unwrap()
+        );
+    }
+
+    #[test]
+    fn react_native_hermes_bytecode_and_plain_js_bundles_extract_cleanly() {
+        // 1. Hermes HBC v98 bundle with packed adjacent strings (no NUL terminators)
+        let hbc = build_synthetic_hermes_hbc(
+            98,
+            &[
+                "https://chat.acme-rn.example/api/v1/info",
+                "/api/v1/rooms.upload",
+                "The", // adjacent to /api/v1/rooms.upload in Hermes storage without NUL
+                "/api/v1/settings.public",
+                "/graphql",
+                "https://reactnavigation.org/docs/setup",
+                "https://docs.expo.dev/versions/latest/sdk/notifications/",
+                "https://docs.swmansion.com/react-native-reanimated/docs/fundamentals",
+                "https://notify.bugsnag.com/v1/events",
+            ],
+        );
+        let hbc_apk = build_deflate_zip(&[("assets/index.android.bundle", &hbc)], false);
+
+        let hbc_report =
+            inspect_android_apk_bytes("rn-hermes.apk", &hbc_apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert!(
+            hbc_report
+                .endpoints
+                .contains(&"https://chat.acme-rn.example/api/v1/info".to_string())
+        );
+        assert!(
+            hbc_report
+                .endpoints
+                .contains(&"/api/v1/rooms.upload".to_string())
+        );
+        assert!(
+            !hbc_report
+                .endpoints
+                .iter()
+                .any(|e| e.contains("rooms.uploadThe")),
+            "Hermes string boundary bleed detected: {:?}",
+            hbc_report.endpoints
+        );
+        assert!(
+            hbc_report
+                .endpoints
+                .contains(&"/api/v1/settings.public".to_string())
+        );
+        assert!(hbc_report.endpoints.contains(&"/graphql".to_string()));
+        assert!(
+            !hbc_report.endpoints.iter().any(|e| {
+                e.contains("reactnavigation.org")
+                    || e.contains("docs.expo.dev")
+                    || e.contains("docs.swmansion.com")
+                    || e.contains("bugsnag.com")
+            }),
+            "unexpected RN SDK noise leaked: {:?}",
+            hbc_report.endpoints
+        );
+
+        let hbc_bundle = synthesize_from_apk_bytes(
+            "rn-hermes-cli",
+            "rn-hermes.apk",
+            &hbc_apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(hbc_bundle.target.base_url, "https://chat.acme-rn.example");
+        let hbc_conf = validate_clispec(&compile_target_to_clispec(&hbc_bundle.target));
+        assert!(hbc_conf.valid, "clispec findings: {:#?}", hbc_conf.findings);
+        assert_eq!(hbc_conf.score, 100);
+        assert_eq!(hbc_conf.error_count, 0);
+        assert_eq!(hbc_conf.warning_count, 0);
+
+        // 2. Plain JS React Native bundle
+        let js_bundle = br#"
+            const BASE = "https://api.acme-js.example/v1/messages";
+            fetch("/api/v2/channels/{channelId}");
+            const DOC = "https://react.dev/errors/123";
+        "#;
+        let js_apk = build_deflate_zip(&[("assets/index.android.bundle", js_bundle)], false);
+        let js_bundle_spec = synthesize_from_apk_bytes(
+            "rn-js-cli",
+            "rn-js.apk",
+            &js_apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(js_bundle_spec.target.base_url, "https://api.acme-js.example");
+        let js_paths: BTreeSet<&str> = js_bundle_spec
+            .target
+            .endpoints
+            .iter()
+            .map(|e| e.path_template.as_str())
+            .collect();
+        assert!(js_paths.contains("/v1/messages"));
+        assert!(js_paths.contains("/api/v2/channels/{channelId}"));
+        let js_conf = validate_clispec(&compile_target_to_clispec(&js_bundle_spec.target));
+        assert_eq!(js_conf.score, 100);
+        assert_eq!(js_conf.error_count, 0);
+        assert_eq!(js_conf.warning_count, 0);
+    }
+
+    #[test]
+    fn mobile_filters_pseudo_tlds_tarballs_and_social_donation_hosts() {
+        let dex = build_synthetic_dex(
+            b"039",
+            &[
+                "https://api.tusky.app/api/v1/timelines/home",
+                // Malformed pseudo-TLDs
+                "http://www.css",
+                "http://www.hortcut",
+                "http://www.icon",
+                "http://www.language",
+                "http://www.style",
+                "http://www.years",
+                "https://tuf-repo-cdn.sigstore.deverror",
+                // Archive / tarball downloads
+                "https://downloads.tusky.app/spice-gtk-0.36.tar.bz2",
+                "https://downloads.tusky.app/libgcrypt-1.8.4.tar.gz",
+                "https://downloads.tusky.app/bundle.tgz",
+                "https://downloads.tusky.app/release.zip",
+                "https://downloads.tusky.app/installer.dmg",
+                // Social / donation / example / docs / telemetry hosts
+                "https://liberapay.com/fossify",
+                "https://opencollective.com/fossify",
+                "https://paypal.me/fossify",
+                "https://patreon.com/fossify",
+                "https://ko-fi.com/aidoku",
+                "https://discord.gg/9u8cc5zk3s",
+                "https://t.me/fossify",
+                "https://www.reddit.com/r/fossify",
+                "https://twitter.com/aidoku",
+                "https://instagram.com/aidoku",
+                "https://threads.net/@aidoku",
+                "https://stackoverflow.com/questions/42",
+                "https://example.com/api/v1/test",
+                "https://home.example.com:8123/api/v1/states",
+                "https://example.org/test",
+                "https://choosealicense.com/licenses/gpl-3.0",
+                "https://unlicense.org/",
+                "https://lwn.net/Articles/123",
+                "http://some.tld/path",
+                "https://in.appcenter.ms/logs",
+                "https://cdn.jsdelivr.net/npm/lib",
+                "https://openfontlicense.org/",
+                "https://www.google-analytics.com/collect",
+                "https://metrics.cleaninsights.org/ci",
+                "https://ftp.gnome.org/pub/GNOME/sources/lib.tar.xz",
+                "https://download.qemu.org/qemu.tar.bz2",
+                "https://www.gnupg.org/ftp/gcrypt/libgcrypt.tar.gz",
+                "https://codemirror.net/",
+                "https://momentjs.com/",
+                "https://unicode.org/",
+            ],
+        );
+        let apk = build_deflate_zip(&[("classes.dex", &dex)], false);
+        let report =
+            inspect_android_apk_bytes("clean-mobile.apk", &apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(
+            report.endpoints,
+            vec!["https://api.tusky.app/api/v1/timelines/home".to_string()]
+        );
+    }
+
+    #[test]
+    fn mobile_infers_http_methods_and_oauth2_bearer_auth_flows() {
+        // 1. Android APK with OAuth2 endpoints + POST / PATCH / DELETE / GET action routes
+        let dex = build_synthetic_dex(
+            b"039",
+            &[
+                "https://mastodon.social",
+                "oauth/authorize",
+                "oauth/token",
+                "api/v1/accounts/{id}/block",
+                "api/v1/accounts/{id}/follow",
+                "api/v1/accounts/update_credentials",
+                "api/v1/tokens/revoke",
+                "api/v1/items/{id}/delete",
+                "api/v1/verify-email",
+                "api/v1/timelines/home",
+            ],
+        );
+        let apk = build_deflate_zip(&[("classes.dex", &dex)], false);
+        let apk_bundle = synthesize_from_apk_bytes(
+            "tusky-cli",
+            "tusky.apk",
+            &apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+
+        assert_eq!(
+            apk_bundle.target.auth,
+            AuthFlow::OAuth2Pkce {
+                authorize_url: "https://mastodon.social/oauth/authorize".to_string(),
+                token_url: "https://mastodon.social/oauth/token".to_string(),
+                scopes: Vec::new(),
+            }
+        );
+
+        let by_path = |p: &str| {
+            apk_bundle
+                .target
+                .endpoints
+                .iter()
+                .find(|e| e.path_template == p)
+                .unwrap_or_else(|| panic!("missing endpoint {p}"))
+        };
+        assert_eq!(by_path("/api/v1/accounts/{id}/block").method, "POST");
+        assert_eq!(by_path("/api/v1/accounts/{id}/follow").method, "POST");
+        assert_eq!(by_path("/api/v1/verify-email").method, "POST");
+        assert_eq!(
+            by_path("/api/v1/accounts/update_credentials").method,
+            "PATCH"
+        );
+        assert_eq!(by_path("/api/v1/tokens/revoke").method, "DELETE");
+        assert!(by_path("/api/v1/tokens/revoke").destructive);
+        assert_eq!(by_path("/api/v1/items/{id}/delete").method, "DELETE");
+        assert!(by_path("/api/v1/items/{id}/delete").destructive);
+        assert_eq!(by_path("/api/v1/timelines/home").method, "GET");
+
+        let apk_conf = validate_clispec(&compile_target_to_clispec(&apk_bundle.target));
+        assert!(apk_conf.valid, "clispec findings: {:#?}", apk_conf.findings);
+        assert_eq!(apk_conf.score, 100);
+
+        // 2. iOS IPA with /auth/login + PUT / POST / DELETE action routes -> BearerToken auth
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>app.aidoku.Aidoku</string>
+</dict></plist>"#;
+        let mut macho = vec![0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0];
+        macho.extend_from_slice(
+            b"\0https://api.aidoku.app/api/v1/auth/login\0\
+            /api/v1/authenticate\0\
+            /api/v1/files/upload\0\
+            /api/v1/items/put\0\
+            /api/v1/sessions/remove\0",
+        );
+        let ipa = build_deflate_zip(
+            &[
+                ("Payload/Aidoku.app/Info.plist", plist),
+                ("Payload/Aidoku.app/Aidoku", &macho),
+            ],
+            false,
+        );
+        let ipa_bundle = synthesize_from_ipa_bytes(
+            "aidoku-cli",
+            "Aidoku.ipa",
+            &ipa,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ipa_bundle.target.auth,
+            AuthFlow::BearerToken {
+                env_var: "AIDOKU_CLI_TOKEN".to_string(),
+                refresh_url: None,
+            }
+        );
+
+        let ipa_by_path = |p: &str| {
+            ipa_bundle
+                .target
+                .endpoints
+                .iter()
+                .find(|e| e.path_template == p)
+                .unwrap_or_else(|| panic!("missing endpoint {p}"))
+        };
+        assert_eq!(ipa_by_path("/api/v1/auth/login").method, "POST");
+        assert_eq!(ipa_by_path("/api/v1/authenticate").method, "POST");
+        assert_eq!(ipa_by_path("/api/v1/files/upload").method, "POST");
+        assert_eq!(ipa_by_path("/api/v1/items/put").method, "PUT");
+        assert_eq!(ipa_by_path("/api/v1/sessions/remove").method, "DELETE");
+        assert!(ipa_by_path("/api/v1/sessions/remove").destructive);
+
+        let ipa_conf = validate_clispec(&compile_target_to_clispec(&ipa_bundle.target));
+        assert!(ipa_conf.valid, "clispec findings: {:#?}", ipa_conf.findings);
+        assert_eq!(ipa_conf.score, 100);
     }
 }

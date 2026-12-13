@@ -160,7 +160,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                 policy_used: policy,
                 discovered_origins: report.api_origins,
                 discovered_endpoints: report.endpoints.len(),
-                auth_detected: AuthFlow::None,
+                auth_detected: report.auth_detected,
                 evidence_count,
                 residual_unknowns: vec![ResidualUnknown {
                     id: "unk_web_frontend_wire_capture".to_string(),
@@ -670,7 +670,7 @@ pub fn synthesize_from_openapi(
         .and_then(serde_json::Value::as_str)
         .unwrap_or(cli_name);
 
-    let auth = infer_openapi_auth_flow(&val, cli_name);
+    let auth = infer_openapi_auth_flow(&val, cli_name, &base_url);
 
     let mut ledger = EvidenceLedger::new();
     let mut endpoints = Vec::new();
@@ -689,6 +689,14 @@ pub fn synthesize_from_openapi(
             let summary = op
                 .get("summary")
                 .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    op.get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("{method} {path_tpl}"));
             let effects = match method.as_str() {
@@ -926,9 +934,42 @@ const RPC_TRAILING_VERBS: &[&str] = &[
     "generate",
 ];
 
+fn strip_format_extension(seg: &str) -> &str {
+    let lower = seg.to_ascii_lowercase();
+    if lower.ends_with(".json") && seg.len() > 5 {
+        &seg[..seg.len() - 5]
+    } else if lower.ends_with(".xml") && seg.len() > 4 {
+        &seg[..seg.len() - 4]
+    } else {
+        seg
+    }
+}
+
 fn sanitize_command_segment(seg: &str) -> String {
-    let cleaned = seg.replace('_', "-");
-    let trimmed = cleaned.trim_matches('-');
+    let stripped = strip_format_extension(seg);
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut out = String::with_capacity(stripped.len() + 4);
+    let mut prev_sep = true;
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && !prev_sep {
+                let prev = chars[i - 1];
+                let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+                if prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_is_lower)
+                {
+                    out.push('-');
+                }
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
     if trimmed.is_empty() {
         "root".to_string()
     } else {
@@ -950,11 +991,11 @@ pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
         && segs.len() >= 2
         && let Some(&last_seg) = segs.last()
     {
-        let last_lower = last_seg.to_ascii_lowercase();
+        let last_lower = strip_format_extension(last_seg).to_ascii_lowercase();
         if RPC_TRAILING_VERBS.contains(&last_lower.as_str()) {
             let resource = segs[..segs.len() - 1]
                 .iter()
-                .map(|s| sanitize_command_segment(&s.to_ascii_lowercase()))
+                .map(|s| sanitize_command_segment(s))
                 .collect::<Vec<_>>()
                 .join("-");
             let resource = sanitize_command_segment(&resource);
@@ -1407,7 +1448,43 @@ fn extract_openapi_params(
     (params, media_type)
 }
 
-fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow {
+fn resolve_oauth_url(base_url: &str, raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    url::Url::parse(base_url)
+        .and_then(|base| base.join(trimmed))
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
+fn openapi_scheme_priority(root: &serde_json::Value, raw_scheme: &serde_json::Value) -> u8 {
+    let scheme = resolve_openapi_ref(root, raw_scheme);
+    match scheme.get("type").and_then(serde_json::Value::as_str) {
+        Some("http") => {
+            let hs = scheme
+                .get("scheme")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match hs.as_str() {
+                "bearer" => 0,
+                "basic" => 2,
+                _ => 4,
+            }
+        }
+        Some("oauth2") => 1,
+        Some("basic") => 2,
+        Some("apiKey") => 3,
+        _ => 4,
+    }
+}
+
+fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str, base_url: &str) -> AuthFlow {
     let Some(schemes) = root
         .get("components")
         .and_then(|c| c.get("securitySchemes"))
@@ -1421,24 +1498,50 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow
     };
 
     let env_prefix = cli_name.to_ascii_uppercase().replace('-', "_");
-    // Prefer schemes referenced in top-level `security`, then fall back to sorted scheme keys.
+    // Prefer schemes referenced first in top-level `security` array; then fall back to
+    // remaining defined schemes ordered by scheme priority (`bearer` > `oauth2` > `basic` > `apiKey`)
+    // rather than arbitrary lexicographical key order.
     let mut ordered_keys: Vec<&str> = Vec::new();
     if let Some(sec_arr) = root.get("security").and_then(serde_json::Value::as_array) {
         for req in sec_arr {
             if let Some(obj) = req.as_object() {
-                for key in obj.keys() {
-                    if !ordered_keys.contains(&key.as_str()) {
-                        ordered_keys.push(key.as_str());
+                let mut req_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                req_keys.sort_by(|a, b| {
+                    let pa = schemes
+                        .get(*a)
+                        .map(|s| openapi_scheme_priority(root, s))
+                        .unwrap_or(5);
+                    let pb = schemes
+                        .get(*b)
+                        .map(|s| openapi_scheme_priority(root, s))
+                        .unwrap_or(5);
+                    pa.cmp(&pb).then_with(|| a.cmp(b))
+                });
+                for key in req_keys {
+                    if !ordered_keys.contains(&key) {
+                        ordered_keys.push(key);
                     }
                 }
             }
         }
     }
-    for key in schemes.keys() {
-        if !ordered_keys.contains(&key.as_str()) {
-            ordered_keys.push(key.as_str());
-        }
-    }
+    let mut fallback_keys: Vec<&str> = schemes
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ordered_keys.contains(k))
+        .collect();
+    fallback_keys.sort_by(|a, b| {
+        let pa = schemes
+            .get(*a)
+            .map(|s| openapi_scheme_priority(root, s))
+            .unwrap_or(5);
+        let pb = schemes
+            .get(*b)
+            .map(|s| openapi_scheme_priority(root, s))
+            .unwrap_or(5);
+        pa.cmp(&pb).then_with(|| a.cmp(b))
+    });
+    ordered_keys.extend(fallback_keys);
 
     for key in ordered_keys {
         let Some(raw_scheme) = schemes.get(key) else {
@@ -1461,6 +1564,16 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow
                         refresh_url: None,
                     };
                 }
+                if http_scheme == "basic" {
+                    return AuthFlow::BasicAuth {
+                        env_var: format!("{env_prefix}_BASIC_AUTH"),
+                    };
+                }
+            }
+            "basic" => {
+                return AuthFlow::BasicAuth {
+                    env_var: format!("{env_prefix}_BASIC_AUTH"),
+                };
             }
             "apiKey" => {
                 let placement = match scheme.get("in").and_then(serde_json::Value::as_str) {
@@ -1487,16 +1600,20 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow
                         .get("authorizationCode")
                         .and_then(serde_json::Value::as_object)
                     {
-                        let authorize_url = auth_code
-                            .get("authorizationUrl")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let token_url = auth_code
-                            .get("tokenUrl")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
+                        let authorize_url = resolve_oauth_url(
+                            base_url,
+                            auth_code
+                                .get("authorizationUrl")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(""),
+                        );
+                        let token_url = resolve_oauth_url(
+                            base_url,
+                            auth_code
+                                .get("tokenUrl")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(""),
+                        );
                         let scopes = auth_code
                             .get("scopes")
                             .and_then(serde_json::Value::as_object)
@@ -1511,7 +1628,8 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow
                     let refresh_url = flows
                         .values()
                         .find_map(|f| f.get("tokenUrl").and_then(serde_json::Value::as_str))
-                        .map(ToString::to_string);
+                        .map(|u| resolve_oauth_url(base_url, u))
+                        .filter(|u| !u.is_empty());
                     return AuthFlow::BearerToken {
                         env_var: format!("{env_prefix}_TOKEN"),
                         refresh_url,
@@ -1522,16 +1640,20 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow
                     .get("flow")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let authorize_url = scheme
-                    .get("authorizationUrl")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let token_url = scheme
-                    .get("tokenUrl")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let authorize_url = resolve_oauth_url(
+                    base_url,
+                    scheme
+                        .get("authorizationUrl")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(""),
+                );
+                let token_url = resolve_oauth_url(
+                    base_url,
+                    scheme
+                        .get("tokenUrl")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(""),
+                );
                 if flow == "accessCode" && (!authorize_url.is_empty() || !token_url.is_empty()) {
                     let scopes = scheme
                         .get("scopes")
@@ -3301,6 +3423,7 @@ emulator-5554\tdevice
             "host": "petstore.swagger.io",
             "basePath": "/v2",
             "schemes": ["http", "https"],
+            "security": [{ "api_key": [] }],
             "securityDefinitions": {
                 "api_key": { "type": "apiKey", "name": "api_key", "in": "header" },
                 "petstore_auth": {
@@ -3468,6 +3591,248 @@ emulator-5554\tdevice
         assert!(ext.json_ld_types.contains(&"WebSite".to_string()));
         assert!(ext.json_ld_types.contains(&"Organization".to_string()));
         assert!(ext.api_routes.contains(&"/api/v2/deployments".to_string()));
+    }
+
+    #[test]
+    fn openapi_empty_and_whitespace_summary_falls_back_and_passes_clispec_100() {
+        let spec = r#"{
+            "swagger": "2.0",
+            "info": { "title": "RottenTomatoes", "version": "1.0" },
+            "host": "api.rottentomatoes.com",
+            "basePath": "/api/public/v1.0",
+            "schemes": ["https"],
+            "paths": {
+                "/lists.json": {
+                    "get": {
+                        "summary": "",
+                        "description": "   "
+                    }
+                },
+                "/lists/dvds.json": {
+                    "get": {
+                        "summary": "   ",
+                        "description": "List DVD collections"
+                    }
+                }
+            }
+        }"#;
+
+        let bundle = synthesize_from_openapi("rt-cli", "rt.json", spec, PolicyMode::CleanRoom)
+            .unwrap();
+        let by_cmd: BTreeMap<&str, &EndpointSpec> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| (e.command_path.as_str(), e))
+            .collect();
+
+        assert_eq!(by_cmd["lists list"].description, "GET /lists.json");
+        assert_eq!(by_cmd["dvds list"].description, "List DVD collections");
+
+        let clispec = compile_target_to_clispec(&bundle.target);
+        let report = validate_clispec(&clispec);
+        assert!(report.valid, "clispec findings: {:?}", report.findings);
+        assert_eq!(report.score, 100);
+    }
+
+    #[test]
+    fn openapi_and_swagger_detect_http_basic_auth() {
+        let oas3 = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "Twilio" },
+            "servers": [{ "url": "https://api.twilio.com" }],
+            "components": {
+                "securitySchemes": {
+                    "accountSid_authToken": { "type": "http", "scheme": "basic" }
+                }
+            },
+            "paths": {
+                "/2010-04-01/Accounts.json": { "get": { "summary": "List accounts" } }
+            }
+        }"#;
+        let b3 = synthesize_from_openapi("twilio-cli", "twilio.json", oas3, PolicyMode::CleanRoom)
+            .unwrap();
+        assert_eq!(
+            b3.target.auth,
+            AuthFlow::BasicAuth {
+                env_var: "TWILIO_CLI_BASIC_AUTH".to_string(),
+            }
+        );
+
+        let sw2 = r#"{
+            "swagger": "2.0",
+            "info": { "title": "LegacyBasic" },
+            "host": "api.legacy.test",
+            "securityDefinitions": {
+                "basicAuth": { "type": "basic" }
+            },
+            "paths": {
+                "/items": { "get": { "summary": "List items" } }
+            }
+        }"#;
+        let b2 = synthesize_from_openapi("legacy-cli", "legacy.json", sw2, PolicyMode::CleanRoom)
+            .unwrap();
+        assert_eq!(
+            b2.target.auth,
+            AuthFlow::BasicAuth {
+                env_var: "LEGACY_CLI_BASIC_AUTH".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn openapi_resolves_relative_oauth2_urls_against_base_url() {
+        let spec = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "BritBox" },
+            "servers": [{ "url": "https://api.britbox.test/v3" }],
+            "components": {
+                "securitySchemes": {
+                    "oauthPassword": {
+                        "type": "oauth2",
+                        "flows": {
+                            "password": {
+                                "tokenUrl": "/account/authorization",
+                                "scopes": {}
+                            }
+                        }
+                    }
+                }
+            },
+            "paths": {
+                "/shows": { "get": { "summary": "List shows" } }
+            }
+        }"#;
+        let bundle = synthesize_from_openapi("bb-cli", "bb.json", spec, PolicyMode::CleanRoom)
+            .unwrap();
+        assert_eq!(
+            bundle.target.auth,
+            AuthFlow::BearerToken {
+                env_var: "BB_CLI_TOKEN".to_string(),
+                refresh_url: Some("https://api.britbox.test/account/authorization".to_string()),
+            }
+        );
+
+        let pkce_spec = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "PkceRelative" },
+            "servers": [{ "url": "https://auth.example.test/api" }],
+            "components": {
+                "securitySchemes": {
+                    "oauth": {
+                        "type": "oauth2",
+                        "flows": {
+                            "authorizationCode": {
+                                "authorizationUrl": "/oauth/authorize",
+                                "tokenUrl": "/oauth/token",
+                                "scopes": { "read": "Read access" }
+                            }
+                        }
+                    }
+                }
+            },
+            "paths": {
+                "/me": { "get": { "summary": "Get profile" } }
+            }
+        }"#;
+        let pkce_bundle = synthesize_from_openapi(
+            "pkce-cli",
+            "pkce.json",
+            pkce_spec,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+        assert_eq!(
+            pkce_bundle.target.auth,
+            AuthFlow::OAuth2Pkce {
+                authorize_url: "https://auth.example.test/oauth/authorize".to_string(),
+                token_url: "https://auth.example.test/oauth/token".to_string(),
+                scopes: vec!["read".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn openapi_multi_auth_prefers_top_level_security_then_scheme_priority() {
+        // Without top-level `security`, bearer/oauth2/basic beat arbitrary lexicographically-earlier apiKey schemes.
+        let no_top_security = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "MultiAuthFallback" },
+            "servers": [{ "url": "https://api.multi.test" }],
+            "components": {
+                "securitySchemes": {
+                    "Customkey2": { "type": "apiKey", "in": "header", "name": "X-2" },
+                    "bearerAuth": { "type": "http", "scheme": "bearer" },
+                    "oauthCode": {
+                        "type": "oauth2",
+                        "flows": {
+                            "authorizationCode": {
+                                "authorizationUrl": "https://api.multi.test/auth",
+                                "tokenUrl": "https://api.multi.test/token",
+                                "scopes": {}
+                            }
+                        }
+                    }
+                }
+            },
+            "paths": { "/records": { "get": { "summary": "List records" } } }
+        }"#;
+        let b1 = synthesize_from_openapi(
+            "multi-cli",
+            "multi.json",
+            no_top_security,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+        assert_eq!(
+            b1.target.auth,
+            AuthFlow::BearerToken {
+                env_var: "MULTI_CLI_TOKEN".to_string(),
+                refresh_url: None,
+            }
+        );
+
+        // With explicit top-level `security`, the first referenced scheme wins.
+        let with_top_security = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "MultiAuthExplicit" },
+            "servers": [{ "url": "https://api.multi.test" }],
+            "security": [{ "zApiKey": [] }, { "aBearer": [] }],
+            "components": {
+                "securitySchemes": {
+                    "aBearer": { "type": "http", "scheme": "bearer" },
+                    "zApiKey": { "type": "apiKey", "in": "header", "name": "X-Custom-Key" }
+                }
+            },
+            "paths": { "/records": { "get": { "summary": "List records" } } }
+        }"#;
+        let b2 = synthesize_from_openapi(
+            "multi-cli",
+            "multi2.json",
+            with_top_security,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+        assert_eq!(
+            b2.target.auth,
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Header,
+                name: "X-Custom-Key".to_string(),
+                env_var: "MULTI_CLI_API_KEY".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn derive_command_path_strips_json_xml_and_kebab_cases_pascal_case() {
+        assert_eq!(derive_command_path("GET", "/2010-04-01/Accounts.json"), "accounts list");
+        assert_eq!(derive_command_path("GET", "/lists.json"), "lists list");
+        assert_eq!(
+            derive_command_path("GET", "/2010-04-01/Accounts/{Sid}/AuthorizedConnectApps.json"),
+            "authorized-connect-apps list"
+        );
+        assert_eq!(derive_command_path("GET", "/v1/Feeds.xml"), "feeds list");
+        assert_eq!(derive_command_path("POST", "/v1/UserProfiles"), "user-profiles create");
     }
 }
 

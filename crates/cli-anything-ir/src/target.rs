@@ -40,6 +40,9 @@ pub enum AuthFlow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refresh_url: Option<String>,
     },
+    BasicAuth {
+        env_var: String,
+    },
     OAuth2Pkce {
         authorize_url: String,
         token_url: String,

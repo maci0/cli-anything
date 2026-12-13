@@ -848,6 +848,9 @@ fn build_obligations_file(bundle: &SynthesisBundle) -> ObligationsFile {
             AuthFlow::BearerToken { env_var, .. } => {
                 format!("Bearer token sourced from ${env_var}")
             }
+            AuthFlow::BasicAuth { env_var } => {
+                format!("HTTP Basic Auth credentials sourced from ${env_var}")
+            }
             AuthFlow::OAuth2Pkce { token_url, .. } => {
                 format!("OAuth2 PKCE flow ({token_url})")
             }
