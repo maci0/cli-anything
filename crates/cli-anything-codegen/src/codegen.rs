@@ -539,9 +539,9 @@ struct Cli {{
     #[arg(long = "read-only", global = true)]
     read_only: bool,
 
-    /// Maximum bytes for structured JSON output before spilling to a temp file
-    #[arg(long = "max-bytes", default_value_t = 65536, global = true)]
-    max_bytes: usize,
+    /// Maximum bytes for structured JSON output before spilling to a temp file (default: 65536)
+    #[arg(long = "max-bytes", global = true)]
+    max_bytes: Option<usize>,
 
     #[command(subcommand)]
     command: Commands,
@@ -555,9 +555,11 @@ struct GlobalOpts {{
     no_input: bool,
     read_only: bool,
     max_bytes: usize,
+    max_bytes_explicit: Option<usize>,
 }}
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::enum_variant_names)]
 enum Commands {{
     /// Print clispec v0.3 schema (offline, zero auth)
     #[command(name = "schema")]
@@ -614,7 +616,8 @@ fn main() {{
         quiet: cli.quiet,
         no_input: cli.no_input,
         read_only: cli.read_only || runtime::is_truthy_env(READ_ONLY_ENV),
-        max_bytes: cli.max_bytes,
+        max_bytes: cli.max_bytes.unwrap_or(65536),
+        max_bytes_explicit: cli.max_bytes,
     }};
     let global = &global_opts;
 
@@ -628,16 +631,6 @@ fn main() {{
     match result {{
         Ok(runtime::CommandOutput::Data(val)) => {{
             if let Err(err) = runtime::emit_value(&val, global.format, global.max_bytes) {{
-                runtime::emit_error(&err, global.format);
-                std::process::exit(err.exit_code());
-            }}
-        }}
-        Ok(runtime::CommandOutput::RawJson(val)) => {{
-            let effective = match global.format {{
-                runtime::ResolvedFormat::Text => runtime::ResolvedFormat::Json,
-                other => other,
-            }};
-            if let Err(err) = runtime::emit_value(&val, effective, global.max_bytes) {{
                 runtime::emit_error(&err, global.format);
                 std::process::exit(err.exit_code());
             }}
@@ -667,7 +660,7 @@ fn effective_base_url() -> String {{
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
 }}
 
-fn handle_schema(subpath: &[String], _global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{
+fn handle_schema(subpath: &[String], global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{
     let mut doc: Value = serde_json::from_str(EMBEDDED_CLISPEC).map_err(|e| {{
         runtime::CliError::new(runtime::ErrorKind::Internal, format!("invalid embedded schema: {{e}}"))
     }})?;
@@ -683,7 +676,13 @@ fn handle_schema(subpath: &[String], _global: &GlobalOpts) -> Result<runtime::Co
                 .is_some_and(|n| n == trimmed || n.starts_with(&with_space))
         }});
     }}
-    Ok(runtime::CommandOutput::RawJson(doc))
+    let effective = match global.format {{
+        runtime::ResolvedFormat::Text => runtime::ResolvedFormat::Json,
+        other => other,
+    }};
+    // Schema output must never spill under the default 64 KiB cap; honor explicit --max-bytes if requested.
+    runtime::emit_value(&doc, effective, global.max_bytes_explicit.unwrap_or(0))?;
+    Ok(runtime::CommandOutput::Done)
 }}
 
 fn handle_doctor(global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{
@@ -847,7 +846,6 @@ mod runtime {
 
     pub enum CommandOutput {
         Data(Value),
-        RawJson(Value),
         Opaque(Vec<u8>),
         Stream(String),
         Done,
@@ -2549,7 +2547,7 @@ fn emit_trie_level<'a>(
             );
 
             extra_enums.push_str(&format!(
-                "#[derive(Debug, Subcommand)]\nenum {child_enum} {{\n{child_variants}}}\n\n"
+                "#[derive(Debug, Subcommand)]\n#[allow(clippy::enum_variant_names)]\nenum {child_enum} {{\n{child_variants}}}\n\n"
             ));
             extra_enums.push_str(&format!(
                 "fn {child_dispatch}(cmd: {child_enum}, global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{\n    match cmd {{\n{child_arms}    }}\n}}\n\n"
@@ -2581,6 +2579,28 @@ fn emit_trie_level<'a>(
     }
 }
 
+fn is_command_reserved_flag(ep: &EndpointSpec, flag_no_dashes: &str) -> bool {
+    if RESERVED_GLOBAL_FLAGS.contains(&flag_no_dashes) {
+        return true;
+    }
+    if flag_no_dashes == "dry-run" && ep.effects != Effects::ReadOnly {
+        return true;
+    }
+    if flag_no_dashes == "yes" && ep.destructive {
+        return true;
+    }
+    if flag_no_dashes == "fields"
+        && ep.output_kind == OutputKind::Data
+        && ep.cardinality == Some(Cardinality::Unbounded)
+    {
+        return true;
+    }
+    if flag_no_dashes == "idempotency-key" && ep.effects == Effects::NonIdempotent {
+        return true;
+    }
+    false
+}
+
 fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> {
     let struct_name = format!("EndpointArgs{id}");
     let handler_fn = format!("handle_endpoint_{id}");
@@ -2603,14 +2623,23 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
             } else {
                 trimmed
             };
-            let long_name = if RESERVED_GLOBAL_FLAGS.contains(&candidate.as_str()) {
+            let base_long = if is_command_reserved_flag(ep, &candidate) {
                 format!("param-{candidate}")
             } else {
                 candidate
             };
-            if !used_flags.insert(long_name.clone()) {
-                continue;
-            }
+            let long_name = if used_flags.insert(base_long.clone()) {
+                base_long
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let disambig = format!("{base_long}-{suffix}");
+                    if used_flags.insert(disambig.clone()) {
+                        break disambig;
+                    }
+                    suffix += 1;
+                }
+            };
             (Some(long_name.clone()), long_name)
         } else {
             let base = if p.cli_flag.is_empty() {
@@ -3390,4 +3419,326 @@ mod tests {
             "GlobalOpts.no_input must suppress dead_code for targets with zero destructive commands"
         );
     }
+
+    #[test]
+    fn handles_reserved_global_and_control_flag_collisions_and_rust_keywords() {
+        use cli_anything_ir::ParamSpec;
+
+        let colliding_names = [
+            "output",
+            "quiet",
+            "no-input",
+            "read-only",
+            "max-bytes",
+            "help",
+            "version",
+            "dry-run",
+            "yes",
+            "fields",
+            "idempotency-key",
+            "type",
+            "ref",
+            "match",
+            "in",
+            "box",
+            "move",
+            "loop",
+            "self",
+        ];
+
+        let mut params: Vec<ParamSpec> = colliding_names
+            .iter()
+            .map(|name| ParamSpec {
+                name: (*name).to_string(),
+                cli_flag: format!("--{name}"),
+                location: ParamLocation::Query,
+                param_type: "string".to_string(),
+                required: false,
+                description: Some(format!("Param {name}")),
+            })
+            .collect();
+        // Also add a duplicate parameter name to ensure disambiguation instead of dropping.
+        params.push(ParamSpec {
+            name: "output".to_string(),
+            cli_flag: "--output".to_string(),
+            location: ParamLocation::Header,
+            param_type: "string".to_string(),
+            required: false,
+            description: Some("Duplicate output header".to_string()),
+        });
+
+        let ep = EndpointSpec {
+            command_path: "items delete".to_string(),
+            description: "Delete items with colliding params".to_string(),
+            method: "POST".to_string(),
+            path_template: "/items/{id}".to_string(),
+            effects: Effects::NonIdempotent,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Unbounded),
+            pagination: None,
+            destructive: true,
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params,
+            output_fields: Vec::new(),
+            media_type: None,
+            evidence_ids: Vec::new(),
+        };
+
+        let plan = build_endpoint_plan(&ep, 1);
+
+        // Built-in control flags MUST still be bound with their canonical BindingKind!
+        assert!(plan.bindings.iter().any(|b| matches!(b.kind, BindingKind::DryRun) && b.clap_long.as_deref() == Some("dry-run")));
+        assert!(plan.bindings.iter().any(|b| matches!(b.kind, BindingKind::Yes) && b.clap_long.as_deref() == Some("yes")));
+        assert!(plan.bindings.iter().any(|b| matches!(b.kind, BindingKind::Fields) && b.clap_long.as_deref() == Some("fields")));
+        assert!(plan.bindings.iter().any(|b| matches!(b.kind, BindingKind::IdempotencyKey) && b.clap_long.as_deref() == Some("idempotency-key")));
+
+        // Colliding API params must be namespaced to `param-*` and duplicates disambiguated.
+        let param_longs: BTreeSet<&str> = plan
+            .bindings
+            .iter()
+            .filter(|b| matches!(b.kind, BindingKind::Param { .. }))
+            .filter_map(|b| b.clap_long.as_deref())
+            .collect();
+        assert!(param_longs.contains("param-output"));
+        assert!(param_longs.contains("param-output-2"));
+        assert!(param_longs.contains("param-dry-run"));
+        assert!(param_longs.contains("param-yes"));
+        assert!(param_longs.contains("param-fields"));
+        assert!(param_longs.contains("param-idempotency-key"));
+
+        // All field identifiers must be unique and prefixed with `arg_` (no raw Rust keyword collisions).
+        let field_idents: BTreeSet<&str> = plan.bindings.iter().map(|b| b.field_ident.as_str()).collect();
+        assert_eq!(field_idents.len(), plan.bindings.len());
+        assert!(field_idents.iter().all(|id| id.starts_with("arg_")));
+    }
+
+    #[test]
+    fn render_minimal_skill_avoids_skl011_secret_argv_flags_and_passes_100_endpoint_budget() {
+        use crate::skill::{SkillBudget, lint_skill, render_minimal_skill};
+        use cli_anything_ir::ParamSpec;
+
+        let mut endpoints = Vec::new();
+        // First read & write & delete endpoints intentionally require secret-named argv flags!
+        endpoints.push(EndpointSpec {
+            command_path: "basic-auth get".to_string(),
+            description: "Basic auth check".to_string(),
+            method: "GET".to_string(),
+            path_template: "/basic-auth/{user}/{passwd}".to_string(),
+            effects: Effects::ReadOnly,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            destructive: false,
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params: vec![
+                ParamSpec {
+                    name: "user".to_string(),
+                    cli_flag: "--user".to_string(),
+                    location: ParamLocation::Path,
+                    param_type: "string".to_string(),
+                    required: true,
+                    description: None,
+                },
+                ParamSpec {
+                    name: "passwd".to_string(),
+                    cli_flag: "--passwd".to_string(),
+                    location: ParamLocation::Path,
+                    param_type: "string".to_string(),
+                    required: true,
+                    description: None,
+                },
+            ],
+            output_fields: Vec::new(),
+            media_type: None,
+            evidence_ids: Vec::new(),
+        });
+        for i in 1..100 {
+            endpoints.push(EndpointSpec {
+                command_path: format!("resource-{i} list"),
+                description: format!("List resource {i}"),
+                method: "GET".to_string(),
+                path_template: format!("/v1/resource-{i}"),
+                effects: Effects::ReadOnly,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                destructive: false,
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params: Vec::new(),
+                output_fields: Vec::new(),
+                media_type: None,
+                evidence_ids: Vec::new(),
+            });
+        }
+
+        let target = TargetSpec {
+            schema_version: 1,
+            cli_name: "mega-api-cli".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Large 100-endpoint API".to_string(),
+            kind: TargetKind::Spec,
+            policy: PolicyMode::CleanRoom,
+            base_url: "https://api.example.com".to_string(),
+            extra_origins: Vec::new(),
+            auth: AuthFlow::None,
+            endpoints,
+            unknowns: Vec::new(),
+        };
+        let base_spec = compile_target_to_clispec(&target);
+        let spec = enrich_clispec(&target, &base_spec);
+        let skill = render_minimal_skill(&target, &spec);
+        let report = lint_skill(&skill, Some(&spec), &SkillBudget::default());
+
+        assert!(report.passed, "SKILL.md lint findings: {:?}", report.findings);
+        assert!(report.findings.is_empty(), "expected 0 findings, got {:?}", report.findings);
+        assert!(report.body_words <= 200, "body_words={}", report.body_words);
+        assert!(report.estimated_tokens <= 450, "tokens={}", report.estimated_tokens);
+        assert!(!skill.contains("--passwd "), "must never emit secret flag in recipes");
+    }
+
+    #[test]
+    fn large_cli_with_shared_prefix_subcommands_passes_clippy_and_emits_unspilled_schema() {
+        use std::process::Command;
+
+        let mut endpoints = Vec::new();
+        // Group with shared-prefix variants (`Get*`) that would trigger clippy::enum_variant_names
+        // without #[allow(clippy::enum_variant_names)] on generated SubCmd* enums.
+        for suffix in ["repos", "branches", "commits", "tags"] {
+            endpoints.push(EndpointSpec {
+                command_path: format!("git-provider get-{suffix}"),
+                description: format!("Fetch {suffix} from the connected git provider"),
+                method: "GET".to_string(),
+                path_template: format!("/ipc/git-provider/get-{suffix}"),
+                effects: Effects::ReadOnly,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Unbounded),
+                pagination: None,
+                destructive: false,
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params: Vec::new(),
+                output_fields: Vec::new(),
+                media_type: None,
+                evidence_ids: Vec::new(),
+            });
+        }
+
+        // Add enough endpoints so clispec.v0.3.json comfortably exceeds the 65536-byte default --max-bytes.
+        for i in 0..160 {
+            endpoints.push(EndpointSpec {
+                command_path: format!("collection-{i:03} list-items"),
+                description: format!(
+                    "List items in collection {i:03} with deterministic pagination and schema metadata"
+                ),
+                method: "GET".to_string(),
+                path_template: format!("/ipc/collection-{i:03}/items"),
+                effects: Effects::ReadOnly,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                destructive: false,
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params: Vec::new(),
+                output_fields: Vec::new(),
+                media_type: None,
+                evidence_ids: Vec::new(),
+            });
+        }
+
+        let target = TargetSpec {
+            schema_version: 1,
+            cli_name: "large-desk-cli".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Large desktop CLI regression target".to_string(),
+            kind: TargetKind::Desktop,
+            policy: PolicyMode::CleanRoom,
+            base_url: "https://localhost:8443".to_string(),
+            extra_origins: Vec::new(),
+            auth: AuthFlow::None,
+            endpoints,
+            unknowns: Vec::new(),
+        };
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "cli_anything_large_schema_regression_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let artifacts = crate::generate_workspace_artifacts(&target, &out_dir)
+            .expect("generate_workspace_artifacts failed");
+
+        let clispec_bytes = std::fs::read(&artifacts.clispec_path).expect("read clispec.v0.3.json");
+        assert!(
+            clispec_bytes.len() > 65536,
+            "expected >64 KiB clispec for spill regression, got {} bytes",
+            clispec_bytes.len()
+        );
+
+        let shared_target = std::env::temp_dir().join("cli_anything_codegen_e2e_target");
+
+        // 1. Must compile cleanly under strict clippy (-D warnings).
+        let clippy = Command::new("cargo")
+            .args(["clippy", "--all-targets", "--", "-D", "warnings"])
+            .current_dir(&artifacts.cli_dir)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .output()
+            .expect("failed to invoke cargo clippy");
+        assert!(
+            clippy.status.success(),
+            "large generated crate failed clippy:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&clippy.stdout),
+            String::from_utf8_lossy(&clippy.stderr)
+        );
+
+        // 2. Generated conformance tests (including embedded_schema_is_valid_clispec_v03_json) must pass.
+        let test_out = Command::new("cargo")
+            .args(["test"])
+            .current_dir(&artifacts.cli_dir)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .output()
+            .expect("failed to invoke cargo test");
+        assert!(
+            test_out.status.success(),
+            "large generated crate tests failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&test_out.stdout),
+            String::from_utf8_lossy(&test_out.stderr)
+        );
+
+        // 3. Running `schema` directly (with default 64 KiB --max-bytes cap) must emit full unspilled JSON.
+        let bin = shared_target.join("debug").join("large-desk-cli");
+        let schema_out = Command::new(&bin)
+            .args(["schema"])
+            .output()
+            .expect("failed to run generated binary schema");
+        assert!(
+            schema_out.status.success(),
+            "schema failed: {}",
+            String::from_utf8_lossy(&schema_out.stderr)
+        );
+        assert!(
+            schema_out.stdout.len() > 65536,
+            "expected full unspilled schema >64 KiB, got {} bytes",
+            schema_out.stdout.len()
+        );
+        let schema_val: serde_json::Value =
+            serde_json::from_slice(&schema_out.stdout).expect("schema output must be valid JSON");
+        assert!(
+            schema_val.get("spilled").is_none(),
+            "schema output must never spill to disk"
+        );
+        assert_eq!(schema_val["clispec"], "0.3");
+        assert!(
+            schema_val["commands"]
+                .as_array()
+                .is_some_and(|cmds| cmds.len() >= 164),
+            "expected all generated commands in schema output"
+        );
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
 }
+

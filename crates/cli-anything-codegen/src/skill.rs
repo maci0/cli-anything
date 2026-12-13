@@ -400,7 +400,7 @@ pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> Stri
     body.push_str(&table_rows);
     if omitted > 0 {
         let more_line = format!("\n+{omitted} more commands: run `{cli} schema`.\n");
-        if used_words + count_words(&more_line) <= 172 {
+        if used_words + count_words(&more_line) <= 172 && used_chars + more_line.len() <= 1600 {
             body.push_str(&more_line);
         }
     }
@@ -524,15 +524,32 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
     out
 }
 
+fn has_required_secret_flag(ep: &EndpointSpec) -> bool {
+    ep.params.iter().any(|p| {
+        p.required
+            && SECRET_ARGV_FLAGS.contains(&p.cli_flag.to_ascii_lowercase().as_str())
+    })
+}
+
 fn build_recipes(target: &TargetSpec, spec: &CliSpecDocument) -> String {
     let cli = &target.cli_name;
     let mut lines: Vec<String> = Vec::new();
 
-    // Pick a read/list endpoint if available.
+    // Pick a read/list endpoint if available (preferring endpoints without secret-named required flags).
     if let Some(ep) = target
         .endpoints
         .iter()
-        .find(|e| e.effects == Effects::ReadOnly && e.cardinality == Some(Cardinality::Unbounded))
+        .find(|e| {
+            e.effects == Effects::ReadOnly
+                && e.cardinality == Some(Cardinality::Unbounded)
+                && !has_required_secret_flag(e)
+        })
+        .or_else(|| {
+            target
+                .endpoints
+                .iter()
+                .find(|e| e.effects == Effects::ReadOnly && !has_required_secret_flag(e))
+        })
         .or_else(|| {
             target
                 .endpoints
@@ -553,7 +570,19 @@ fn build_recipes(target: &TargetSpec, spec: &CliSpecDocument) -> String {
     if let Some(ep) = target
         .endpoints
         .iter()
-        .find(|e| e.effects == Effects::NonIdempotent)
+        .find(|e| e.effects == Effects::NonIdempotent && !has_required_secret_flag(e))
+        .or_else(|| {
+            target
+                .endpoints
+                .iter()
+                .find(|e| e.effects != Effects::ReadOnly && !has_required_secret_flag(e))
+        })
+        .or_else(|| {
+            target
+                .endpoints
+                .iter()
+                .find(|e| e.effects == Effects::NonIdempotent)
+        })
         .or_else(|| {
             target
                 .endpoints
@@ -572,7 +601,11 @@ fn build_recipes(target: &TargetSpec, spec: &CliSpecDocument) -> String {
     }
 
     // If destructive endpoint is distinct from the mutating one already added, show --yes --dry-run.
-    if let Some(ep) = target.endpoints.iter().find(|e| e.destructive)
+    if let Some(ep) = target
+        .endpoints
+        .iter()
+        .find(|e| e.destructive && !has_required_secret_flag(e))
+        .or_else(|| target.endpoints.iter().find(|e| e.destructive))
         && spec.commands.iter().any(|c| c.name == ep.command_path)
         && !lines
             .iter()
@@ -596,6 +629,9 @@ fn append_required_example_flags(cmd: &mut String, ep: &EndpointSpec, max_flags:
     let mut added = 0usize;
     for p in &ep.params {
         if !p.required || added >= max_flags {
+            continue;
+        }
+        if SECRET_ARGV_FLAGS.contains(&p.cli_flag.to_ascii_lowercase().as_str()) {
             continue;
         }
         let sample = match p.param_type.as_str() {

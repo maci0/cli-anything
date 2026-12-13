@@ -95,6 +95,8 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         || lower.ends_with(".jsx")
     {
         (TargetKind::Web, "js-bundle")
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        (TargetKind::Web, "web-html")
     } else if lower.ends_with(".json") || lower.ends_with(".yaml") || lower.ends_with(".yml") {
         (TargetKind::Spec, "openapi-or-json")
     } else if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -246,17 +248,52 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             })
         }
         "openapi-or-json" => {
+            let is_swagger2 = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("swagger")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|s| s.starts_with("2."))
+                })
+                .unwrap_or(false);
             let bundle = synthesize_from_openapi("preview", &path_str, &raw, policy)?;
             Ok(InspectionSummary {
                 input: path_str,
                 detected_kind: kind,
-                format: "openapi-3".to_string(),
+                format: if is_swagger2 {
+                    "swagger-2".to_string()
+                } else {
+                    "openapi-3".to_string()
+                },
                 policy_used: policy,
                 discovered_origins: vec![bundle.target.base_url],
                 discovered_endpoints: bundle.target.endpoints.len(),
                 auth_detected: bundle.target.auth,
                 evidence_count: bundle.ledger.len(),
                 residual_unknowns: bundle.target.unknowns,
+            })
+        }
+        "web-html" => {
+            let extraction = extract_web_hydration(&raw);
+            let evidence_count = extraction.api_routes.len()
+                + extraction.json_ld_types.len()
+                + usize::from(extraction.next_build_id.is_some());
+            Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: Vec::new(),
+                discovered_endpoints: extraction.api_routes.len(),
+                auth_detected: AuthFlow::None,
+                evidence_count,
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_html_wire_capture".to_string(),
+                    kind: "runtime_wire_capture".to_string(),
+                    question: "Static HTML hydration inspection discovered routes/metadata without live wire responses.".to_string(),
+                    suggested_action: "Record a HAR 1.2 capture or supply an OpenAPI/Swagger spec to verify schemas and auth.".to_string(),
+                    resolved: false,
+                }],
             })
         }
         "graphql-sdl" => {
@@ -506,7 +543,7 @@ pub fn synthesize_from_har(
     })
 }
 
-/// Synthesizes a [`TargetSpec`] from an OpenAPI 3.x JSON specification (`CleanRoom`).
+/// Synthesizes a [`TargetSpec`] from an OpenAPI 3.x or Swagger 2.0 JSON specification (`CleanRoom`).
 pub fn synthesize_from_openapi(
     cli_name: &str,
     source_name: &str,
@@ -521,14 +558,7 @@ pub fn synthesize_from_openapi(
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| ToolError::new(ErrorKind::Usage, "OpenAPI document missing 'paths' object"))?;
 
-    let base_url = val
-        .get("servers")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|s| s.first())
-        .and_then(|s| s.get("url"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("https://api.example.com")
-        .to_string();
+    let base_url = resolve_openapi_base_url(&val);
 
     let title = val
         .get("info")
@@ -792,6 +822,16 @@ const RPC_TRAILING_VERBS: &[&str] = &[
     "generate",
 ];
 
+fn sanitize_command_segment(seg: &str) -> String {
+    let cleaned = seg.replace('_', "-");
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "root".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
     let segs: Vec<&str> = path_template
         .split('/')
@@ -810,14 +850,18 @@ pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
         if RPC_TRAILING_VERBS.contains(&last_lower.as_str()) {
             let resource = segs[..segs.len() - 1]
                 .iter()
-                .map(|s| s.replace('_', "-").to_ascii_lowercase())
+                .map(|s| sanitize_command_segment(&s.to_ascii_lowercase()))
                 .collect::<Vec<_>>()
                 .join("-");
+            let resource = sanitize_command_segment(&resource);
             return format!("{resource} {last_lower}");
         }
     }
 
-    let resource = segs.last().copied().unwrap_or("root").replace('_', "-");
+    let resource = segs
+        .last()
+        .map(|s| sanitize_command_segment(s))
+        .unwrap_or_else(|| "root".to_string());
     let verb = match (method, has_trailing_param) {
         ("GET", false) => "list",
         ("GET", true) => "get",
@@ -851,6 +895,91 @@ pub(crate) fn deduplicate_command_paths(endpoints: &mut [EndpointSpec]) {
             suffix += 1;
         }
     }
+}
+
+fn resolve_openapi_base_url(val: &serde_json::Value) -> String {
+    // 1. OpenAPI 3.x `servers` array (preferring first absolute http/https URL; expanding server variables).
+    if let Some(servers) = val.get("servers").and_then(serde_json::Value::as_array) {
+        let mut first_relative: Option<String> = None;
+        for srv in servers {
+            let Some(raw_url) = srv.get("url").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let mut expanded = raw_url.trim().to_string();
+            if expanded.is_empty() {
+                continue;
+            }
+            if let Some(vars) = srv.get("variables").and_then(serde_json::Value::as_object) {
+                for (var_name, var_def) in vars {
+                    if let Some(default_val) =
+                        var_def.get("default").and_then(serde_json::Value::as_str)
+                    {
+                        expanded = expanded.replace(&format!("{{{var_name}}}"), default_val);
+                    }
+                }
+            }
+            if expanded.starts_with("http://") || expanded.starts_with("https://") {
+                let trimmed = expanded.trim_end_matches('/');
+                return if trimmed.is_empty() {
+                    "https://api.example.com".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+            }
+            if first_relative.is_none() {
+                first_relative = Some(expanded);
+            }
+        }
+        if let Some(rel) = first_relative {
+            let rel_path = rel.trim_end_matches('/');
+            if rel_path.is_empty() {
+                return "https://api.example.com".to_string();
+            }
+            if rel_path.starts_with('/') {
+                return format!("https://api.example.com{rel_path}");
+            }
+            return format!("https://api.example.com/{rel_path}");
+        }
+    }
+
+    // 2. Swagger 2.0 `host` + `basePath` + `schemes`.
+    if let Some(host) = val
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        let scheme = val
+            .get("schemes")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                let strs: Vec<&str> = arr
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect();
+                if strs.iter().any(|s| s.eq_ignore_ascii_case("https")) {
+                    "https"
+                } else {
+                    strs.first().copied().unwrap_or("https")
+                }
+            })
+            .unwrap_or("https");
+        let base_path = val
+            .get("basePath")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let clean_path = base_path.trim_end_matches('/');
+        if clean_path.is_empty() {
+            return format!("{scheme}://{host}");
+        }
+        if clean_path.starts_with('/') {
+            return format!("{scheme}://{host}{clean_path}");
+        }
+        return format!("{scheme}://{host}/{clean_path}");
+    }
+
+    "https://api.example.com".to_string()
 }
 
 fn resolve_openapi_ref<'a>(
@@ -916,6 +1045,63 @@ fn openapi_schema_type(root: &serde_json::Value, schema: Option<&serde_json::Val
     }
 }
 
+fn extract_schema_body_params(
+    root: &serde_json::Value,
+    raw_schema: &serde_json::Value,
+    seen_flags: &mut BTreeSet<String>,
+    params: &mut Vec<ParamSpec>,
+) -> usize {
+    let schema = resolve_openapi_ref(root, raw_schema);
+    let mut added = 0usize;
+
+    // Support `allOf` composition in OpenAPI 3 / Swagger 2.0 body schemas.
+    if let Some(all_of) = schema.get("allOf").and_then(serde_json::Value::as_array) {
+        for sub in all_of {
+            added += extract_schema_body_params(root, sub, seen_flags, params);
+        }
+    }
+
+    let required_props: BTreeSet<&str> = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(props) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (prop_name, raw_prop_schema) in props {
+            let flag = to_kebab_flag(prop_name);
+            if !seen_flags.insert(flag.clone()) {
+                continue;
+            }
+            let prop_schema = resolve_openapi_ref(root, raw_prop_schema);
+            let param_type = openapi_schema_type(root, Some(prop_schema));
+            let description = prop_schema
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| Some(format!("JSON request body field '{prop_name}'")));
+            params.push(ParamSpec {
+                name: prop_name.clone(),
+                cli_flag: flag,
+                location: ParamLocation::Body,
+                param_type,
+                required: required_props.contains(prop_name.as_str()),
+                description,
+            });
+            added += 1;
+        }
+    }
+
+    added
+}
+
 fn extract_openapi_params(
     root: &serde_json::Value,
     path_template: &str,
@@ -924,38 +1110,30 @@ fn extract_openapi_params(
 ) -> (Vec<ParamSpec>, Option<String>) {
     let mut params = Vec::new();
     let mut seen_flags: BTreeSet<String> = BTreeSet::new();
+    let mut media_type: Option<String> = None;
 
     let op_params = op.get("parameters").and_then(serde_json::Value::as_array);
-    let combined = path_params
+    let all_raw_params: Vec<&serde_json::Value> = path_params
         .into_iter()
         .flatten()
-        .chain(op_params.into_iter().flatten());
+        .chain(op_params.into_iter().flatten())
+        .map(|p| resolve_openapi_ref(root, p))
+        .collect();
 
-    for raw_param in combined {
-        let param = resolve_openapi_ref(root, raw_param);
+    // Pass 1: Process `in: "path"` parameters first so they are never shadowed by query/body params.
+    for param in &all_raw_params {
+        if param.get("in").and_then(serde_json::Value::as_str) != Some("path") {
+            continue;
+        }
         let Some(name) = param.get("name").and_then(serde_json::Value::as_str) else {
             continue;
-        };
-        let location = match param.get("in").and_then(serde_json::Value::as_str) {
-            Some("path") => ParamLocation::Path,
-            Some("query") => ParamLocation::Query,
-            Some("header") => ParamLocation::Header,
-            Some("cookie") => ParamLocation::Cookie,
-            _ => continue,
         };
         let flag = to_kebab_flag(name);
         if !seen_flags.insert(flag.clone()) {
             continue;
         }
-        let required = if location == ParamLocation::Path {
-            true
-        } else {
-            param
-                .get("required")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        };
-        let param_type = openapi_schema_type(root, param.get("schema"));
+        // OpenAPI 3 uses `param.schema.type`; Swagger 2.0 puts `type` directly on `param`.
+        let param_type = openapi_schema_type(root, param.get("schema").or(Some(*param)));
         let description = param
             .get("description")
             .and_then(serde_json::Value::as_str)
@@ -963,9 +1141,9 @@ fn extract_openapi_params(
         params.push(ParamSpec {
             name: name.to_string(),
             cli_flag: flag,
-            location,
+            location: ParamLocation::Path,
             param_type,
-            required,
+            required: true,
             description,
         });
     }
@@ -987,50 +1165,136 @@ fn extract_openapi_params(
         }
     }
 
-    let mut media_type = None;
-    if let Some(raw_body) = op.get("requestBody") {
-        let body = resolve_openapi_ref(root, raw_body);
-        if let Some(json_media) = body
-            .get("content")
-            .and_then(|c| c.get("application/json"))
-        {
-            media_type = Some("application/json".to_string());
-            if let Some(raw_schema) = json_media.get("schema") {
-                let schema = resolve_openapi_ref(root, raw_schema);
-                let required_props: BTreeSet<&str> = schema
+    // Pass 2: Process query, header, cookie, Swagger 2.0 `formData`, and Swagger 2.0 `body` params.
+    for param in &all_raw_params {
+        let Some(in_loc) = param.get("in").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        match in_loc {
+            "path" => continue,
+            "query" | "header" | "cookie" => {
+                let Some(name) = param.get("name").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let location = match in_loc {
+                    "query" => ParamLocation::Query,
+                    "header" => ParamLocation::Header,
+                    _ => ParamLocation::Cookie,
+                };
+                let flag = to_kebab_flag(name);
+                if !seen_flags.insert(flag.clone()) {
+                    continue;
+                }
+                let required = param
                     .get("required")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some(props) = schema
-                    .get("properties")
-                    .and_then(serde_json::Value::as_object)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let param_type = openapi_schema_type(root, param.get("schema").or(Some(*param)));
+                let description = param
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string);
+                params.push(ParamSpec {
+                    name: name.to_string(),
+                    cli_flag: flag,
+                    location,
+                    param_type,
+                    required,
+                    description,
+                });
+            }
+            "formData" => {
+                let Some(name) = param.get("name").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let raw_type = param.get("type").and_then(serde_json::Value::as_str);
+                if raw_type == Some("file") {
+                    media_type = Some("multipart/form-data".to_string());
+                } else if media_type.is_none() {
+                    media_type = Some("application/x-www-form-urlencoded".to_string());
+                }
+                let flag = to_kebab_flag(name);
+                if !seen_flags.insert(flag.clone()) {
+                    continue;
+                }
+                let required = param
+                    .get("required")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let param_type = openapi_schema_type(root, param.get("schema").or(Some(*param)));
+                let description = param
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string);
+                params.push(ParamSpec {
+                    name: name.to_string(),
+                    cli_flag: flag,
+                    location: ParamLocation::Body,
+                    param_type,
+                    required,
+                    description,
+                });
+            }
+            "body" => {
+                if media_type.is_none() {
+                    media_type = Some("application/json".to_string());
+                }
+                let extracted = if let Some(raw_schema) = param.get("schema") {
+                    extract_schema_body_params(root, raw_schema, &mut seen_flags, &mut params)
+                } else {
+                    0
+                };
+                if extracted == 0
+                    && let Some(name) = param.get("name").and_then(serde_json::Value::as_str)
                 {
-                    for (prop_name, raw_prop_schema) in props {
-                        let flag = to_kebab_flag(prop_name);
-                        if !seen_flags.insert(flag.clone()) {
-                            continue;
-                        }
-                        let prop_schema = resolve_openapi_ref(root, raw_prop_schema);
-                        let param_type = openapi_schema_type(root, Some(prop_schema));
-                        let description = prop_schema
+                    let flag = to_kebab_flag(name);
+                    if seen_flags.insert(flag.clone()) {
+                        let required = param
+                            .get("required")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let param_type = openapi_schema_type(root, param.get("schema"));
+                        let description = param
                             .get("description")
                             .and_then(serde_json::Value::as_str)
                             .map(ToString::to_string)
-                            .or_else(|| Some(format!("JSON request body field '{prop_name}'")));
+                            .or_else(|| Some(format!("Request body parameter '{name}'")));
                         params.push(ParamSpec {
-                            name: prop_name.clone(),
+                            name: name.to_string(),
                             cli_flag: flag,
                             location: ParamLocation::Body,
                             param_type,
-                            required: required_props.contains(prop_name.as_str()),
+                            required,
                             description,
                         });
                     }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 3: OpenAPI 3.x `requestBody`.
+    if let Some(raw_body) = op.get("requestBody") {
+        let body = resolve_openapi_ref(root, raw_body);
+        if let Some(content) = body.get("content").and_then(serde_json::Value::as_object) {
+            let chosen = content
+                .get("application/json")
+                .map(|m| ("application/json", m))
+                .or_else(|| {
+                    content
+                        .get("application/x-www-form-urlencoded")
+                        .map(|m| ("application/x-www-form-urlencoded", m))
+                })
+                .or_else(|| {
+                    content
+                        .get("multipart/form-data")
+                        .map(|m| ("multipart/form-data", m))
+                });
+            if let Some((mt, media_obj)) = chosen {
+                media_type = Some(mt.to_string());
+                if let Some(raw_schema) = media_obj.get("schema") {
+                    extract_schema_body_params(root, raw_schema, &mut seen_flags, &mut params);
                 }
             }
         }
@@ -1044,6 +1308,10 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow
         .get("components")
         .and_then(|c| c.get("securitySchemes"))
         .and_then(serde_json::Value::as_object)
+        .or_else(|| {
+            root.get("securityDefinitions")
+                .and_then(serde_json::Value::as_object)
+        })
     else {
         return AuthFlow::None;
     };
@@ -1109,6 +1377,7 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow
                 };
             }
             "oauth2" => {
+                // OpenAPI 3.x `flows` object
                 if let Some(flows) = scheme.get("flows").and_then(serde_json::Value::as_object) {
                     if let Some(auth_code) = flows
                         .get("authorizationCode")
@@ -1144,6 +1413,42 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str) -> AuthFlow
                         refresh_url,
                     };
                 }
+                // Swagger 2.0 flat `flow` / `authorizationUrl` / `tokenUrl` / `scopes`
+                let flow = scheme
+                    .get("flow")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let authorize_url = scheme
+                    .get("authorizationUrl")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let token_url = scheme
+                    .get("tokenUrl")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if flow == "accessCode" && (!authorize_url.is_empty() || !token_url.is_empty()) {
+                    let scopes = scheme
+                        .get("scopes")
+                        .and_then(serde_json::Value::as_object)
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    return AuthFlow::OAuth2Pkce {
+                        authorize_url,
+                        token_url,
+                        scopes,
+                    };
+                }
+                let refresh_url = if token_url.is_empty() {
+                    None
+                } else {
+                    Some(token_url)
+                };
+                return AuthFlow::BearerToken {
+                    env_var: format!("{env_prefix}_TOKEN"),
+                    refresh_url,
+                };
             }
             _ => {}
         }
@@ -2878,6 +3183,184 @@ emulator-5554\tdevice
         assert_eq!(report.score, 100);
         assert!(report.findings.is_empty());
     }
+
+    #[test]
+    fn synthesizes_swagger_2_0_host_basepath_schemes_body_formdata_and_security_definitions() {
+        let swagger2 = r##"{
+            "swagger": "2.0",
+            "info": { "title": "Swagger Petstore", "version": "1.0.7" },
+            "host": "petstore.swagger.io",
+            "basePath": "/v2",
+            "schemes": ["http", "https"],
+            "securityDefinitions": {
+                "api_key": { "type": "apiKey", "name": "api_key", "in": "header" },
+                "petstore_auth": {
+                    "type": "oauth2",
+                    "authorizationUrl": "https://petstore.swagger.io/oauth/authorize",
+                    "flow": "implicit",
+                    "scopes": { "write:pets": "modify pets" }
+                }
+            },
+            "definitions": {
+                "Pet": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "id": { "type": "integer" },
+                        "name": { "type": "string", "description": "Pet name" }
+                    }
+                }
+            },
+            "paths": {
+                "/pet": {
+                    "post": {
+                        "summary": "Add a new pet",
+                        "parameters": [
+                            { "in": "body", "name": "body", "required": true, "schema": { "$ref": "#/definitions/Pet" } }
+                        ]
+                    }
+                },
+                "/pet/{petId}": {
+                    "get": {
+                        "summary": "Find pet by ID",
+                        "parameters": [
+                            { "in": "query", "name": "petId", "type": "string" },
+                            { "in": "path", "name": "petId", "required": true, "type": "integer" }
+                        ]
+                    },
+                    "post": {
+                        "summary": "Updates a pet with form data",
+                        "parameters": [
+                            { "in": "path", "name": "petId", "required": true, "type": "integer" },
+                            { "in": "formData", "name": "status", "type": "string" }
+                        ]
+                    }
+                },
+                "/_health": {
+                    "get": { "summary": "Health check" }
+                }
+            }
+        }"##;
+
+        let bundle = synthesize_from_openapi(
+            "petstore2-cli",
+            "petstore-swagger2.json",
+            swagger2,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "https://petstore.swagger.io/v2");
+        assert_eq!(
+            bundle.target.auth,
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Header,
+                name: "api_key".to_string(),
+                env_var: "PETSTORE2_CLI_API_KEY".to_string(),
+            }
+        );
+
+        let by_cmd: BTreeMap<&str, &EndpointSpec> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| (e.command_path.as_str(), e))
+            .collect();
+
+        // Body schema resolved via #/definitions/Pet
+        let create_pet = by_cmd["pet create"];
+        assert_eq!(create_pet.media_type.as_deref(), Some("application/json"));
+        assert!(
+            create_pet
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--name" && p.location == ParamLocation::Body && p.required)
+        );
+        assert!(
+            create_pet
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--id" && p.location == ParamLocation::Body && p.param_type == "integer")
+        );
+
+        // Path param wins over same-named query param and preserves Swagger 2.0 direct `type: integer`
+        let get_pet = by_cmd["pet get"];
+        assert!(
+            get_pet
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--pet-id" && p.location == ParamLocation::Path && p.param_type == "integer")
+        );
+
+        // formData param extracted with form media_type
+        let update_pet = by_cmd["pet-2 create"];
+        assert_eq!(
+            update_pet.media_type.as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(
+            update_pet
+                .params
+                .iter()
+                .any(|p| p.cli_flag == "--status" && p.location == ParamLocation::Body)
+        );
+
+        // Leading underscore path sanitized (never `-health list`)
+        assert!(by_cmd.contains_key("health list"));
+
+        let doc = cli_anything_ir::compile_target_to_clispec(&bundle.target);
+        let report = cli_anything_ir::validate_clispec(&doc);
+        assert!(report.valid, "clispec findings: {:?}", report.findings);
+        assert_eq!(report.score, 100);
+    }
+
+    #[test]
+    fn resolves_openapi_3_relative_and_templated_server_urls() {
+        let relative_only = r#"{
+            "openapi": "3.0.4",
+            "info": { "title": "Relative" },
+            "servers": [{ "url": "/api/v3" }],
+            "paths": { "/items": { "get": { "summary": "List" } } }
+        }"#;
+        let b1 = synthesize_from_openapi("rel-cli", "rel.json", relative_only, PolicyMode::CleanRoom)
+            .unwrap();
+        assert_eq!(b1.target.base_url, "https://api.example.com/api/v3");
+
+        let mixed = r#"{
+            "openapi": "3.0.1",
+            "info": { "title": "Mixed" },
+            "servers": [
+                { "url": "/api/rest_v1" },
+                { "url": "https://{env}.wikipedia.org/api/rest_v1", "variables": { "env": { "default": "en" } } }
+            ],
+            "paths": { "/page/summary/{title}": { "get": { "summary": "Summary" } } }
+        }"#;
+        let b2 = synthesize_from_openapi("wiki-cli", "wiki.json", mixed, PolicyMode::CleanRoom)
+            .unwrap();
+        assert_eq!(b2.target.base_url, "https://en.wikipedia.org/api/rest_v1");
+    }
+
+    #[test]
+    fn extracts_nextjs_app_router_rsc_hydration_and_build_manifest_id() {
+        let html = r#"
+            <html>
+            <head>
+                <script src="/_next/static/build_abc12345/_buildManifest.js"></script>
+                <script type="application/ld+json">
+                    {"@context":"https://schema.org","@graph":[{"@type":"WebSite"},{"@type":"Organization"}]}
+                </script>
+            </head>
+            <body>
+                <script>self.__next_f.push([1,"{\"endpoint\":\"/api/v2/deployments\"}"])</script>
+            </body>
+            </html>
+        "#;
+        let ext = extract_web_hydration(html);
+        assert_eq!(ext.next_build_id.as_deref(), Some("build_abc12345"));
+        assert!(ext.json_ld_types.contains(&"WebSite".to_string()));
+        assert!(ext.json_ld_types.contains(&"Organization".to_string()));
+        assert!(ext.api_routes.contains(&"/api/v2/deployments".to_string()));
+    }
 }
+
 
 

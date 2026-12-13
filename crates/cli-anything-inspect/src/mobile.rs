@@ -83,6 +83,9 @@ pub fn inspect_android_apk_bytes(
 
     let zip_entries = parse_zip_entries_filtered(source_name, apk_bytes, |name| {
         let lower = name.to_ascii_lowercase();
+        if is_noise_apk_entry(&lower) {
+            return false;
+        }
         lower.ends_with(".dex")
             || lower == "androidmanifest.xml"
             || lower.ends_with("/androidmanifest.xml")
@@ -119,19 +122,18 @@ pub fn inspect_android_apk_bytes(
                 }
             } else if is_scannable_text_entry(&lower) {
                 let is_js = lower.ends_with(".js");
-                if let Ok(text) = std::str::from_utf8(payload) {
-                    if is_js {
-                        collect_endpoints_from_text(text, &mut endpoints);
-                    } else {
-                        collect_urls_from_text(text, &mut endpoints);
-                    }
+                let is_json = lower.ends_with(".json");
+                let text = match std::str::from_utf8(payload) {
+                    Ok(s) => Cow::Borrowed(s),
+                    Err(_) => String::from_utf8_lossy(payload),
+                };
+                if is_json && is_aboutlibraries_json(&text) {
+                    continue;
+                }
+                if is_js {
+                    collect_endpoints_from_text(&text, &mut endpoints);
                 } else {
-                    let lossy = String::from_utf8_lossy(payload);
-                    if is_js {
-                        collect_endpoints_from_text(&lossy, &mut endpoints);
-                    } else {
-                        collect_urls_from_text(&lossy, &mut endpoints);
-                    }
+                    collect_urls_from_text(&text, &mut endpoints);
                 }
             }
         }
@@ -316,7 +318,10 @@ fn normalize_apk_endpoint_path(raw: &str) -> Option<String> {
         if p.is_empty() || p == "/" {
             return None;
         }
-        p.to_string()
+        p.replace("%7B", "{")
+            .replace("%7b", "{")
+            .replace("%7D", "}")
+            .replace("%7d", "}")
     } else if raw.starts_with('/') {
         raw.split(['?', '#']).next()?.to_string()
     } else {
@@ -333,7 +338,8 @@ fn normalize_apk_endpoint_path(raw: &str) -> Option<String> {
         {
             segs.push(format!("{{{param}}}"));
         } else {
-            segs.push(seg.to_string());
+            let cleaned = normalize_template_braces(seg)?;
+            segs.push(cleaned);
         }
     }
     if segs.is_empty() {
@@ -344,6 +350,45 @@ fn normalize_apk_endpoint_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+/// Converts `${param}` placeholders to `{param}` and rejects unbalanced or empty `{}` braces.
+fn normalize_template_braces(seg: &str) -> Option<String> {
+    if !seg.contains('{') && !seg.contains('}') {
+        return Some(seg.to_string());
+    }
+    let bytes = seg.as_bytes();
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            i += 1; // strip leading '$' so `${name}` becomes `{name}`
+            continue;
+        }
+        if bytes[i] == b'{' {
+            let start = i + 1;
+            let rel_close = seg[start..].find('}')?;
+            let inner = &seg[start..start + rel_close];
+            if inner.is_empty()
+                || !inner
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return None;
+            }
+            out.push('{');
+            out.push_str(inner);
+            out.push('}');
+            i = start + rel_close + 1;
+        } else if bytes[i] == b'}' {
+            return None;
+        } else {
+            let ch = seg[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Some(out)
 }
 
 fn sanitize_command_token(raw: &str) -> String {
@@ -391,25 +436,47 @@ fn unique_apk_command_path(
     }
 }
 
+fn is_reserved_global_flag(flag_name: &str) -> bool {
+    matches!(
+        flag_name,
+        "output" | "json" | "quiet" | "no-input" | "read-only" | "max-bytes" | "help" | "version"
+    )
+}
+
 fn extract_path_params(path_template: &str) -> Vec<ParamSpec> {
     let mut params = Vec::new();
     let mut seen_flags = BTreeSet::new();
-    for seg in path_template.split('/') {
-        if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-            && !inner.is_empty()
+    let mut rest = path_template;
+    while let Some(open) = rest.find('{') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            break;
+        };
+        let inner = &after_open[..close];
+        rest = &after_open[close + 1..];
+        if inner.is_empty()
+            || !inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
-            let clean = sanitize_command_token(inner);
-            let cli_flag = format!("--{clean}");
-            if seen_flags.insert(cli_flag.clone()) {
-                params.push(ParamSpec {
-                    name: inner.to_string(),
-                    cli_flag,
-                    location: ParamLocation::Path,
-                    param_type: "string".to_string(),
-                    required: true,
-                    description: Some(format!("Path parameter '{inner}'")),
-                });
-            }
+            continue;
+        }
+        let clean = sanitize_command_token(inner);
+        let flag_name = if is_reserved_global_flag(&clean) {
+            format!("param-{clean}")
+        } else {
+            clean
+        };
+        let cli_flag = format!("--{flag_name}");
+        if seen_flags.insert(cli_flag.clone()) {
+            params.push(ParamSpec {
+                name: inner.to_string(),
+                cli_flag,
+                location: ParamLocation::Path,
+                param_type: "string".to_string(),
+                required: true,
+                description: Some(format!("Path parameter '{inner}'")),
+            });
         }
     }
     params
@@ -958,6 +1025,103 @@ fn is_scannable_text_entry(lower_name: &str) -> bool {
         || lower_name.ends_with(".conf")
 }
 
+/// Identifies APK archive entries that only contain license/library metadata, well-known
+/// protobuf descriptor definitions, or word dictionaries (never real app API endpoints).
+fn is_noise_apk_entry(lower_name: &str) -> bool {
+    lower_name.starts_with("meta-inf/")
+        || lower_name.starts_with("google/protobuf/")
+        || lower_name.contains("/licenses/")
+        || lower_name.ends_with("/license.txt")
+        || lower_name.ends_with("/notice.txt")
+        || lower_name == "license.txt"
+        || lower_name == "notice.txt"
+        || lower_name.ends_with("/aboutlibraries.json")
+        || lower_name == "aboutlibraries.json"
+        || (lower_name.contains("/dictionaries/") && lower_name.ends_with(".txt"))
+}
+
+/// Detects Mikepenz AboutLibraries JSON resources even when R8/aapt2 obfuscates their path
+/// (e.g., `res/M7.json`).
+fn is_aboutlibraries_json(text: &str) -> bool {
+    let mut end = text.len().min(2048);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &text[..end];
+    head.contains("\"libraries\"")
+        && head.contains("\"uniqueId\"")
+        && (head.contains("\"artifactVersion\"") || head.contains("\"developers\""))
+}
+
+/// Validates that a parsed URL host is a plausible public FQDN or IPv4 address rather than a
+/// single-label token, leading/trailing dot artifact, underscore identifier, or file-extension
+/// pseudo-TLD (e.g., `http://.css`, `http://according`, `http://www.`, `http://site_name`).
+fn is_valid_api_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.starts_with('-') || host.ends_with('-')
+    {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return false;
+        }
+    }
+    // Allow valid IPv4 addresses (loopback/unspecified are filtered separately in is_ignored_url).
+    if labels.len() == 4 && labels.iter().all(|l| l.parse::<u8>().is_ok()) {
+        return true;
+    }
+    let tld = labels[labels.len() - 1].to_ascii_lowercase();
+    let valid_tld_syntax = (tld.len() >= 2 && tld.len() <= 24 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (tld.starts_with("xn--") && tld.len() >= 6);
+    if !valid_tld_syntax {
+        return false;
+    }
+    !matches!(
+        tld.as_str(),
+        "css"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "ico"
+            | "html"
+            | "htm"
+            | "xml"
+            | "json"
+            | "txt"
+            | "js"
+            | "ts"
+            | "kt"
+            | "java"
+            | "class"
+            | "dex"
+            | "apk"
+            | "zip"
+            | "pdf"
+            | "xmlconstants"
+            | "placeholder"
+            | "local"
+            | "internal"
+            | "invalid"
+    )
+}
+
 fn url_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
@@ -978,54 +1142,115 @@ fn is_ignored_url(url_str: &str) -> bool {
         || lower.starts_with("https://ns.adobe.com")
         || lower.starts_with("http://schemas.xmlsoap.org")
         || lower.starts_with("https://schemas.xmlsoap.org")
+        || lower.starts_with("http://schemas.microsoft.com")
+        || lower.starts_with("https://schemas.microsoft.com")
     {
         return true;
     }
 
-    if let Ok(u) = url::Url::parse(url_str)
-        && let Some(host) = u.host_str()
+    let Ok(u) = url::Url::parse(url_str) else {
+        return true;
+    };
+    let Some(host) = u.host_str() else {
+        return true;
+    };
+    let h = host.to_ascii_lowercase();
+    if !is_valid_api_host(&h) {
+        return true;
+    }
+    if matches!(
+        h.as_str(),
+        "localhost"
+            | "127.0.0.1"
+            | "0.0.0.0"
+            | "::1"
+            | "[::1]"
+            | "schemas.android.com"
+            | "schemas.microsoft.com"
+            | "www.w3.org"
+            | "ns.adobe.com"
+            | "schemas.xmlsoap.org"
+            | "apache.org"
+            | "www.apache.org"
+            | "xml.org"
+            | "www.xml.org"
+            | "xmlpull.org"
+            | "dashif.org"
+            | "opengis.net"
+            | "www.opengis.net"
+            | "xml.fmi.fi"
+            | "inspire.ec.europa.eu"
+            | "www.allette.com.au"
+            | "purl.org"
+            | "xmlns.com"
+            | "creativecommons.org"
+            | "opensource.org"
+            | "gnu.org"
+            | "www.gnu.org"
+            | "fsf.org"
+            | "www.fsf.org"
+            | "mozilla.org"
+            | "www.mozilla.org"
+            | "developer.mozilla.org"
+            | "developer.android.com"
+            | "source.android.com"
+            | "cs.android.com"
+            | "developer.apple.com"
+            | "developers.google.com"
+            | "cloud.google.com"
+            | "code.google.com"
+            | "google.com"
+            | "www.google.com"
+            | "google.aip.dev"
+            | "protobuf.dev"
+            | "issuetracker.google.com"
+            | "play.google.com"
+            | "g.co"
+            | "goo.gle"
+            | "kotlinlang.org"
+            | "jetbrains.com"
+            | "www.jetbrains.com"
+            | "youtrack.jetbrains.com"
+            | "dagger.dev"
+            | "aomedia.org"
+            | "dummy.placeholder"
+            | "github.com"
+            | "raw.githubusercontent.com"
+            | "gitlab.com"
+            | "bitbucket.org"
+            | "tools.ietf.org"
+            | "datatracker.ietf.org"
+            | "rfc-editor.org"
+            | "www.rfc-editor.org"
+            | "semver.org"
+            | "jspecify.org"
+            | "errorprone.info"
+            | "checkerframework.org"
+            | "junit.org"
+            | "www.junit.org"
+            | "hamcrest.org"
+            | "robolectric.org"
+            | "reactive-streams.org"
+            | "www.reactive-streams.org"
+            | "nexus.sonatype.org"
+            | "eclipse.org"
+            | "www.eclipse.org"
+            | "bouncycastle.org"
+            | "www.bouncycastle.org"
+            | "icu.unicode.org"
+            | "www.json.org"
+            | "acra.ch"
+    ) || h.starts_with("127.")
+        || h.ends_with(".github.io")
+        || h.ends_with(".googlesource.com")
+        || h.ends_with(".googlecode.com")
+        || h.ends_with(".sourceforge.net")
+        || h.ends_with(".apache.org")
     {
-        let h = host.to_ascii_lowercase();
-        if matches!(
-            h.as_str(),
-            "localhost"
-                | "127.0.0.1"
-                | "0.0.0.0"
-                | "::1"
-                | "[::1]"
-                | "schemas.android.com"
-                | "www.w3.org"
-                | "ns.adobe.com"
-                | "schemas.xmlsoap.org"
-                | "apache.org"
-                | "www.apache.org"
-                | "xml.org"
-                | "www.xml.org"
-                | "www.allette.com.au"
-                | "purl.org"
-                | "xmlns.com"
-                | "creativecommons.org"
-                | "opensource.org"
-                | "developer.android.com"
-                | "developer.apple.com"
-                | "issuetracker.google.com"
-                | "play.google.com"
-                | "g.co"
-                | "kotlinlang.org"
-                | "dagger.dev"
-                | "aomedia.org"
-                | "dummy.placeholder"
-                | "github.com"
-                | "raw.githubusercontent.com"
-                | "gitlab.com"
-                | "bitbucket.org"
-        ) || h.ends_with(".github.io")
-        {
-            return true;
-        }
-        if is_non_api_static_path(u.path()) {
-            return true;
-        }
+        return true;
+    }
+    if is_non_api_static_path(u.path()) {
+        return true;
     }
 
     false
@@ -1040,6 +1265,16 @@ fn is_non_api_static_path(path: &str) -> bool {
         || lower.contains("/sax/features/")
         || lower.contains("/sax/properties/")
         || lower.contains("/xml/features/")
+        || lower.contains("/schema/")
+        || lower.contains("/schemas/")
+        || lower.contains("/gml/")
+        || lower.contains("/wfs/")
+        || lower.contains("/mpl/")
+        || lower.contains("/drm/")
+        || lower.contains("/guidelines/")
+        || lower.contains("/property/accessexternal")
+        || lower.contains("/-/wikis/")
+        || lower.contains("/wiki/")
     {
         return true;
     }
@@ -1117,8 +1352,13 @@ fn is_versioned_api_tail(rest: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '{')
 }
 
+/// Upper bound on DEX string length scanned for embedded URLs; skips multi-kilobyte
+/// static compression dictionaries (e.g., Brotli `DictionaryData`) that contain random
+/// `http://` word concatenations.
+const MAX_DEX_URL_SCAN_BYTES: usize = 2048;
+
 fn collect_endpoints_from_dex_string(s: &str, out: &mut BTreeSet<String>) {
-    if s.contains("http://") || s.contains("https://") {
+    if s.len() <= MAX_DEX_URL_SCAN_BYTES && (s.contains("http://") || s.contains("https://")) {
         collect_urls_from_text(s, out);
     }
 
@@ -2030,6 +2270,174 @@ mod tests {
         let clispec = compile_target_to_clispec(&bundle.target);
         let conf = validate_clispec(&clispec);
         assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+        assert_eq!(conf.error_count, 0);
+        assert_eq!(conf.warning_count, 0);
+    }
+
+    #[test]
+    fn inline_path_params_dollar_templates_malformed_braces_and_reserved_flags() {
+        let dex = build_synthetic_dex(
+            b"039",
+            &[
+                "https://api.weather.example",
+                // Inline path param (observed in breezy-weather: chem-v2-1h-{km}km)
+                "v1/timeseries/forecast/chem-v2-1h-{km}km",
+                // Kotlin/JS ${param} interpolation syntax
+                "https://api.weather.example/api/v1/stations/${stationId}/latest",
+                // Reserved global flag collisions ({output}, {version})
+                "api/v1/exports/{output}/{version}",
+                // Malformed / unbalanced braces must be skipped cleanly
+                "api/v1/broken/{unclosed",
+                "api/v1/empty/{}",
+            ],
+        );
+        let apk = build_deflate_zip(&[("classes.dex", &dex)], false);
+
+        let bundle =
+            synthesize_from_apk_bytes("weather-cli", "weather.apk", &apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+
+        let inline = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/v1/timeseries/forecast/chem-v2-1h-{km}km")
+            .expect("inline path param route present");
+        let inline_flags: Vec<&str> = inline.params.iter().map(|p| p.cli_flag.as_str()).collect();
+        assert_eq!(inline_flags, vec!["--km"]);
+
+        let dollar = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/api/v1/stations/{stationId}/latest")
+            .expect("dollar template normalized to {stationId}");
+        assert_eq!(dollar.params.len(), 1);
+        assert_eq!(dollar.params[0].cli_flag, "--stationid");
+
+        let reserved = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/api/v1/exports/{output}/{version}")
+            .expect("reserved flag route present");
+        let reserved_flags: Vec<&str> = reserved.params.iter().map(|p| p.cli_flag.as_str()).collect();
+        assert_eq!(reserved_flags, vec!["--param-output", "--param-version"]);
+
+        assert!(
+            !bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.path_template.contains("broken") || e.path_template.contains("empty"))
+        );
+
+        let clispec = compile_target_to_clispec(&bundle.target);
+        let conf = validate_clispec(&clispec);
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+        assert_eq!(conf.error_count, 0);
+        assert_eq!(conf.warning_count, 0);
+    }
+
+    #[test]
+    fn multidex_filters_brotli_dictionary_aboutlibraries_protobuf_and_invalid_hosts() {
+        // Simulate a 4 KiB Brotli static dictionary string embedded in classes.dex
+        let mut brotli_dict = "http://.csshttp://accordinghttp://www.style".to_string();
+        brotli_dict.push_str(&"dictionaryword".repeat(300));
+        let dex1 = build_synthetic_dex(
+            b"039",
+            &[
+                &brotli_dict,
+                "http://.css",
+                "http://according",
+                "http://www.",
+                "http://www-",
+                "http://www.a",
+                "http://site_name/foo",
+                "http://javax.xml.XMLConstants/property/accessExternalDTD",
+                "http://dashif.org/guidelines/last-segment-number",
+                "http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense",
+                "https://goo.gle/compose-feedback",
+                "https://youtrack.jetbrains.com/issue/KT-55980",
+            ],
+        );
+        let dex2 = build_synthetic_dex(
+            b"039",
+            &[
+                "https://api-v2.media.example/search/tracks",
+                "api/v1/videos",
+            ],
+        );
+        let aboutlibraries = br#"{"libraries":[{"uniqueId":"androidx.activity:activity","artifactVersion":"1.10.1","website":"https://acra.ch/docs","developers":[{"name":"AOSP"}]}]}"#;
+        let proto = b"// See https://google.aip.dev/134 and https://cloud.google.com/apis/design/glossary\nsyntax = \"proto3\";";
+        let license = b"Mozilla Public License 2.0 https://mozilla.org/MPL/2.0/";
+
+        let apk = build_deflate_zip(
+            &[
+                ("classes.dex", &dex1),
+                ("classes2.dex", &dex2),
+                ("res/M7.json", aboutlibraries),
+                ("google/protobuf/field_mask.proto", proto),
+                ("META-INF/androidx/core/LICENSE.txt", license),
+            ],
+            false,
+        );
+
+        let report =
+            inspect_android_apk_bytes("multi.apk", &apk, PolicyMode::AuthorizedDeep).unwrap();
+        // Proto file is still recorded in report.proto_files even though skipped for URL noise
+        assert_eq!(
+            report.proto_files,
+            vec!["google/protobuf/field_mask.proto".to_string()]
+        );
+        // Only the real API endpoints from classes2.dex survive
+        assert_eq!(
+            report.endpoints,
+            vec![
+                "/api/v1/videos".to_string(),
+                "https://api-v2.media.example/search/tracks".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn offline_zero_endpoint_and_bare_origin_apks_behave_cleanly() {
+        // 1. Truly zero-endpoint offline APK (only noise + AboutLibraries)
+        let dex_empty = build_synthetic_dex(
+            b"039",
+            &[
+                "Lcom/offline/app/Vault;",
+                "http://schemas.android.com/apk/res/android",
+                "http://xmlpull.org/v1/doc/features.html#process-namespaces",
+            ],
+        );
+        let about = br#"{"libraries":[{"uniqueId":"com.example:lib","artifactVersion":"1.0","website":"https://junit.org"}]}"#;
+        let apk_zero = build_deflate_zip(
+            &[("classes.dex", &dex_empty), ("res/M7.json", about)],
+            false,
+        );
+
+        let report =
+            inspect_android_apk_bytes("offline.apk", &apk_zero, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert!(report.endpoints.is_empty());
+        let err =
+            synthesize_from_apk_bytes("offline-cli", "offline.apk", &apk_zero, PolicyMode::AuthorizedDeep)
+                .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Usage);
+
+        // 2. Offline APK with only a bare author homepage origin (no API paths)
+        let dex_bare = build_synthetic_dex(b"039", &["https://beem.dev/"]);
+        let apk_bare = build_deflate_zip(&[("classes.dex", &dex_bare)], false);
+        let bundle =
+            synthesize_from_apk_bytes("aegis-cli", "aegis.apk", &apk_bare, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(bundle.target.base_url, "https://beem.dev");
+        assert_eq!(bundle.target.endpoints.len(), 1);
+        assert_eq!(bundle.target.endpoints[0].path_template, "/");
+        let conf = validate_clispec(&compile_target_to_clispec(&bundle.target));
         assert_eq!(conf.score, 100);
         assert_eq!(conf.error_count, 0);
         assert_eq!(conf.warning_count, 0);

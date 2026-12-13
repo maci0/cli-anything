@@ -38,6 +38,33 @@ pub fn extract_web_hydration(html: &str) -> HydrationExtraction {
         }
     }
 
+    // 1b. Fallback buildId from Next.js static manifest path or inline buildId JSON property
+    if next_build_id.is_none()
+        && let Ok(re) = Regex::new(
+            r#"/_next/static/([A-Za-z0-9_-]{6,})/_(?:build|ssg)Manifest\.js"#,
+        )
+        && let Some(cap) = re.captures(html)
+        && let Some(bid) = cap.get(1)
+    {
+        next_build_id = Some(bid.as_str().to_string());
+    }
+
+    // 1c. Extract routes from Next.js App Router RSC streaming payloads (self.__next_f.push([1,"..."]))
+    if let Ok(re) = Regex::new(r#"__next_f\.push\(\[\s*\d+\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]\)"#) {
+        for cap in re.captures_iter(html) {
+            if let Some(m) = cap.get(1) {
+                let unescaped = m
+                    .as_str()
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\")
+                    .replace("\\/", "/");
+                for route in extract_js_routes(&unescaped) {
+                    api_routes.insert(route);
+                }
+            }
+        }
+    }
+
     // 2. Extract JSON-LD <script type="application/ld+json"> @type declarations
     if let Ok(re) = Regex::new(
         r#"(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>"#,
