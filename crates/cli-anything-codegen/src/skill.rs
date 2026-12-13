@@ -766,6 +766,8 @@ pub(crate) fn env_var_prefix(cli_name: &str) -> String {
     let trimmed = out.trim_matches('_').to_string();
     if trimmed.is_empty() {
         "CLI".to_string()
+    } else if trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("CLI_{trimmed}")
     } else {
         trimmed
     }

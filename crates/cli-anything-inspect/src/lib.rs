@@ -16,9 +16,11 @@ pub mod web_frontend;
 pub use cdp::{HydrationExtraction, extract_web_hydration};
 pub use desktop::{
     AsarReport, MacosAppReport, NativeBinaryReport, PersistedFormatReport,
-    detect_native_binary_format, inspect_electron_asar_bytes, inspect_macos_app_zip_bytes,
-    inspect_native_binary_bytes, inspect_persisted_format_bytes, introspect_live_dbus,
-    synthesize_from_dbus_xml, synthesize_from_native_binary_bytes, synthesize_from_sdef_xml,
+    detect_native_binary_format, inspect_electron_asar_bytes, inspect_jvm_archive_bytes,
+    inspect_macos_app_dir, inspect_macos_app_zip_bytes, inspect_native_binary_bytes,
+    inspect_persisted_format_bytes, inspect_tar_gz_bytes, introspect_live_dbus,
+    synthesize_from_dbus_xml, synthesize_from_jvm_archive_bytes, synthesize_from_macos_app_dir,
+    synthesize_from_native_binary_bytes, synthesize_from_sdef_xml, synthesize_from_tar_gz_bytes,
 };
 pub use fuse::{FusionConflict, FusionResult, fuse_specs};
 pub use graphql::{parse_apq_manifest, synthesize_from_graphql_sdl};
@@ -95,12 +97,18 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Desktop, "electron-asar")
     } else if lower.ends_with(".zip") {
         (TargetKind::Desktop, "macos-app-zip")
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        (TargetKind::Desktop, "tar-gz-archive")
+    } else if lower.ends_with(".jar") || lower.ends_with(".war") {
+        (TargetKind::Desktop, "jvm-archive")
     } else if lower.ends_with(".sdef") {
         (TargetKind::Desktop, "sdef-xml")
     } else if lower.ends_with(".xml") {
         (TargetKind::Desktop, "dbus-xml")
     } else if lower.ends_with(".graphql") || lower.ends_with(".gql") {
         (TargetKind::Spec, "graphql-sdl")
+    } else if lower.ends_with(".proto") {
+        (TargetKind::Spec, "grpc-proto")
     } else if lower.ends_with(".js")
         || lower.ends_with(".mjs")
         || lower.ends_with(".ts")
@@ -125,6 +133,8 @@ pub fn enforce_policy(format: &str, policy: PolicyMode) -> Result<(), ToolError>
             | "ios-bundle"
             | "electron-asar"
             | "macos-app-zip"
+            | "tar-gz-archive"
+            | "jvm-archive"
             | "native-binary"
             | "js-bundle"
     );
@@ -208,6 +218,29 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                 residual_unknowns: unknowns,
             });
         }
+        "ios-bundle" if path.is_dir() && (path.join("Contents/Info.plist").exists() || path.join("Contents/MacOS").exists()) => {
+            let report = inspect_macos_app_dir(path, policy)?;
+            let origins = extract_origins_from_urls(&report.api_routes);
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: TargetKind::Desktop,
+                format: "macos-app-dir".to_string(),
+                policy_used: policy,
+                discovered_origins: origins,
+                discovered_endpoints: report.sdef_commands.len()
+                    + report.ipc_channels.len()
+                    + report.api_routes.len(),
+                auth_detected: report.auth_detected,
+                evidence_count: report.entries_count,
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_macos_app_runtime".to_string(),
+                    kind: "desktop_runtime_schema".to_string(),
+                    question: "Static macOS .app directory inspection discovered bundle metadata and routes without live runtime schemas.".to_string(),
+                    suggested_action: "Verify commands and payload contracts against an authorized macOS installation or HAR capture.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
         "ios-bundle" => {
             let bytes = std::fs::read(path).map_err(|e| {
                 ToolError::new(
@@ -280,12 +313,91 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                 discovered_endpoints: report.sdef_commands.len()
                     + report.ipc_channels.len()
                     + report.api_routes.len(),
-                auth_detected: AuthFlow::None,
+                auth_detected: report.auth_detected,
                 evidence_count: report.entries_count,
                 residual_unknowns: vec![ResidualUnknown {
                     id: "unk_macos_app_runtime".to_string(),
                     kind: "desktop_runtime_schema".to_string(),
                     question: "Static macOS .app.zip inspection discovered bundle metadata and routes without live runtime schemas.".to_string(),
+                    suggested_action: "Verify commands and payload contracts against an authorized macOS installation or HAR capture.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
+        "tar-gz-archive" => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read target '{}': {e}", path.display()),
+                )
+            })?;
+            let report = inspect_tar_gz_bytes(&path_str, &bytes, policy)?;
+            let origins = extract_origins_from_urls(&report.api_routes);
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: origins,
+                discovered_endpoints: report.sdef_commands.len()
+                    + report.ipc_channels.len()
+                    + report.api_routes.len(),
+                auth_detected: report.auth_detected,
+                evidence_count: report.entries_count,
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_tar_gz_runtime".to_string(),
+                    kind: "desktop_runtime_schema".to_string(),
+                    question: "Static .tar.gz archive inspection discovered embedded payloads and routes without live wire responses.".to_string(),
+                    suggested_action: "Record an authorized HAR or proxy capture to verify auth and schemas.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
+        "jvm-archive" => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read target '{}': {e}", path.display()),
+                )
+            })?;
+            let report = inspect_jvm_archive_bytes(&path_str, &bytes, policy)?;
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: report.origins,
+                discovered_endpoints: report.endpoints.len(),
+                auth_detected: report.auth_detected,
+                evidence_count: report.endpoints.len(),
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_jvm_archive_wire_capture".to_string(),
+                    kind: "runtime_wire_capture".to_string(),
+                    question: "Static JVM archive inspection discovered candidate endpoints from .class constant pools without live wire responses.".to_string(),
+                    suggested_action: "Record an authorized HAR or proxy capture to verify auth and schemas.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
+        "local-path" if path.is_dir() && (path.join("Contents/Info.plist").exists() || path.join("Contents/MacOS").exists()) => {
+            enforce_policy("macos-app-zip", policy)?;
+            let report = inspect_macos_app_dir(path, policy)?;
+            let origins = extract_origins_from_urls(&report.api_routes);
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: TargetKind::Desktop,
+                format: "macos-app-dir".to_string(),
+                policy_used: policy,
+                discovered_origins: origins,
+                discovered_endpoints: report.sdef_commands.len()
+                    + report.ipc_channels.len()
+                    + report.api_routes.len(),
+                auth_detected: report.auth_detected,
+                evidence_count: report.entries_count,
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_macos_app_runtime".to_string(),
+                    kind: "desktop_runtime_schema".to_string(),
+                    question: "Static macOS .app directory inspection discovered bundle metadata and routes without live runtime schemas.".to_string(),
                     suggested_action: "Verify commands and payload contracts against an authorized macOS installation or HAR capture.".to_string(),
                     resolved: false,
                 }],
@@ -308,7 +420,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                     policy_used: policy,
                     discovered_origins: report.origins,
                     discovered_endpoints: report.endpoints.len(),
-                    auth_detected: AuthFlow::None,
+                    auth_detected: report.auth_detected,
                     evidence_count: report.endpoints.len(),
                     residual_unknowns: vec![ResidualUnknown {
                         id: "unk_native_binary_wire_capture".to_string(),
@@ -321,7 +433,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             }
             return Err(ToolError::new(
                 ErrorKind::Usage,
-                format!("unsupported inspection format '{format}'; provide a HAR 1.2, OpenAPI JSON, GraphQL SDL, D-Bus XML, .sdef, JS, APK, IPA, ASAR, macOS .app.zip, or native ELF/PE/Mach-O binary"),
+                format!("unsupported inspection format '{format}'; provide a HAR 1.2, OpenAPI JSON/YAML, GraphQL SDL/Introspection, Postman v2.1, gRPC .proto, D-Bus XML, .sdef, JS, APK, IPA, ASAR, macOS .app/.zip, .tar.gz, .jar, or native ELF/PE/Mach-O binary"),
             ));
         }
         _ => {}
@@ -352,23 +464,29 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             })
         }
         "openapi-or-json" => {
-            let is_swagger2 = serde_json::from_str::<serde_json::Value>(&raw)
+            let detected_fmt = parse_spec_document(&raw)
                 .ok()
-                .and_then(|v| {
-                    v.get("swagger")
+                .map(|v| {
+                    if is_graphql_introspection(&v) {
+                        "graphql-introspection"
+                    } else if is_postman_collection(&v) {
+                        "postman-v2.1"
+                    } else if v
+                        .get("swagger")
                         .and_then(serde_json::Value::as_str)
-                        .map(|s| s.starts_with("2."))
+                        .is_some_and(|s| s.starts_with("2."))
+                    {
+                        "swagger-2"
+                    } else {
+                        "openapi-3"
+                    }
                 })
-                .unwrap_or(false);
+                .unwrap_or("openapi-3");
             let bundle = synthesize_from_openapi("preview", &path_str, &raw, policy)?;
             Ok(InspectionSummary {
                 input: path_str,
                 detected_kind: kind,
-                format: if is_swagger2 {
-                    "swagger-2".to_string()
-                } else {
-                    "openapi-3".to_string()
-                },
+                format: detected_fmt.to_string(),
                 policy_used: policy,
                 discovered_origins: vec![bundle.target.base_url],
                 discovered_endpoints: bundle.target.endpoints.len(),
@@ -408,6 +526,20 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                 "https://api.example.com/graphql",
                 policy,
             )?;
+            Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: vec![bundle.target.base_url],
+                discovered_endpoints: bundle.target.endpoints.len(),
+                auth_detected: bundle.target.auth,
+                evidence_count: bundle.ledger.len(),
+                residual_unknowns: bundle.target.unknowns,
+            })
+        }
+        "grpc-proto" => {
+            let bundle = synthesize_from_proto("preview", &path_str, &raw, policy)?;
             Ok(InspectionSummary {
                 input: path_str,
                 detected_kind: kind,
@@ -497,7 +629,8 @@ pub fn synthesize_from_har(
     har_json: &str,
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
-    let mut exchanges = parse_har_1_2(source_name, har_json, &HarImportOptions::default())?;
+    let sanitized_har = sanitize_har_json(har_json)?;
+    let mut exchanges = parse_har_1_2(source_name, &sanitized_har, &HarImportOptions::default())?;
     if exchanges.is_empty() {
         return Err(ToolError::new(
             ErrorKind::Usage,
@@ -647,22 +780,34 @@ pub fn synthesize_from_har(
     })
 }
 
-/// Synthesizes a [`TargetSpec`] from an OpenAPI 3.x or Swagger 2.0 JSON specification (`CleanRoom`).
+/// Synthesizes a [`TargetSpec`] from an OpenAPI 3.x / Swagger 2.0 (JSON or YAML),
+/// GraphQL Introspection JSON, or Postman Collection v2.1 JSON specification (`CleanRoom`).
 pub fn synthesize_from_openapi(
     cli_name: &str,
     source_name: &str,
     spec_json: &str,
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
-    let val: serde_json::Value = serde_json::from_str(spec_json).map_err(|e| {
-        ToolError::new(ErrorKind::Usage, format!("invalid OpenAPI JSON: {e}"))
-    })?;
-    let paths = val
-        .get("paths")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| ToolError::new(ErrorKind::Usage, "OpenAPI document missing 'paths' object"))?;
+    let val = parse_spec_document(spec_json)?;
 
-    let base_url = resolve_openapi_base_url(&val);
+    // Detect GraphQL Introspection JSON and Postman Collection v2.1 before OpenAPI.
+    if is_graphql_introspection(&val) {
+        return synthesize_from_graphql_introspection_value(cli_name, source_name, &val, policy);
+    }
+    if is_postman_collection(&val) {
+        return synthesize_from_postman_value(cli_name, source_name, &val, policy);
+    }
+
+    let paths = val.get("paths").and_then(serde_json::Value::as_object);
+    let webhooks = val.get("webhooks").and_then(serde_json::Value::as_object);
+    if paths.is_none() && webhooks.is_none() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "OpenAPI document missing 'paths' (and 'webhooks') object",
+        ));
+    }
+
+    let (base_url, has_explicit_server) = resolve_openapi_base_url(&val);
 
     let title = val
         .get("info")
@@ -674,18 +819,34 @@ pub fn synthesize_from_openapi(
 
     let mut ledger = EvidenceLedger::new();
     let mut endpoints = Vec::new();
+    let mut unknowns = Vec::new();
 
-    for (path_tpl, item) in paths {
-        let Some(methods) = item.as_object() else {
-            continue;
+    if !has_explicit_server {
+        unknowns.push(ResidualUnknown {
+            id: "unk_openapi_base_url".to_string(),
+            kind: "base_url".to_string(),
+            question: "OpenAPI specification declares no server URL (`servers` is missing or empty); defaulted to https://api.example.com.".to_string(),
+            suggested_action: format!(
+                "Set {}_BASE_URL at runtime or add a `servers` entry to the OpenAPI spec.",
+                posix_env_prefix(cli_name)
+            ),
+            resolved: false,
+        });
+    }
+
+    let mut ingest_path_item = |path_tpl: String, item: &serde_json::Value, locator_prefix: &str| {
+        let Some(methods) = resolve_openapi_ref(&val, item).as_object() else {
+            return;
         };
-        let path_params = item.get("parameters").and_then(serde_json::Value::as_array);
+        let path_params = methods
+            .get("parameters")
+            .and_then(serde_json::Value::as_array);
         for (method_raw, op) in methods {
             let method = method_raw.to_ascii_uppercase();
             if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
                 continue;
             }
-            let command_path = derive_command_path(&method, path_tpl);
+            let command_path = derive_command_path(&method, &path_tpl);
             let summary = op
                 .get("summary")
                 .and_then(serde_json::Value::as_str)
@@ -704,10 +865,19 @@ pub fn synthesize_from_openapi(
                 "PUT" | "DELETE" => Effects::Idempotent,
                 _ => Effects::NonIdempotent,
             };
-            let (params, media_type) = extract_openapi_params(&val, path_tpl, path_params, op);
+            let (params, mut media_type) = extract_openapi_params(&val, &path_tpl, path_params, op);
+            let is_sse = openapi_has_sse_response(&val, op);
+            let output_kind = if is_sse {
+                if media_type.is_none() {
+                    media_type = Some("text/event-stream".to_string());
+                }
+                OutputKind::Stream
+            } else {
+                OutputKind::Data
+            };
             let rec = EvidenceRecord::new(
                 SourceKind::OpenApi,
-                format!("{source_name}#/paths/{path_tpl}/{method_raw}"),
+                format!("{source_name}#/{locator_prefix}/{path_tpl}/{method_raw}"),
                 summary.clone(),
                 Confidence::Verified,
                 serde_json::json!({"method": method, "path": path_tpl}),
@@ -719,8 +889,8 @@ pub fn synthesize_from_openapi(
                 method: method.clone(),
                 path_template: path_tpl.clone(),
                 effects,
-                output_kind: OutputKind::Data,
-                cardinality: Some(Cardinality::Single),
+                output_kind,
+                cardinality: if is_sse { None } else { Some(Cardinality::Single) },
                 pagination: None,
                 destructive: method == "DELETE",
                 idempotency_header: None,
@@ -730,6 +900,19 @@ pub fn synthesize_from_openapi(
                 media_type,
                 evidence_ids: vec![ev_id],
             });
+        }
+    };
+
+    if let Some(paths_map) = paths {
+        for (path_tpl, item) in paths_map {
+            ingest_path_item(path_tpl.clone(), item, "paths");
+        }
+    }
+    if let Some(webhooks_map) = webhooks {
+        for (webhook_name, item) in webhooks_map {
+            let trimmed = webhook_name.trim_start_matches('/');
+            let webhook_path = format!("/webhooks/{trimmed}");
+            ingest_path_item(webhook_path, item, "webhooks");
         }
     }
 
@@ -747,7 +930,7 @@ pub fn synthesize_from_openapi(
             extra_origins: Vec::new(),
             auth,
             endpoints,
-            unknowns: Vec::new(),
+            unknowns,
         },
         scrubbed_exchanges: Vec::new(),
         ledger,
@@ -850,8 +1033,27 @@ fn extract_template_param_name(expr: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn posix_env_prefix(cli_name: &str) -> String {
+    let mut out = String::new();
+    for ch in cli_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "CLI".to_string()
+    } else if trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("CLI_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
 fn infer_auth_flow(exchanges: &[WireExchange], cli_name: &str) -> AuthFlow {
-    let env_prefix = cli_name.to_ascii_uppercase().replace('-', "_");
+    let env_prefix = posix_env_prefix(cli_name);
     for ex in exchanges {
         if let Some(auth) = ex.request.header_ci("authorization")
             && auth.to_ascii_lowercase().starts_with("bearer ")
@@ -1042,9 +1244,11 @@ pub(crate) fn deduplicate_command_paths(endpoints: &mut [EndpointSpec]) {
     }
 }
 
-fn resolve_openapi_base_url(val: &serde_json::Value) -> String {
-    // 1. OpenAPI 3.x `servers` array (preferring first absolute http/https URL; expanding server variables).
+fn resolve_openapi_base_url(val: &serde_json::Value) -> (String, bool) {
+    // 1. OpenAPI 3.x `servers` array (preferring https:// over http://; expanding server variables).
     if let Some(servers) = val.get("servers").and_then(serde_json::Value::as_array) {
+        let mut first_https: Option<String> = None;
+        let mut first_http: Option<String> = None;
         let mut first_relative: Option<String> = None;
         for srv in servers {
             let Some(raw_url) = srv.get("url").and_then(serde_json::Value::as_str) else {
@@ -1063,27 +1267,33 @@ fn resolve_openapi_base_url(val: &serde_json::Value) -> String {
                     }
                 }
             }
-            if expanded.starts_with("http://") || expanded.starts_with("https://") {
+            let lower = expanded.to_ascii_lowercase();
+            if lower.starts_with("https://") {
                 let trimmed = expanded.trim_end_matches('/');
-                return if trimmed.is_empty() {
-                    "https://api.example.com".to_string()
-                } else {
-                    trimmed.to_string()
-                };
-            }
-            if first_relative.is_none() {
+                if !trimmed.is_empty() && first_https.is_none() {
+                    first_https = Some(trimmed.to_string());
+                }
+            } else if lower.starts_with("http://") {
+                let trimmed = expanded.trim_end_matches('/');
+                if !trimmed.is_empty() && first_http.is_none() {
+                    first_http = Some(trimmed.to_string());
+                }
+            } else if first_relative.is_none() {
                 first_relative = Some(expanded);
             }
+        }
+        if let Some(url) = first_https.or(first_http) {
+            return (url, true);
         }
         if let Some(rel) = first_relative {
             let rel_path = rel.trim_end_matches('/');
             if rel_path.is_empty() {
-                return "https://api.example.com".to_string();
+                return ("https://api.example.com".to_string(), false);
             }
             if rel_path.starts_with('/') {
-                return format!("https://api.example.com{rel_path}");
+                return (format!("https://api.example.com{rel_path}"), true);
             }
-            return format!("https://api.example.com/{rel_path}");
+            return (format!("https://api.example.com/{rel_path}"), true);
         }
     }
 
@@ -1116,15 +1326,15 @@ fn resolve_openapi_base_url(val: &serde_json::Value) -> String {
             .unwrap_or("");
         let clean_path = base_path.trim_end_matches('/');
         if clean_path.is_empty() {
-            return format!("{scheme}://{host}");
+            return (format!("{scheme}://{host}"), true);
         }
         if clean_path.starts_with('/') {
-            return format!("{scheme}://{host}{clean_path}");
+            return (format!("{scheme}://{host}{clean_path}"), true);
         }
-        return format!("{scheme}://{host}/{clean_path}");
+        return (format!("{scheme}://{host}/{clean_path}"), true);
     }
 
-    "https://api.example.com".to_string()
+    ("https://api.example.com".to_string(), false)
 }
 
 fn resolve_openapi_ref<'a>(
@@ -1176,18 +1386,57 @@ pub(crate) fn to_kebab_flag(name: &str) -> String {
     }
 }
 
+fn map_json_schema_type_str(t: &str) -> Option<String> {
+    match t {
+        "integer" => Some("integer".to_string()),
+        "number" => Some("number".to_string()),
+        "boolean" => Some("boolean".to_string()),
+        "array" => Some("array".to_string()),
+        "object" => Some("object".to_string()),
+        "string" => Some("string".to_string()),
+        _ => None,
+    }
+}
+
 fn openapi_schema_type(root: &serde_json::Value, schema: Option<&serde_json::Value>) -> String {
     let Some(s) = schema.map(|v| resolve_openapi_ref(root, v)) else {
         return "string".to_string();
     };
-    match s.get("type").and_then(serde_json::Value::as_str) {
-        Some("integer") => "integer".to_string(),
-        Some("number") => "number".to_string(),
-        Some("boolean") => "boolean".to_string(),
-        Some("array") => "array".to_string(),
-        Some("object") => "object".to_string(),
-        _ => "string".to_string(),
+    if let Some(type_val) = s.get("type") {
+        match type_val {
+            serde_json::Value::String(t) => {
+                if let Some(mapped) = map_json_schema_type_str(t.as_str()) {
+                    return mapped;
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for entry in arr {
+                    if let Some(t) = entry.as_str()
+                        && t != "null"
+                        && let Some(mapped) = map_json_schema_type_str(t)
+                    {
+                        return mapped;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
+    // OpenAPI 3.1 / JSON Schema 2020-12 nullable composition via `anyOf` or `oneOf`.
+    for key in ["anyOf", "oneOf"] {
+        if let Some(variants) = s.get(key).and_then(serde_json::Value::as_array) {
+            for variant in variants {
+                let resolved = resolve_openapi_ref(root, variant);
+                if resolved.get("type").and_then(serde_json::Value::as_str) == Some("null") {
+                    continue;
+                }
+                if resolved.get("type").is_some() {
+                    return openapi_schema_type(root, Some(resolved));
+                }
+            }
+        }
+    }
+    "string".to_string()
 }
 
 fn extract_schema_body_params(
@@ -1462,9 +1711,47 @@ fn resolve_oauth_url(base_url: &str, raw_url: &str) -> String {
         .unwrap_or_else(|_| trimmed.to_string())
 }
 
+fn openapi_has_sse_response(root: &serde_json::Value, op: &serde_json::Value) -> bool {
+    let Some(responses) = op.get("responses").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    for (status, raw_resp) in responses {
+        if !(status.starts_with('2') || status == "default") {
+            continue;
+        }
+        let resp = resolve_openapi_ref(root, raw_resp);
+        if let Some(content) = resp.get("content").and_then(serde_json::Value::as_object)
+            && content
+                .keys()
+                .any(|k| k.to_ascii_lowercase().starts_with("text/event-stream"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_aws_sigv4_scheme(scheme: &serde_json::Value) -> bool {
+    scheme
+        .get("x-amazon-apigateway-authtype")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| {
+            let lower = v.trim().to_ascii_lowercase();
+            lower == "awssigv4" || lower.contains("sigv4")
+        })
+}
+
 fn openapi_scheme_priority(root: &serde_json::Value, raw_scheme: &serde_json::Value) -> u8 {
     let scheme = resolve_openapi_ref(root, raw_scheme);
-    match scheme.get("type").and_then(serde_json::Value::as_str) {
+    if is_aws_sigv4_scheme(scheme) {
+        return 1;
+    }
+    match scheme
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("http") => {
             let hs = scheme
                 .get("scheme")
@@ -1477,9 +1764,9 @@ fn openapi_scheme_priority(root: &serde_json::Value, raw_scheme: &serde_json::Va
                 _ => 4,
             }
         }
-        Some("oauth2") => 1,
+        Some("oauth2" | "openidconnect" | "mutualtls" | "mutual_tls") => 1,
         Some("basic") => 2,
-        Some("apiKey") => 3,
+        Some("apikey") => 3,
         _ => 4,
     }
 }
@@ -1497,9 +1784,9 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str, base_url: &
         return AuthFlow::None;
     };
 
-    let env_prefix = cli_name.to_ascii_uppercase().replace('-', "_");
+    let env_prefix = posix_env_prefix(cli_name);
     // Prefer schemes referenced first in top-level `security` array; then fall back to
-    // remaining defined schemes ordered by scheme priority (`bearer` > `oauth2` > `basic` > `apiKey`)
+    // remaining defined schemes ordered by scheme priority (`bearer` > `oauth2`/`oidc`/`mtls`/`sigv4` > `basic` > `apiKey`)
     // rather than arbitrary lexicographical key order.
     let mut ordered_keys: Vec<&str> = Vec::new();
     if let Some(sec_arr) = root.get("security").and_then(serde_json::Value::as_array) {
@@ -1548,10 +1835,40 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str, base_url: &
             continue;
         };
         let scheme = resolve_openapi_ref(root, raw_scheme);
+        if is_aws_sigv4_scheme(scheme) {
+            return AuthFlow::HmacSigning {
+                algorithm: "AWS4-HMAC-SHA256".to_string(),
+                signed_headers: vec![
+                    "host".to_string(),
+                    "x-amz-date".to_string(),
+                    "x-amz-security-token".to_string(),
+                ],
+            };
+        }
         let Some(kind) = scheme.get("type").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        match kind {
+        match kind.to_ascii_lowercase().as_str() {
+            "mutualtls" | "mutual_tls" => {
+                return AuthFlow::MutualTls {
+                    cert_env_var: format!("{env_prefix}_TLS_CERT"),
+                    key_env_var: format!("{env_prefix}_TLS_KEY"),
+                };
+            }
+            "openidconnect" => {
+                let oidc_url = resolve_oauth_url(
+                    base_url,
+                    scheme
+                        .get("openIdConnectUrl")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(""),
+                );
+                return AuthFlow::OAuth2Pkce {
+                    authorize_url: oidc_url.clone(),
+                    token_url: oidc_url,
+                    scopes: vec!["openid".to_string()],
+                };
+            }
             "http" => {
                 let http_scheme = scheme
                     .get("scheme")
@@ -1575,7 +1892,7 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str, base_url: &
                     env_var: format!("{env_prefix}_BASIC_AUTH"),
                 };
             }
-            "apiKey" => {
+            "apikey" => {
                 let placement = match scheme.get("in").and_then(serde_json::Value::as_str) {
                     Some("header") => ParamLocation::Header,
                     Some("query") => ParamLocation::Query,
@@ -1625,6 +1942,60 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str, base_url: &
                             scopes,
                         };
                     }
+                    if let Some(device) = flows
+                        .get("deviceCode")
+                        .or_else(|| flows.get("deviceAuthorization"))
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        let device_code_url = resolve_oauth_url(
+                            base_url,
+                            device
+                                .get("deviceAuthorizationUrl")
+                                .or_else(|| device.get("deviceCodeUrl"))
+                                .or_else(|| device.get("authorizationUrl"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(""),
+                        );
+                        let token_url = resolve_oauth_url(
+                            base_url,
+                            device
+                                .get("tokenUrl")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(""),
+                        );
+                        let scopes = device
+                            .get("scopes")
+                            .and_then(serde_json::Value::as_object)
+                            .map(|m| m.keys().cloned().collect())
+                            .unwrap_or_default();
+                        return AuthFlow::OAuth2DeviceCode {
+                            device_code_url,
+                            token_url,
+                            scopes,
+                        };
+                    }
+                    if let Some(client_creds) = flows
+                        .get("clientCredentials")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        let token_url = resolve_oauth_url(
+                            base_url,
+                            client_creds
+                                .get("tokenUrl")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or(""),
+                        );
+                        let scopes: Vec<String> = client_creds
+                            .get("scopes")
+                            .and_then(serde_json::Value::as_object)
+                            .map(|m| m.keys().cloned().collect())
+                            .unwrap_or_default();
+                        return AuthFlow::OAuth2Pkce {
+                            authorize_url: String::new(),
+                            token_url,
+                            scopes,
+                        };
+                    }
                     let refresh_url = flows
                         .values()
                         .find_map(|f| f.get("tokenUrl").and_then(serde_json::Value::as_str))
@@ -1654,12 +2025,14 @@ fn infer_openapi_auth_flow(root: &serde_json::Value, cli_name: &str, base_url: &
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or(""),
                 );
-                if flow == "accessCode" && (!authorize_url.is_empty() || !token_url.is_empty()) {
-                    let scopes = scheme
-                        .get("scopes")
-                        .and_then(serde_json::Value::as_object)
-                        .map(|m| m.keys().cloned().collect())
-                        .unwrap_or_default();
+                let scopes: Vec<String> = scheme
+                    .get("scopes")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                if (flow == "accessCode" || flow == "application")
+                    && (!authorize_url.is_empty() || !token_url.is_empty())
+                {
                     return AuthFlow::OAuth2Pkce {
                         authorize_url,
                         token_url,
@@ -1994,6 +2367,2047 @@ fn infer_field_from_value(name: &str, v: &serde_json::Value) -> OutputField {
             ),
         },
     }
+}
+
+/// Pre-sanitizes a HAR 1.2 JSON document so aborted/canceled entries with `response.status <= 0`
+/// (e.g. `-1`) or negative size fields do not fail strict `u16` deserialization.
+fn sanitize_har_json(har_json: &str) -> Result<String, ToolError> {
+    let mut val: serde_json::Value = serde_json::from_str(har_json).map_err(|e| {
+        ToolError::new(ErrorKind::Usage, format!("invalid HAR 1.2 JSON: {e}"))
+            .with_hint("Export a standard HAR 1.2 capture from browser DevTools or local proxy")
+    })?;
+
+    if let Some(entries) = val
+        .get_mut("log")
+        .and_then(|l| l.get_mut("entries"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        entries.retain_mut(|entry| {
+            let status = entry
+                .get("response")
+                .and_then(|r| r.get("status"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            if status <= 0 || status > i64::from(u16::MAX) {
+                return false;
+            }
+            // Clamp negative size fields (HAR 1.2 allows `-1` for unknown sizes).
+            if let Some(req) = entry.get_mut("request").and_then(serde_json::Value::as_object_mut) {
+                for key in ["headersSize", "bodySize"] {
+                    if req.get(key).and_then(serde_json::Value::as_i64).is_some_and(|n| n < 0) {
+                        req.insert(key.to_string(), serde_json::json!(0));
+                    }
+                }
+            }
+            if let Some(resp) = entry.get_mut("response").and_then(serde_json::Value::as_object_mut)
+            {
+                for key in ["headersSize", "bodySize"] {
+                    if resp.get(key).and_then(serde_json::Value::as_i64).is_some_and(|n| n < 0) {
+                        resp.insert(key.to_string(), serde_json::json!(0));
+                    }
+                }
+                if let Some(content) = resp
+                    .get_mut("content")
+                    .and_then(serde_json::Value::as_object_mut)
+                    && content
+                        .get("size")
+                        .and_then(serde_json::Value::as_i64)
+                        .is_some_and(|n| n < 0)
+                {
+                    content.insert("size".to_string(), serde_json::json!(0));
+                }
+            }
+            true
+        });
+    }
+
+    serde_json::to_string(&val).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to serialize sanitized HAR JSON: {e}"),
+        )
+    })
+}
+
+/// Parses a JSON or YAML specification document into [`serde_json::Value`].
+fn parse_spec_document(raw: &str) -> Result<serde_json::Value, ToolError> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "specification document is empty",
+        ));
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(v) => return Ok(v),
+            Err(json_err) => {
+                // Fall back to YAML parser (YAML 1.2 is a superset of JSON and supports flow syntax).
+                if let Ok(v) = parse_yaml_to_json(trimmed) {
+                    return Ok(v);
+                }
+                return Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!("invalid OpenAPI JSON: {json_err}"),
+                ));
+            }
+        }
+    }
+    parse_yaml_to_json(trimmed)
+}
+
+/// Pure-Rust YAML 1.2 -> [`serde_json::Value`] parser supporting OpenAPI 3.0/3.1 and Swagger 2.0
+/// YAML documents (block & flow mappings/sequences, compact sequences, block scalars `|`/`>`,
+/// quoted strings, comments, tags, anchors/aliases `&`/`*`, and `<<` merge keys).
+pub fn parse_yaml_to_json(input: &str) -> Result<serde_json::Value, ToolError> {
+    let normalized = input.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let raw_lines: Vec<&str> = normalized.split('\n').collect();
+    let mut parser = YamlParser {
+        lines: raw_lines,
+        idx: 0,
+        anchors: BTreeMap::new(),
+    };
+    parser.skip_blank_and_comments();
+    // Skip leading `---` document start marker(s) or YAML directives (`%YAML`, `%TAG`).
+    while parser.idx < parser.lines.len() {
+        let t = parser.lines[parser.idx].trim();
+        if t.starts_with('%') || t == "---" || t.starts_with("--- ") {
+            if let Some(rest) = t.strip_prefix("--- ") {
+                let rest_trim = strip_yaml_comment(rest).trim();
+                if !rest_trim.is_empty() {
+                    return parser.parse_inline_value(rest_trim);
+                }
+            }
+            parser.idx += 1;
+            parser.skip_blank_and_comments();
+        } else {
+            break;
+        }
+    }
+    if parser.idx >= parser.lines.len() {
+        return Err(ToolError::new(ErrorKind::Usage, "empty YAML document"));
+    }
+    let indent = yaml_indent(parser.lines[parser.idx]);
+    parser.parse_block(indent)
+}
+
+struct YamlParser<'a> {
+    lines: Vec<&'a str>,
+    idx: usize,
+    anchors: BTreeMap<String, serde_json::Value>,
+}
+
+fn yaml_indent(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn strip_yaml_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
+                    return &s[..i];
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    s
+}
+
+/// Finds the top-level mapping separator `:` in a YAML line (outside quotes and flow brackets).
+fn find_yaml_colon(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                b':' if depth == 0 => {
+                    let at_end = i + 1 == bytes.len();
+                    let next_ws = !at_end && matches!(bytes[i + 1], b' ' | b'\t');
+                    if at_end || next_ws {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unquote_yaml_key(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return t[1..t.len() - 1].replace("''", "'");
+    }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        if let Ok(serde_json::Value::String(s)) = serde_json::from_str::<serde_json::Value>(t) {
+            return s;
+        }
+        return t[1..t.len() - 1].to_string();
+    }
+    t.to_string()
+}
+
+fn parse_yaml_scalar(raw: &str) -> serde_json::Value {
+    let t = raw.trim();
+    if t.is_empty() || matches!(t, "null" | "Null" | "NULL" | "~") {
+        return serde_json::Value::Null;
+    }
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return serde_json::Value::String(t[1..t.len() - 1].replace("''", "'"));
+    }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+            return v;
+        }
+        return serde_json::Value::String(t[1..t.len() - 1].to_string());
+    }
+    match t {
+        "true" | "True" | "TRUE" => return serde_json::Value::Bool(true),
+        "false" | "False" | "FALSE" => return serde_json::Value::Bool(false),
+        _ => {}
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return serde_json::Value::Number(n.into());
+    }
+    if let Ok(f) = t.parse::<f64>()
+        && f.is_finite()
+        && let Some(num) = serde_json::Number::from_f64(f)
+    {
+        return serde_json::Value::Number(num);
+    }
+    serde_json::Value::String(t.to_string())
+}
+
+fn strip_yaml_tag_and_anchor(raw: &str) -> (Option<String>, &str) {
+    let mut s = raw.trim();
+    let mut anchor: Option<String> = None;
+    for _ in 0..2 {
+        if let Some(after_amp) = s.strip_prefix('&') {
+            let end = after_amp
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(after_amp.len());
+            let name = &after_amp[..end];
+            if !name.is_empty() {
+                anchor = Some(name.to_string());
+            }
+            s = after_amp[end..].trim_start();
+        } else if let Some(after_bang) = s.strip_prefix('!') {
+            let end = after_bang
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(after_bang.len());
+            s = after_bang[end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    (anchor, s)
+}
+
+impl<'a> YamlParser<'a> {
+    fn skip_blank_and_comments(&mut self) {
+        while self.idx < self.lines.len() {
+            let t = self.lines[self.idx].trim();
+            if t.is_empty() || t.starts_with('#') {
+                self.idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn is_doc_end(&self) -> bool {
+        if self.idx >= self.lines.len() {
+            return true;
+        }
+        let t = self.lines[self.idx].trim();
+        t == "..." || t == "---"
+    }
+
+    fn parse_block(&mut self, min_indent: usize) -> Result<serde_json::Value, ToolError> {
+        self.skip_blank_and_comments();
+        if self.is_doc_end() {
+            return Ok(serde_json::Value::Null);
+        }
+        let line = self.lines[self.idx];
+        let indent = yaml_indent(line);
+        if indent < min_indent {
+            return Ok(serde_json::Value::Null);
+        }
+        let content = strip_yaml_comment(&line[indent..]).trim();
+        if content.starts_with('{') || content.starts_with('[') {
+            return self.parse_multiline_flow();
+        }
+        if content == "-" || content.starts_with("- ") {
+            return self.parse_sequence(indent);
+        }
+        if find_yaml_colon(content).is_some() {
+            return self.parse_mapping(indent);
+        }
+        self.idx += 1;
+        self.parse_inline_value(content)
+    }
+
+    fn parse_sequence(&mut self, seq_indent: usize) -> Result<serde_json::Value, ToolError> {
+        let mut items = Vec::new();
+        while self.idx < self.lines.len() {
+            self.skip_blank_and_comments();
+            if self.is_doc_end() {
+                break;
+            }
+            let line = self.lines[self.idx];
+            let indent = yaml_indent(line);
+            if indent != seq_indent {
+                break;
+            }
+            let rest_raw = &line[indent..];
+            if !(rest_raw == "-" || rest_raw.starts_with("- ")) {
+                break;
+            }
+            let after_dash = rest_raw.strip_prefix('-').unwrap_or("").trim_start();
+            let after_dash_clean = strip_yaml_comment(after_dash).trim();
+            self.idx += 1;
+
+            if after_dash_clean.is_empty() {
+                self.skip_blank_and_comments();
+                if self.idx < self.lines.len() && yaml_indent(self.lines[self.idx]) > seq_indent {
+                    let child_indent = yaml_indent(self.lines[self.idx]);
+                    items.push(self.parse_block(child_indent)?);
+                } else {
+                    items.push(serde_json::Value::Null);
+                }
+            } else if after_dash_clean.starts_with('{') || after_dash_clean.starts_with('[') {
+                items.push(self.parse_flow_starting_with(after_dash_clean)?);
+            } else if matches!(
+                after_dash_clean.as_bytes().first(),
+                Some(b'|' | b'>')
+            ) && is_block_scalar_header(after_dash_clean)
+            {
+                let text = self.parse_block_scalar(after_dash_clean, seq_indent);
+                items.push(serde_json::Value::String(text));
+            } else if let Some(colon_pos) = find_yaml_colon(after_dash_clean) {
+                // Inline mapping entry starting on the `- ` line (e.g. `- name: foo`).
+                let item_indent = indent
+                    + 1
+                    + rest_raw
+                        .strip_prefix('-')
+                        .unwrap_or("")
+                        .bytes()
+                        .take_while(|&b| b == b' ')
+                        .count();
+                let mut map = serde_json::Map::new();
+                self.insert_mapping_entry(
+                    &mut map,
+                    after_dash_clean,
+                    colon_pos,
+                    item_indent,
+                )?;
+                // Continue reading subsequent keys aligned with `item_indent`.
+                self.parse_mapping_into(&mut map, item_indent)?;
+                items.push(serde_json::Value::Object(map));
+            } else {
+                let (anchor, val_str) = strip_yaml_tag_and_anchor(after_dash_clean);
+                let val = if val_str.is_empty() {
+                    self.skip_blank_and_comments();
+                    if self.idx < self.lines.len() && yaml_indent(self.lines[self.idx]) > seq_indent
+                    {
+                        let child_indent = yaml_indent(self.lines[self.idx]);
+                        self.parse_block(child_indent)?
+                    } else {
+                        serde_json::Value::Null
+                    }
+                } else {
+                    self.parse_inline_value(val_str)?
+                };
+                if let Some(a) = anchor {
+                    self.anchors.insert(a, val.clone());
+                }
+                items.push(val);
+            }
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+
+    fn parse_mapping(&mut self, map_indent: usize) -> Result<serde_json::Value, ToolError> {
+        let mut map = serde_json::Map::new();
+        self.parse_mapping_into(&mut map, map_indent)?;
+        Ok(serde_json::Value::Object(map))
+    }
+
+    fn parse_mapping_into(
+        &mut self,
+        map: &mut serde_json::Map<String, serde_json::Value>,
+        map_indent: usize,
+    ) -> Result<(), ToolError> {
+        while self.idx < self.lines.len() {
+            self.skip_blank_and_comments();
+            if self.is_doc_end() {
+                break;
+            }
+            let line = self.lines[self.idx];
+            let indent = yaml_indent(line);
+            if indent != map_indent {
+                break;
+            }
+            let content = strip_yaml_comment(&line[indent..]).trim();
+            if content == "-" || content.starts_with("- ") {
+                break;
+            }
+            let Some(colon_pos) = find_yaml_colon(content) else {
+                break;
+            };
+            self.idx += 1;
+            self.insert_mapping_entry(map, content, colon_pos, map_indent)?;
+        }
+        Ok(())
+    }
+
+    fn insert_mapping_entry(
+        &mut self,
+        map: &mut serde_json::Map<String, serde_json::Value>,
+        content: &str,
+        colon_pos: usize,
+        parent_indent: usize,
+    ) -> Result<(), ToolError> {
+        let key = unquote_yaml_key(&content[..colon_pos]);
+        let raw_val = content[colon_pos + 1..].trim();
+        let (anchor, val_str) = strip_yaml_tag_and_anchor(raw_val);
+
+        let value = if val_str.is_empty() {
+            self.skip_blank_and_comments();
+            if self.idx < self.lines.len() && !self.is_doc_end() {
+                let next_line = self.lines[self.idx];
+                let next_indent = yaml_indent(next_line);
+                let next_trim = next_line[next_indent..].trim();
+                if next_indent > parent_indent {
+                    self.parse_block(next_indent)?
+                } else if next_indent == parent_indent
+                    && (next_trim == "-" || next_trim.starts_with("- "))
+                {
+                    // Compact sequence indented at the same level as its mapping key.
+                    self.parse_sequence(next_indent)?
+                } else {
+                    serde_json::Value::Null
+                }
+            } else {
+                serde_json::Value::Null
+            }
+        } else if matches!(val_str.as_bytes().first(), Some(b'|' | b'>'))
+            && is_block_scalar_header(val_str)
+        {
+            serde_json::Value::String(self.parse_block_scalar(val_str, parent_indent))
+        } else if val_str.starts_with('{') || val_str.starts_with('[') {
+            self.parse_flow_starting_with(val_str)?
+        } else {
+            self.parse_inline_value(val_str)?
+        };
+
+        if let Some(a) = anchor {
+            self.anchors.insert(a, value.clone());
+        }
+
+        if key == "<<" {
+            match value {
+                serde_json::Value::Object(merge_map) => {
+                    for (mk, mv) in merge_map {
+                        map.entry(mk).or_insert(mv);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for elem in arr {
+                        if let serde_json::Value::Object(merge_map) = elem {
+                            for (mk, mv) in merge_map {
+                                map.entry(mk).or_insert(mv);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            map.insert(key, value);
+        }
+        Ok(())
+    }
+
+    fn parse_block_scalar(&mut self, header: &str, parent_indent: usize) -> String {
+        let folded = header.starts_with('>');
+        let chomp_strip = header.contains('-');
+        let chomp_keep = header.contains('+');
+        let mut block_indent: Option<usize> = None;
+        let mut collected: Vec<String> = Vec::new();
+
+        while self.idx < self.lines.len() {
+            let line = self.lines[self.idx];
+            if line.trim().is_empty() {
+                collected.push(String::new());
+                self.idx += 1;
+                continue;
+            }
+            let ind = yaml_indent(line);
+            let target_ind = match block_indent {
+                Some(b) => b,
+                None => {
+                    if ind <= parent_indent {
+                        break;
+                    }
+                    block_indent = Some(ind);
+                    ind
+                }
+            };
+            if ind < target_ind {
+                break;
+            }
+            collected.push(line[target_ind..].to_string());
+            self.idx += 1;
+        }
+
+        while !chomp_keep && collected.last().is_some_and(|l| l.is_empty()) {
+            collected.pop();
+        }
+
+        let mut out = if folded {
+            let mut s = String::new();
+            for (i, line) in collected.iter().enumerate() {
+                if i > 0 {
+                    if line.is_empty() || collected[i - 1].is_empty() {
+                        s.push('\n');
+                    } else {
+                        s.push(' ');
+                    }
+                }
+                s.push_str(line);
+            }
+            s
+        } else {
+            collected.join("\n")
+        };
+
+        if !chomp_strip && !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
+
+    fn parse_multiline_flow(&mut self) -> Result<serde_json::Value, ToolError> {
+        let start = strip_yaml_comment(self.lines[self.idx].trim()).trim().to_string();
+        self.idx += 1;
+        self.parse_flow_starting_with(&start)
+    }
+
+    fn parse_flow_starting_with(&mut self, first: &str) -> Result<serde_json::Value, ToolError> {
+        let mut buf = first.to_string();
+        while !flow_is_balanced(&buf) && self.idx < self.lines.len() {
+            buf.push(' ');
+            buf.push_str(strip_yaml_comment(self.lines[self.idx]).trim());
+            self.idx += 1;
+        }
+        let mut cursor = FlowCursor {
+            src: buf.as_bytes(),
+            pos: 0,
+            anchors: &self.anchors,
+        };
+        cursor.parse_value()
+    }
+
+    fn parse_inline_value(&self, raw: &str) -> Result<serde_json::Value, ToolError> {
+        let t = raw.trim();
+        if let Some(alias) = t.strip_prefix('*') {
+            let name = alias.trim();
+            return Ok(self
+                .anchors
+                .get(name)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null));
+        }
+        if t.starts_with('{') || t.starts_with('[') {
+            let mut cursor = FlowCursor {
+                src: t.as_bytes(),
+                pos: 0,
+                anchors: &self.anchors,
+            };
+            return cursor.parse_value();
+        }
+        Ok(parse_yaml_scalar(t))
+    }
+}
+
+fn is_block_scalar_header(s: &str) -> bool {
+    let rest = s.get(1..).unwrap_or("").trim();
+    rest.chars()
+        .all(|c| matches!(c, '-' | '+' | '0'..='9'))
+}
+
+fn flow_is_balanced(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    !in_single && !in_double && depth <= 0
+}
+
+struct FlowCursor<'a> {
+    src: &'a [u8],
+    pos: usize,
+    anchors: &'a BTreeMap<String, serde_json::Value>,
+}
+
+impl<'a> FlowCursor<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<serde_json::Value, ToolError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_double_quoted(),
+            Some(b'\'') => self.parse_single_quoted(),
+            Some(_) => self.parse_plain_flow_scalar(),
+            None => Ok(serde_json::Value::Null),
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<serde_json::Value, ToolError> {
+        self.pos += 1; // '['
+        let mut out = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                break;
+            }
+            if self.peek().is_none() {
+                break;
+            }
+            out.push(self.parse_value()?);
+            self.skip_ws();
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            }
+        }
+        Ok(serde_json::Value::Array(out))
+    }
+
+    fn parse_object(&mut self) -> Result<serde_json::Value, ToolError> {
+        self.pos += 1; // '{'
+        let mut map = serde_json::Map::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                break;
+            }
+            if self.peek().is_none() {
+                break;
+            }
+            let key_val = self.parse_value()?;
+            let key = match key_val {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            };
+            self.skip_ws();
+            if self.peek() == Some(b':') {
+                self.pos += 1;
+                let val = self.parse_value()?;
+                map.insert(key, val);
+            } else {
+                map.insert(key, serde_json::Value::Null);
+            }
+            self.skip_ws();
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            }
+        }
+        Ok(serde_json::Value::Object(map))
+    }
+
+    fn parse_double_quoted(&mut self) -> Result<serde_json::Value, ToolError> {
+        let start = self.pos;
+        self.pos += 1; // '"'
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if b == b'\\' {
+                self.pos = (self.pos + 2).min(self.src.len());
+                continue;
+            }
+            self.pos += 1;
+            if b == b'"' {
+                break;
+            }
+        }
+        let slice = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("\"\"");
+        Ok(parse_yaml_scalar(slice))
+    }
+
+    fn parse_single_quoted(&mut self) -> Result<serde_json::Value, ToolError> {
+        let start = self.pos;
+        self.pos += 1; // '\''
+        while self.pos < self.src.len() {
+            if self.src[self.pos] == b'\'' {
+                if self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'\'' {
+                    self.pos += 2;
+                    continue;
+                }
+                self.pos += 1;
+                break;
+            }
+            self.pos += 1;
+        }
+        let slice = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("''");
+        Ok(parse_yaml_scalar(slice))
+    }
+
+    fn parse_plain_flow_scalar(&mut self) -> Result<serde_json::Value, ToolError> {
+        let start = self.pos;
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            if matches!(b, b',' | b']' | b'}') {
+                break;
+            }
+            if b == b':'
+                && (self.pos + 1 >= self.src.len()
+                    || matches!(
+                        self.src[self.pos + 1],
+                        b' ' | b'\t' | b',' | b']' | b'}'
+                    ))
+            {
+                break;
+            }
+            self.pos += 1;
+        }
+        let raw = std::str::from_utf8(&self.src[start..self.pos])
+            .unwrap_or("")
+            .trim();
+        if let Some(alias) = raw.strip_prefix('*') {
+            return Ok(self
+                .anchors
+                .get(alias.trim())
+                .cloned()
+                .unwrap_or(serde_json::Value::Null));
+        }
+        Ok(parse_yaml_scalar(raw))
+    }
+}
+
+/// Returns `true` if `val` is a GraphQL Introspection JSON response (`{"data":{"__schema":...}}` or `{"__schema":...}`).
+fn is_graphql_introspection(val: &serde_json::Value) -> bool {
+    val.get("data")
+        .and_then(|d| d.get("__schema"))
+        .and_then(serde_json::Value::as_object)
+        .is_some()
+        || val
+            .get("__schema")
+            .and_then(serde_json::Value::as_object)
+            .is_some()
+}
+
+/// Synthesizes a [`TargetSpec`] from a GraphQL Introspection JSON document (`CleanRoom`).
+pub fn synthesize_from_graphql_introspection(
+    cli_name: &str,
+    source_name: &str,
+    spec_json: &str,
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let val = parse_spec_document(spec_json)?;
+    synthesize_from_graphql_introspection_value(cli_name, source_name, &val, policy)
+}
+
+fn graphql_introspection_type(type_obj: &serde_json::Value) -> (String, bool) {
+    let kind = type_obj
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if kind == "NON_NULL" {
+        let (inner, _) = type_obj
+            .get("ofType")
+            .map(graphql_introspection_type)
+            .unwrap_or_else(|| ("string".to_string(), false));
+        return (inner, true);
+    }
+    if kind == "LIST" {
+        return ("array".to_string(), false);
+    }
+    let name = type_obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let mapped = match name {
+        "Int" => "integer",
+        "Float" => "number",
+        "Boolean" => "boolean",
+        _ => "string",
+    };
+    (mapped.to_string(), false)
+}
+
+fn synthesize_from_graphql_introspection_value(
+    cli_name: &str,
+    source_name: &str,
+    val: &serde_json::Value,
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let schema = val
+        .get("data")
+        .and_then(|d| d.get("__schema"))
+        .or_else(|| val.get("__schema"))
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            ToolError::new(
+                ErrorKind::Usage,
+                "GraphQL introspection JSON missing '__schema' object",
+            )
+        })?;
+
+    let query_type = schema
+        .get("queryType")
+        .and_then(|q| q.get("name"))
+        .and_then(serde_json::Value::as_str);
+    let mutation_type = schema
+        .get("mutationType")
+        .and_then(|m| m.get("name"))
+        .and_then(serde_json::Value::as_str);
+    let types = schema
+        .get("types")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            ToolError::new(
+                ErrorKind::Usage,
+                "GraphQL introspection '__schema' missing 'types' array",
+            )
+        })?;
+
+    let mut ledger = EvidenceLedger::new();
+    let mut endpoints = Vec::new();
+
+    for t in types {
+        let Some(type_name) = t.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let (op_prefix, effects) = if Some(type_name) == query_type {
+            ("query", Effects::ReadOnly)
+        } else if Some(type_name) == mutation_type {
+            ("mutation", Effects::NonIdempotent)
+        } else {
+            continue;
+        };
+        let Some(fields) = t.get("fields").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for field in fields {
+            let Some(field_name) = field.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if field_name.starts_with("__") {
+                continue;
+            }
+            let slug = to_kebab_flag(field_name).trim_start_matches('-').to_string();
+            let command_path = format!("{op_prefix} {slug}");
+            let description = field
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("GraphQL {op_prefix} '{field_name}'"));
+
+            let mut params = Vec::new();
+            let mut seen_flags = BTreeSet::new();
+            if let Some(args) = field.get("args").and_then(serde_json::Value::as_array) {
+                for arg in args {
+                    let Some(arg_name) = arg.get("name").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    let flag = to_kebab_flag(arg_name);
+                    if !seen_flags.insert(flag.clone()) {
+                        continue;
+                    }
+                    let (param_type, required) = arg
+                        .get("type")
+                        .map(graphql_introspection_type)
+                        .unwrap_or_else(|| ("string".to_string(), false));
+                    let arg_desc = arg
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    params.push(ParamSpec {
+                        name: arg_name.to_string(),
+                        cli_flag: flag,
+                        location: ParamLocation::Body,
+                        param_type,
+                        required,
+                        description: arg_desc,
+                    });
+                }
+            }
+
+            let rec = EvidenceRecord::new(
+                SourceKind::GraphQlSdl,
+                format!("{source_name}#/{type_name}/{field_name}"),
+                description.clone(),
+                Confidence::Verified,
+                serde_json::json!({
+                    "operation": op_prefix,
+                    "type": type_name,
+                    "field": field_name,
+                }),
+            );
+            let ev_id = ledger.insert(rec);
+            endpoints.push(EndpointSpec {
+                command_path,
+                description,
+                method: "POST".to_string(),
+                path_template: "/graphql".to_string(),
+                effects,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                destructive: op_prefix == "mutation"
+                    && (field_name.to_ascii_lowercase().contains("delete")
+                        || field_name.to_ascii_lowercase().contains("remove")),
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params,
+                output_fields: Vec::new(),
+                media_type: Some("application/json".to_string()),
+                evidence_ids: vec![ev_id],
+            });
+        }
+    }
+
+    deduplicate_command_paths(&mut endpoints);
+
+    Ok(SynthesisBundle {
+        target: TargetSpec {
+            schema_version: 1,
+            cli_name: cli_name.to_string(),
+            version: "0.1.0".to_string(),
+            description: format!("CLI generated from GraphQL Introspection '{source_name}'"),
+            kind: TargetKind::Spec,
+            policy,
+            base_url: "https://api.example.com/graphql".to_string(),
+            extra_origins: Vec::new(),
+            auth: AuthFlow::None,
+            endpoints,
+            unknowns: vec![ResidualUnknown {
+                id: "unk_graphql_introspection_endpoint".to_string(),
+                kind: "base_url".to_string(),
+                question: "GraphQL introspection JSON does not include the live endpoint URL; defaulted to https://api.example.com/graphql.".to_string(),
+                suggested_action: format!(
+                    "Set {}_BASE_URL at runtime to point to the live GraphQL endpoint.",
+                    posix_env_prefix(cli_name)
+                ),
+                resolved: false,
+            }],
+        },
+        scrubbed_exchanges: Vec::new(),
+        ledger,
+    })
+}
+
+/// Returns `true` if `val` looks like a Postman Collection v2.1 JSON document.
+fn is_postman_collection(val: &serde_json::Value) -> bool {
+    let Some(info) = val.get("info").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let has_item_arr = val
+        .get("item")
+        .and_then(serde_json::Value::as_array)
+        .is_some();
+    if !has_item_arr {
+        return false;
+    }
+    let schema_match = info
+        .get("schema")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| s.to_ascii_lowercase().contains("collection/v2"));
+    schema_match
+        || info.contains_key("_postman_id")
+        || (val.get("openapi").is_none() && val.get("swagger").is_none())
+}
+
+/// Synthesizes a [`TargetSpec`] from a Postman Collection v2.1 JSON document (`CleanRoom`).
+pub fn synthesize_from_postman_collection(
+    cli_name: &str,
+    source_name: &str,
+    spec_json: &str,
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let val = parse_spec_document(spec_json)?;
+    synthesize_from_postman_value(cli_name, source_name, &val, policy)
+}
+
+fn infer_postman_auth(auth_val: &serde_json::Value, cli_name: &str) -> AuthFlow {
+    let Some(auth_obj) = auth_val.as_object() else {
+        return AuthFlow::None;
+    };
+    let env_prefix = posix_env_prefix(cli_name);
+    let kind = auth_obj
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "bearer" => AuthFlow::BearerToken {
+            env_var: format!("{env_prefix}_TOKEN"),
+            refresh_url: None,
+        },
+        "basic" => AuthFlow::BasicAuth {
+            env_var: format!("{env_prefix}_BASIC_AUTH"),
+        },
+        "apikey" => {
+            let mut key_name = "X-API-Key".to_string();
+            let mut placement = ParamLocation::Header;
+            if let Some(arr) = auth_obj.get("apikey").and_then(serde_json::Value::as_array) {
+                for entry in arr {
+                    let k = entry
+                        .get("key")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let v = entry
+                        .get("value")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if k.eq_ignore_ascii_case("key") && !v.is_empty() {
+                        key_name = v.to_string();
+                    } else if k.eq_ignore_ascii_case("in") && v.eq_ignore_ascii_case("query") {
+                        placement = ParamLocation::Query;
+                    }
+                }
+            }
+            AuthFlow::ApiKey {
+                placement,
+                name: key_name,
+                env_var: format!("{env_prefix}_API_KEY"),
+            }
+        }
+        "oauth2" => AuthFlow::OAuth2Pkce {
+            authorize_url: String::new(),
+            token_url: String::new(),
+            scopes: Vec::new(),
+        },
+        "awsv4" => AuthFlow::HmacSigning {
+            algorithm: "AWS4-HMAC-SHA256".to_string(),
+            signed_headers: vec![
+                "host".to_string(),
+                "x-amz-date".to_string(),
+                "x-amz-security-token".to_string(),
+            ],
+        },
+        _ => AuthFlow::None,
+    }
+}
+
+fn expand_postman_vars(raw: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut out = raw.to_string();
+    for (k, v) in vars {
+        if !v.is_empty() {
+            out = out.replace(&format!("{{{{{k}}}}}"), v);
+        }
+    }
+    out
+}
+
+fn normalize_postman_path_segments(raw_path: &str) -> String {
+    let cleaned = raw_path.split('?').next().unwrap_or(raw_path);
+    let mut segs = Vec::new();
+    for seg in cleaned.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some(colon_var) = seg.strip_prefix(':') {
+            let name: String = colon_var
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                segs.push(format!("{{{name}}}"));
+                continue;
+            }
+        }
+        if let Some(inner) = seg.strip_prefix("{{").and_then(|s| s.strip_suffix("}}")) {
+            let name: String = inner
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                segs.push(format!("{{{name}}}"));
+                continue;
+            }
+        }
+        segs.push(seg.to_string());
+    }
+    if segs.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segs.join("/"))
+    }
+}
+
+struct PostmanWalkCtx<'a> {
+    cli_name: &'a str,
+    source_name: &'a str,
+    vars: BTreeMap<String, String>,
+    first_https: Option<String>,
+    first_http: Option<String>,
+    auth: AuthFlow,
+    ledger: EvidenceLedger,
+    endpoints: Vec<EndpointSpec>,
+}
+
+fn walk_postman_items(
+    items: &[serde_json::Value],
+    folder_prefix: &[String],
+    ctx: &mut PostmanWalkCtx<'_>,
+) {
+    for item in items {
+        let item_name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("request")
+            .trim();
+        if let Some(children) = item.get("item").and_then(serde_json::Value::as_array) {
+            let mut next_prefix = folder_prefix.to_vec();
+            let slug = to_kebab_flag(item_name).trim_start_matches('-').to_string();
+            if !slug.is_empty() && slug != "param" {
+                next_prefix.push(slug);
+            }
+            walk_postman_items(children, &next_prefix, ctx);
+            continue;
+        }
+
+        let Some(req) = item.get("request") else {
+            continue;
+        };
+        let (method, raw_url, query_arr, path_var_arr, header_arr, body_obj, req_auth, req_desc) =
+            if let Some(url_str) = req.as_str() {
+                (
+                    "GET".to_string(),
+                    url_str.to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            } else if let Some(obj) = req.as_object() {
+                let method = obj
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                let url_val = obj.get("url");
+                let (url_str, q_arr, v_arr) = match url_val {
+                    Some(serde_json::Value::String(s)) => (s.clone(), None, None),
+                    Some(serde_json::Value::Object(uobj)) => {
+                        let raw = uobj
+                            .get("raw")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| {
+                                let proto = uobj
+                                    .get("protocol")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("https");
+                                let host = match uobj.get("host") {
+                                    Some(serde_json::Value::String(h)) => h.clone(),
+                                    Some(serde_json::Value::Array(arr)) => arr
+                                        .iter()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join("."),
+                                    _ => String::new(),
+                                };
+                                let path = match uobj.get("path") {
+                                    Some(serde_json::Value::String(p)) => p.clone(),
+                                    Some(serde_json::Value::Array(arr)) => arr
+                                        .iter()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join("/"),
+                                    _ => String::new(),
+                                };
+                                if host.is_empty() {
+                                    format!("/{path}")
+                                } else {
+                                    format!("{proto}://{host}/{path}")
+                                }
+                            });
+                        (
+                            raw,
+                            uobj.get("query").and_then(serde_json::Value::as_array),
+                            uobj.get("variable").and_then(serde_json::Value::as_array),
+                        )
+                    }
+                    _ => ("/".to_string(), None, None),
+                };
+                (
+                    method,
+                    url_str,
+                    q_arr,
+                    v_arr,
+                    obj.get("header").and_then(serde_json::Value::as_array),
+                    obj.get("body").and_then(serde_json::Value::as_object),
+                    obj.get("auth"),
+                    obj.get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                )
+            } else {
+                continue;
+            };
+
+        if matches!(ctx.auth, AuthFlow::None)
+            && let Some(ra) = req_auth
+        {
+            ctx.auth = infer_postman_auth(ra, ctx.cli_name);
+        }
+
+        let expanded_url = expand_postman_vars(&raw_url, &ctx.vars);
+        let path_template = if let Ok(parsed) = url::Url::parse(&expanded_url) {
+            let origin = parsed.origin().ascii_serialization();
+            if origin.starts_with("https://") && ctx.first_https.is_none() {
+                ctx.first_https = Some(origin);
+            } else if origin.starts_with("http://") && ctx.first_http.is_none() {
+                ctx.first_http = Some(origin);
+            }
+            normalize_postman_path_segments(parsed.path())
+        } else {
+            // Strip leading `{{baseUrl}}` placeholder if unresolved.
+            let stripped = expanded_url
+                .find('/')
+                .map(|idx| &expanded_url[idx..])
+                .unwrap_or("/");
+            normalize_postman_path_segments(stripped)
+        };
+
+        let mut params = Vec::new();
+        let mut seen_flags = BTreeSet::new();
+
+        // Path variables from URL template and Postman `url.variable`.
+        if let Some(vars_arr) = path_var_arr {
+            for pv in vars_arr {
+                let Some(k) = pv.get("key").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let flag = to_kebab_flag(k);
+                if seen_flags.insert(flag.clone()) {
+                    params.push(ParamSpec {
+                        name: k.to_string(),
+                        cli_flag: flag,
+                        location: ParamLocation::Path,
+                        param_type: "string".to_string(),
+                        required: true,
+                        description: pv
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToString::to_string),
+                    });
+                }
+            }
+        }
+        for seg in path_template.split('/') {
+            if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                let flag = to_kebab_flag(inner);
+                if seen_flags.insert(flag.clone()) {
+                    params.push(ParamSpec {
+                        name: inner.to_string(),
+                        cli_flag: flag,
+                        location: ParamLocation::Path,
+                        param_type: "string".to_string(),
+                        required: true,
+                        description: Some(format!("Path parameter '{inner}'")),
+                    });
+                }
+            }
+        }
+
+        // Query parameters from Postman `url.query` or raw query string.
+        if let Some(q_arr) = query_arr {
+            for q in q_arr {
+                if q.get("disabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some(k) = q.get("key").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if k.trim().is_empty() {
+                    continue;
+                }
+                let flag = to_kebab_flag(k);
+                if seen_flags.insert(flag.clone()) {
+                    params.push(ParamSpec {
+                        name: k.to_string(),
+                        cli_flag: flag,
+                        location: ParamLocation::Query,
+                        param_type: "string".to_string(),
+                        required: false,
+                        description: q
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToString::to_string),
+                    });
+                }
+            }
+        } else if let Ok(parsed) = url::Url::parse(&expanded_url) {
+            for (k, _) in parsed.query_pairs() {
+                let flag = to_kebab_flag(&k);
+                if seen_flags.insert(flag.clone()) {
+                    params.push(ParamSpec {
+                        name: k.into_owned(),
+                        cli_flag: flag,
+                        location: ParamLocation::Query,
+                        param_type: "string".to_string(),
+                        required: false,
+                        description: None,
+                    });
+                }
+            }
+        }
+
+        // Headers (also infer auth from Authorization / X-API-Key headers if still None).
+        if let Some(h_arr) = header_arr {
+            for h in h_arr {
+                if h.get("disabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some(hk) = h.get("key").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let hv = h
+                    .get("value")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let lower = hk.to_ascii_lowercase();
+                if matches!(ctx.auth, AuthFlow::None) {
+                    let env_prefix = posix_env_prefix(ctx.cli_name);
+                    if lower == "authorization" && hv.to_ascii_lowercase().starts_with("bearer ") {
+                        ctx.auth = AuthFlow::BearerToken {
+                            env_var: format!("{env_prefix}_TOKEN"),
+                            refresh_url: None,
+                        };
+                    } else if matches!(lower.as_str(), "x-api-key" | "api-key" | "x-auth-token") {
+                        ctx.auth = AuthFlow::ApiKey {
+                            placement: ParamLocation::Header,
+                            name: hk.to_string(),
+                            env_var: format!("{env_prefix}_API_KEY"),
+                        };
+                    }
+                }
+            }
+        }
+
+        // Request body extraction.
+        let mut media_type: Option<String> = None;
+        if let Some(bobj) = body_obj {
+            let mode = bobj
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            match mode {
+                "raw" => {
+                    media_type = Some("application/json".to_string());
+                    if let Some(raw_text) = bobj.get("raw").and_then(serde_json::Value::as_str)
+                        && let Ok(serde_json::Value::Object(map)) =
+                            serde_json::from_str::<serde_json::Value>(raw_text)
+                    {
+                        for (bk, bv) in map {
+                            let flag = to_kebab_flag(&bk);
+                            if seen_flags.insert(flag.clone()) {
+                                let ptype = match bv {
+                                    serde_json::Value::Bool(_) => "boolean",
+                                    serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => {
+                                        "integer"
+                                    }
+                                    serde_json::Value::Number(_) => "number",
+                                    serde_json::Value::Array(_) => "array",
+                                    serde_json::Value::Object(_) => "object",
+                                    _ => "string",
+                                };
+                                params.push(ParamSpec {
+                                    name: bk,
+                                    cli_flag: flag,
+                                    location: ParamLocation::Body,
+                                    param_type: ptype.to_string(),
+                                    required: false,
+                                    description: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                "urlencoded" => {
+                    media_type = Some("application/x-www-form-urlencoded".to_string());
+                    if let Some(arr) = bobj.get("urlencoded").and_then(serde_json::Value::as_array)
+                    {
+                        for field in arr {
+                            let Some(fk) = field.get("key").and_then(serde_json::Value::as_str)
+                            else {
+                                continue;
+                            };
+                            let flag = to_kebab_flag(fk);
+                            if seen_flags.insert(flag.clone()) {
+                                params.push(ParamSpec {
+                                    name: fk.to_string(),
+                                    cli_flag: flag,
+                                    location: ParamLocation::Body,
+                                    param_type: "string".to_string(),
+                                    required: false,
+                                    description: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                "formdata" => {
+                    media_type = Some("multipart/form-data".to_string());
+                    if let Some(arr) = bobj.get("formdata").and_then(serde_json::Value::as_array) {
+                        for field in arr {
+                            let Some(fk) = field.get("key").and_then(serde_json::Value::as_str)
+                            else {
+                                continue;
+                            };
+                            let flag = to_kebab_flag(fk);
+                            if seen_flags.insert(flag.clone()) {
+                                params.push(ParamSpec {
+                                    name: fk.to_string(),
+                                    cli_flag: flag,
+                                    location: ParamLocation::Body,
+                                    param_type: "string".to_string(),
+                                    required: false,
+                                    description: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let item_slug = to_kebab_flag(item_name).trim_start_matches('-').to_string();
+        let command_path = if !folder_prefix.is_empty() && !item_slug.is_empty() {
+            format!("{} {item_slug}", folder_prefix.join(" "))
+        } else {
+            derive_command_path(&method, &path_template)
+        };
+        let description = req_desc.unwrap_or_else(|| format!("{item_name} ({method} {path_template})"));
+        let effects = match method.as_str() {
+            "GET" | "HEAD" | "OPTIONS" => Effects::ReadOnly,
+            "PUT" | "DELETE" => Effects::Idempotent,
+            _ => Effects::NonIdempotent,
+        };
+        let rec = EvidenceRecord::new(
+            SourceKind::OpenApi,
+            format!("{}#postman:{method}:{path_template}", ctx.source_name),
+            description.clone(),
+            Confidence::High,
+            serde_json::json!({"method": method, "path": path_template, "item": item_name}),
+        );
+        let ev_id = ctx.ledger.insert(rec);
+        ctx.endpoints.push(EndpointSpec {
+            command_path,
+            description,
+            method: method.clone(),
+            path_template,
+            effects,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            destructive: method == "DELETE",
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params,
+            output_fields: Vec::new(),
+            media_type,
+            evidence_ids: vec![ev_id],
+        });
+    }
+}
+
+fn synthesize_from_postman_value(
+    cli_name: &str,
+    source_name: &str,
+    val: &serde_json::Value,
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let title = val
+        .get("info")
+        .and_then(|i| i.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(cli_name);
+
+    let mut vars = BTreeMap::new();
+    if let Some(var_arr) = val.get("variable").and_then(serde_json::Value::as_array) {
+        for v in var_arr {
+            if let (Some(k), Some(val_str)) = (
+                v.get("key").and_then(serde_json::Value::as_str),
+                v.get("value").and_then(serde_json::Value::as_str),
+            ) {
+                vars.insert(k.to_string(), val_str.to_string());
+            }
+        }
+    }
+
+    let collection_auth = val
+        .get("auth")
+        .map(|a| infer_postman_auth(a, cli_name))
+        .unwrap_or(AuthFlow::None);
+
+    let mut ctx = PostmanWalkCtx {
+        cli_name,
+        source_name,
+        vars,
+        first_https: None,
+        first_http: None,
+        auth: collection_auth,
+        ledger: EvidenceLedger::new(),
+        endpoints: Vec::new(),
+    };
+
+    if let Some(items) = val.get("item").and_then(serde_json::Value::as_array) {
+        walk_postman_items(items, &[], &mut ctx);
+    }
+
+    deduplicate_command_paths(&mut ctx.endpoints);
+
+    let (base_url, has_server) = match ctx.first_https.or(ctx.first_http) {
+        Some(u) => (u, true),
+        None => ("https://api.example.com".to_string(), false),
+    };
+    let mut unknowns = Vec::new();
+    if !has_server {
+        unknowns.push(ResidualUnknown {
+            id: "unk_postman_base_url".to_string(),
+            kind: "base_url".to_string(),
+            question: "Postman collection contains only templated or relative URLs; defaulted to https://api.example.com.".to_string(),
+            suggested_action: format!(
+                "Set {}_BASE_URL at runtime to the target API host.",
+                posix_env_prefix(cli_name)
+            ),
+            resolved: false,
+        });
+    }
+
+    Ok(SynthesisBundle {
+        target: TargetSpec {
+            schema_version: 1,
+            cli_name: cli_name.to_string(),
+            version: "0.1.0".to_string(),
+            description: format!("CLI generated from Postman collection '{title}'"),
+            kind: TargetKind::Spec,
+            policy,
+            base_url,
+            extra_origins: Vec::new(),
+            auth: ctx.auth,
+            endpoints: ctx.endpoints,
+            unknowns,
+        },
+        scrubbed_exchanges: Vec::new(),
+        ledger: ctx.ledger,
+    })
+}
+
+fn strip_proto_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            let ch = bytes[i] as char;
+            out.push(ch);
+            if ch == '\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if ch == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn normalize_google_http_path(raw: &str) -> String {
+    // Convert `{topic=projects/*/topics/*}` -> `{topic}`.
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.trim();
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let inside = &after_open[..close];
+        let var_name = inside.split('=').next().unwrap_or(inside).trim();
+        let simple_var = var_name.rsplit('.').next().unwrap_or(var_name);
+        out.push('{');
+        out.push_str(simple_var);
+        out.push('}');
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    if out.starts_with('/') {
+        out
+    } else {
+        format!("/{out}")
+    }
+}
+
+fn map_proto_scalar_type(proto_ty: &str) -> &'static str {
+    match proto_ty {
+        "int32" | "int64" | "uint32" | "uint64" | "sint32" | "sint64" | "fixed32" | "fixed64"
+        | "sfixed32" | "sfixed64" => "integer",
+        "float" | "double" => "number",
+        "bool" => "boolean",
+        _ => "string",
+    }
+}
+
+/// Synthesizes a [`TargetSpec`] from a gRPC `.proto` definition (`CleanRoom`), extracting
+/// `package`, `service`, `rpc` methods, request message fields, `option (google.api.default_host)`,
+/// and `option (google.api.http)` REST transcoding annotations.
+pub fn synthesize_from_proto(
+    cli_name: &str,
+    source_name: &str,
+    proto_src: &str,
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let clean = strip_proto_comments(proto_src);
+
+    let package_name = Regex::new(r"\bpackage\s+([A-Za-z0-9_.]+)\s*;")
+        .ok()
+        .and_then(|re| re.captures(&clean))
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default();
+
+    // Parse top-level message fields so RPC request params can be populated when defined in the same file.
+    let mut message_fields: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    if let (Ok(msg_re), Ok(field_re)) = (
+        Regex::new(r"\bmessage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"),
+        Regex::new(
+            r"(?m)^\s*(?:optional\s+|repeated\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\d+",
+        ),
+    ) {
+        for cap in msg_re.captures_iter(&clean) {
+            let Some(m_full) = cap.get(0) else { continue };
+            let Some(m_name) = cap.get(1) else { continue };
+            let open_idx = m_full.end().saturating_sub(1);
+            let Some(close_idx) = find_matching_brace(&clean, open_idx) else {
+                continue;
+            };
+            let body = &clean[open_idx + 1..close_idx];
+            let mut fields = Vec::new();
+            for fcap in field_re.captures_iter(body) {
+                if let (Some(ft), Some(fnm)) = (fcap.get(1), fcap.get(2)) {
+                    let ftype = ft.as_str();
+                    if matches!(ftype, "message" | "enum" | "oneof" | "reserved" | "option") {
+                        continue;
+                    }
+                    fields.push((
+                        fnm.as_str().to_string(),
+                        map_proto_scalar_type(ftype).to_string(),
+                    ));
+                }
+            }
+            message_fields.insert(m_name.as_str().to_string(), fields);
+        }
+    }
+
+    let mut ledger = EvidenceLedger::new();
+    let mut endpoints = Vec::new();
+    let mut default_host: Option<String> = None;
+
+    let svc_re = Regex::new(r"\bservice\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+        .map_err(|e| ToolError::new(ErrorKind::Internal, format!("proto service regex: {e}")))?;
+    let rpc_re = Regex::new(
+        r"\brpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*(\{|;)",
+    )
+    .map_err(|e| ToolError::new(ErrorKind::Internal, format!("proto rpc regex: {e}")))?;
+    let host_re = Regex::new(r#"option\s+\(google\.api\.default_host\)\s*=\s*"([^"]+)""#)
+        .map_err(|e| ToolError::new(ErrorKind::Internal, format!("proto host regex: {e}")))?;
+    let http_re = Regex::new(r#"\b(get|post|put|delete|patch)\s*:\s*"([^"]+)""#)
+        .map_err(|e| ToolError::new(ErrorKind::Internal, format!("proto http regex: {e}")))?;
+
+    for cap in svc_re.captures_iter(&clean) {
+        let Some(m_full) = cap.get(0) else { continue };
+        let Some(svc_m) = cap.get(1) else { continue };
+        let service_name = svc_m.as_str();
+        let open_idx = m_full.end().saturating_sub(1);
+        let Some(close_idx) = find_matching_brace(&clean, open_idx) else {
+            continue;
+        };
+        let svc_body = &clean[open_idx + 1..close_idx];
+
+        if default_host.is_none()
+            && let Some(hcap) = host_re.captures(svc_body)
+            && let Some(hm) = hcap.get(1)
+        {
+            let h = hm.as_str().trim();
+            if !h.is_empty() {
+                default_host = Some(if h.starts_with("http://") || h.starts_with("https://") {
+                    h.to_string()
+                } else {
+                    format!("https://{h}")
+                });
+            }
+        }
+
+        let svc_slug = to_kebab_flag(service_name)
+            .trim_start_matches('-')
+            .to_string();
+
+        for rcap in rpc_re.captures_iter(svc_body) {
+            let Some(rpc_m) = rcap.get(1) else { continue };
+            let Some(req_m) = rcap.get(3) else { continue };
+            let Some(resp_m) = rcap.get(5) else { continue };
+            let Some(term_m) = rcap.get(6) else { continue };
+            let rpc_name = rpc_m.as_str();
+            let req_type = req_m.as_str();
+            let resp_type = resp_m.as_str();
+            let resp_streaming = rcap.get(4).is_some();
+
+            let mut http_annotation: Option<(String, String)> = None;
+            if term_m.as_str() == "{" {
+                let rpc_open = term_m.start();
+                if let Some(rpc_close) = find_matching_brace(svc_body, rpc_open) {
+                    let rpc_opts = &svc_body[rpc_open + 1..rpc_close];
+                    if rpc_opts.contains("google.api.http")
+                        && let Some(hcap) = http_re.captures(rpc_opts)
+                        && let (Some(hm), Some(hp)) = (hcap.get(1), hcap.get(2))
+                    {
+                        http_annotation = Some((
+                            hm.as_str().to_ascii_uppercase(),
+                            normalize_google_http_path(hp.as_str()),
+                        ));
+                    }
+                }
+            }
+
+            let (method, path_template, media_type) = match http_annotation {
+                Some((m, p)) => (m, p, Some("application/json".to_string())),
+                None => {
+                    let full_svc = if package_name.is_empty() {
+                        service_name.to_string()
+                    } else {
+                        format!("{package_name}.{service_name}")
+                    };
+                    (
+                        "POST".to_string(),
+                        format!("/{full_svc}/{rpc_name}"),
+                        Some("application/grpc".to_string()),
+                    )
+                }
+            };
+
+            let rpc_slug = to_kebab_flag(rpc_name).trim_start_matches('-').to_string();
+            let command_path = format!("{svc_slug} {rpc_slug}");
+            let effects = match method.as_str() {
+                "GET" => Effects::ReadOnly,
+                "PUT" | "DELETE" => Effects::Idempotent,
+                _ => Effects::NonIdempotent,
+            };
+
+            let mut params = Vec::new();
+            let mut seen_flags = BTreeSet::new();
+            for seg in path_template.split('/') {
+                if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    let flag = to_kebab_flag(inner);
+                    if seen_flags.insert(flag.clone()) {
+                        params.push(ParamSpec {
+                            name: inner.to_string(),
+                            cli_flag: flag,
+                            location: ParamLocation::Path,
+                            param_type: "string".to_string(),
+                            required: true,
+                            description: Some(format!("Path parameter '{inner}'")),
+                        });
+                    }
+                }
+            }
+            let short_req = req_type.rsplit('.').next().unwrap_or(req_type);
+            if let Some(fields) = message_fields.get(short_req) {
+                let loc = if method == "GET" {
+                    ParamLocation::Query
+                } else {
+                    ParamLocation::Body
+                };
+                for (fname, ftype) in fields {
+                    let flag = to_kebab_flag(fname);
+                    if seen_flags.insert(flag.clone()) {
+                        params.push(ParamSpec {
+                            name: fname.clone(),
+                            cli_flag: flag,
+                            location: loc,
+                            param_type: ftype.clone(),
+                            required: false,
+                            description: Some(format!("Field '{fname}' of {short_req}")),
+                        });
+                    }
+                }
+            }
+
+            let description = format!(
+                "gRPC {service_name}.{rpc_name} ({req_type} -> {resp_type})"
+            );
+            let rec = EvidenceRecord::new(
+                SourceKind::ProtoDescriptor,
+                format!("{source_name}#{service_name}.{rpc_name}"),
+                description.clone(),
+                Confidence::Verified,
+                serde_json::json!({
+                    "package": package_name,
+                    "service": service_name,
+                    "rpc": rpc_name,
+                    "method": method,
+                    "path": path_template,
+                }),
+            );
+            let ev_id = ledger.insert(rec);
+            endpoints.push(EndpointSpec {
+                command_path,
+                description,
+                method: method.clone(),
+                path_template,
+                effects,
+                output_kind: if resp_streaming {
+                    OutputKind::Stream
+                } else {
+                    OutputKind::Data
+                },
+                cardinality: if resp_streaming {
+                    None
+                } else {
+                    Some(Cardinality::Single)
+                },
+                pagination: None,
+                destructive: method == "DELETE"
+                    || rpc_name.to_ascii_lowercase().starts_with("delete"),
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params,
+                output_fields: Vec::new(),
+                media_type,
+                evidence_ids: vec![ev_id],
+            });
+        }
+    }
+
+    if endpoints.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("no gRPC service/rpc declarations found in '{source_name}'"),
+        ));
+    }
+
+    deduplicate_command_paths(&mut endpoints);
+
+    let (base_url, has_host) = match default_host {
+        Some(h) => (h, true),
+        None => ("https://api.example.com".to_string(), false),
+    };
+    let mut unknowns = Vec::new();
+    if !has_host {
+        unknowns.push(ResidualUnknown {
+            id: "unk_proto_base_url".to_string(),
+            kind: "base_url".to_string(),
+            question: "Protobuf definition declares no google.api.default_host; defaulted to https://api.example.com.".to_string(),
+            suggested_action: format!(
+                "Set {}_BASE_URL at runtime to the target gRPC/HTTP-transcoding endpoint.",
+                posix_env_prefix(cli_name)
+            ),
+            resolved: false,
+        });
+    }
+
+    Ok(SynthesisBundle {
+        target: TargetSpec {
+            schema_version: 1,
+            cli_name: cli_name.to_string(),
+            version: "0.1.0".to_string(),
+            description: format!(
+                "CLI generated from gRPC proto '{}'",
+                if package_name.is_empty() {
+                    source_name
+                } else {
+                    package_name.as_str()
+                }
+            ),
+            kind: TargetKind::Spec,
+            policy,
+            base_url,
+            extra_origins: Vec::new(),
+            auth: AuthFlow::None,
+            endpoints,
+            unknowns,
+        },
+        scrubbed_exchanges: Vec::new(),
+        ledger,
+    })
 }
 
 #[cfg(test)]
@@ -3833,6 +6247,448 @@ emulator-5554\tdevice
         );
         assert_eq!(derive_command_path("GET", "/v1/Feeds.xml"), "feeds list");
         assert_eq!(derive_command_path("POST", "/v1/UserProfiles"), "user-profiles create");
+    }
+
+    #[test]
+    fn yaml_openapi_31_and_swagger_20_parse_and_synthesize() {
+        let oas31_yaml = r#"
+openapi: 3.1.0
+info:
+  title: OpenAI Sample YAML
+  version: "1.0"
+servers:
+  - url: https://api.openai.com/v1
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /chat/completions:
+    post:
+      summary: Create chat completion
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              properties:
+                model:
+                  type: string
+                max_tokens:
+                  type: [integer, "null"]
+                stream:
+                  type: [boolean, "null"]
+      responses:
+        "200":
+          description: OK
+          content:
+            text/event-stream:
+              schema:
+                type: string
+"#;
+        let bundle = synthesize_from_openapi(
+            "openai-cli",
+            "openai.yaml",
+            oas31_yaml,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "https://api.openai.com/v1");
+        assert_eq!(bundle.target.endpoints.len(), 1);
+        let ep = &bundle.target.endpoints[0];
+        assert_eq!(ep.output_kind, OutputKind::Stream);
+        let max_tok = ep.params.iter().find(|p| p.name == "max_tokens").unwrap();
+        assert_eq!(max_tok.param_type, "integer");
+        let stream_p = ep.params.iter().find(|p| p.name == "stream").unwrap();
+        assert_eq!(stream_p.param_type, "boolean");
+
+        let sw2_yaml = r#"
+swagger: "2.0"
+info:
+  title: Jira YAML
+host: jira.example.com
+basePath: /rest/api/2
+schemes:
+  - http
+  - https
+securityDefinitions:
+  basicAuth:
+    type: basic
+paths:
+  /issue/{issueIdOrKey}:
+    get:
+      summary: Get issue
+      parameters:
+      - name: issueIdOrKey
+        in: path
+        required: true
+        type: string
+"#;
+        let sw_bundle = synthesize_from_openapi(
+            "jira-cli",
+            "jira.yml",
+            sw2_yaml,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+        assert_eq!(sw_bundle.target.base_url, "https://jira.example.com/rest/api/2");
+        assert_eq!(sw_bundle.target.endpoints.len(), 1);
+        assert!(matches!(sw_bundle.target.auth, AuthFlow::BasicAuth { .. }));
+    }
+
+    #[test]
+    fn openapi_31_nullable_array_types_and_webhooks_without_paths() {
+        let webhooks_only = r#"{
+            "openapi": "3.1.0",
+            "info": { "title": "Adyen Webhooks" },
+            "servers": [{ "url": "https://webhooks.adyen.test" }],
+            "webhooks": {
+                "standardNotification": {
+                    "post": {
+                        "summary": "Receive standard notification",
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "attempt": { "type": ["integer", "null"] },
+                                            "live": { "type": ["boolean", "null"] },
+                                            "items": { "type": ["array", "null"] }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let bundle = synthesize_from_openapi(
+            "03-adyen-webhooks",
+            "adyen.json",
+            webhooks_only,
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.endpoints.len(), 1);
+        let ep = &bundle.target.endpoints[0];
+        assert_eq!(ep.path_template, "/webhooks/standardNotification");
+        assert_eq!(
+            ep.params.iter().find(|p| p.name == "attempt").unwrap().param_type,
+            "integer"
+        );
+        assert_eq!(
+            ep.params.iter().find(|p| p.name == "live").unwrap().param_type,
+            "boolean"
+        );
+        assert_eq!(
+            ep.params.iter().find(|p| p.name == "items").unwrap().param_type,
+            "array"
+        );
+    }
+
+    #[test]
+    fn exotic_auth_mutual_tls_oidc_sigv4_client_creds_and_device_code() {
+        let mtls_spec = r#"{
+            "openapi": "3.1.0",
+            "info": { "title": "mTLS API" },
+            "servers": [{ "url": "https://mtls.example.com" }],
+            "components": {
+                "securitySchemes": {
+                    "clientCert": { "type": "mutualTLS" }
+                }
+            },
+            "paths": { "/ping": { "get": { "summary": "Ping" } } }
+        }"#;
+        let mtls = synthesize_from_openapi("02-mtls", "mtls.json", mtls_spec, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(
+            mtls.target.auth,
+            AuthFlow::MutualTls {
+                cert_env_var: "CLI_02_MTLS_TLS_CERT".to_string(),
+                key_env_var: "CLI_02_MTLS_TLS_KEY".to_string(),
+            }
+        );
+
+        let oidc_spec = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "OIDC API" },
+            "servers": [{ "url": "https://oidc.example.com" }],
+            "components": {
+                "securitySchemes": {
+                    "oidc": {
+                        "type": "openIdConnect",
+                        "openIdConnectUrl": "https://idp.example.com/.well-known/openid-configuration"
+                    }
+                }
+            },
+            "paths": { "/me": { "get": { "summary": "Me" } } }
+        }"#;
+        let oidc = synthesize_from_openapi("oidc-cli", "oidc.json", oidc_spec, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(
+            oidc.target.auth,
+            AuthFlow::OAuth2Pkce {
+                authorize_url: "https://idp.example.com/.well-known/openid-configuration".to_string(),
+                token_url: "https://idp.example.com/.well-known/openid-configuration".to_string(),
+                scopes: vec!["openid".to_string()],
+            }
+        );
+
+        let sigv4_spec = r#"{
+            "openapi": "3.0.0",
+            "info": { "title": "AWS STS" },
+            "servers": [{ "url": "https://sts.amazonaws.com" }],
+            "components": {
+                "securitySchemes": {
+                    "hmac": {
+                        "type": "apiKey",
+                        "name": "Authorization",
+                        "in": "header",
+                        "x-amazon-apigateway-authtype": "awsSigv4"
+                    }
+                }
+            },
+            "paths": { "/": { "post": { "summary": "AssumeRole" } } }
+        }"#;
+        let sigv4 = synthesize_from_openapi("aws-sts", "sts.json", sigv4_spec, PolicyMode::CleanRoom).unwrap();
+        assert!(matches!(
+            sigv4.target.auth,
+            AuthFlow::HmacSigning { ref algorithm, .. } if algorithm == "AWS4-HMAC-SHA256"
+        ));
+
+        let cc_spec = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "CC API" },
+            "servers": [{ "url": "https://cc.example.com" }],
+            "components": {
+                "securitySchemes": {
+                    "oauth": {
+                        "type": "oauth2",
+                        "flows": {
+                            "clientCredentials": {
+                                "tokenUrl": "https://cc.example.com/oauth/token",
+                                "scopes": { "read:data": "Read", "write:data": "Write" }
+                            }
+                        }
+                    }
+                }
+            },
+            "paths": { "/data": { "get": { "summary": "Data" } } }
+        }"#;
+        let cc = synthesize_from_openapi("cc-cli", "cc.json", cc_spec, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(
+            cc.target.auth,
+            AuthFlow::OAuth2Pkce {
+                authorize_url: String::new(),
+                token_url: "https://cc.example.com/oauth/token".to_string(),
+                scopes: vec!["read:data".to_string(), "write:data".to_string()],
+            }
+        );
+
+        let dev_spec = r#"{
+            "openapi": "3.1.0",
+            "info": { "title": "Device API" },
+            "servers": [{ "url": "https://dev.example.com" }],
+            "components": {
+                "securitySchemes": {
+                    "oauth": {
+                        "type": "oauth2",
+                        "flows": {
+                            "deviceAuthorization": {
+                                "deviceAuthorizationUrl": "https://dev.example.com/oauth/device",
+                                "tokenUrl": "https://dev.example.com/oauth/token",
+                                "scopes": { "repo": "Repo" }
+                            }
+                        }
+                    }
+                }
+            },
+            "paths": { "/repos": { "get": { "summary": "Repos" } } }
+        }"#;
+        let dev = synthesize_from_openapi("dev-cli", "dev.json", dev_spec, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(
+            dev.target.auth,
+            AuthFlow::OAuth2DeviceCode {
+                device_code_url: "https://dev.example.com/oauth/device".to_string(),
+                token_url: "https://dev.example.com/oauth/token".to_string(),
+                scopes: vec!["repo".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn har_skips_aborted_negative_status_and_clamps_negative_sizes() {
+        let har = r#"{
+            "log": {
+                "version": "1.2",
+                "entries": [
+                    {
+                        "request": { "method": "GET", "url": "https://api.tokenflow.test/v1/aborted", "headers": [], "headersSize": -1, "bodySize": -1 },
+                        "response": { "status": -1, "headers": [], "headersSize": -1, "bodySize": -1, "content": { "size": -1, "mimeType": "application/json", "text": "" } }
+                    },
+                    {
+                        "request": { "method": "GET", "url": "https://api.tokenflow.test/v1/tokens", "headers": [], "headersSize": -1, "bodySize": -1 },
+                        "response": { "status": 200, "headers": [], "headersSize": -1, "bodySize": -1, "content": { "size": -1, "mimeType": "application/json", "text": "{\"ok\":true}" } }
+                    }
+                ]
+            }
+        }"#;
+        let bundle = synthesize_from_har("tokenflow", "tokenflow.har", har, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(bundle.target.endpoints.len(), 1);
+        assert_eq!(bundle.target.endpoints[0].path_template, "/v1/tokens");
+    }
+
+    #[test]
+    fn graphql_introspection_json_synthesizes_queries_and_mutations() {
+        let introspection = r#"{
+            "data": {
+                "__schema": {
+                    "queryType": { "name": "Query" },
+                    "mutationType": { "name": "Mutation" },
+                    "types": [
+                        {
+                            "name": "Query",
+                            "fields": [
+                                {
+                                    "name": "getUser",
+                                    "description": "Fetch user by ID",
+                                    "args": [
+                                        { "name": "id", "type": { "kind": "NON_NULL", "ofType": { "kind": "SCALAR", "name": "Int" } } }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Mutation",
+                            "fields": [
+                                {
+                                    "name": "deleteUser",
+                                    "args": [
+                                        { "name": "id", "type": { "kind": "SCALAR", "name": "ID" } }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let bundle = synthesize_from_openapi("gql-cli", "schema.json", introspection, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(bundle.target.endpoints.len(), 2);
+        let q = bundle.target.endpoints.iter().find(|e| e.command_path == "query get-user").unwrap();
+        assert_eq!(q.effects, Effects::ReadOnly);
+        assert_eq!(q.params[0].param_type, "integer");
+        assert!(q.params[0].required);
+        let m = bundle.target.endpoints.iter().find(|e| e.command_path == "mutation delete-user").unwrap();
+        assert!(m.destructive);
+    }
+
+    #[test]
+    fn postman_v21_collection_recursively_extracts_folders_params_and_auth() {
+        let postman = r#"{
+            "info": {
+                "name": "Bacen PIX API",
+                "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+            },
+            "variable": [
+                { "key": "baseUrl", "value": "https://api.bacen.test" }
+            ],
+            "auth": {
+                "type": "bearer"
+            },
+            "item": [
+                {
+                    "name": "Charges",
+                    "item": [
+                        {
+                            "name": "Get Charge",
+                            "request": {
+                                "method": "GET",
+                                "url": {
+                                    "raw": "{{baseUrl}}/v2/cob/:txid?revisao=1",
+                                    "query": [{ "key": "revisao", "value": "1" }],
+                                    "variable": [{ "key": "txid", "value": "abc" }]
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let bundle = synthesize_from_openapi("bacen-cli", "bacen.json", postman, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(bundle.target.base_url, "https://api.bacen.test");
+        assert!(matches!(bundle.target.auth, AuthFlow::BearerToken { .. }));
+        assert_eq!(bundle.target.endpoints.len(), 1);
+        let ep = &bundle.target.endpoints[0];
+        assert_eq!(ep.command_path, "charges get-charge");
+        assert_eq!(ep.path_template, "/v2/cob/{txid}");
+        assert!(ep.params.iter().any(|p| p.name == "txid" && p.location == ParamLocation::Path));
+        assert!(ep.params.iter().any(|p| p.name == "revisao" && p.location == ParamLocation::Query));
+    }
+
+    #[test]
+    fn grpc_proto_with_and_without_google_api_http() {
+        let pubsub_proto = r#"
+syntax = "proto3";
+package google.pubsub.v1;
+
+message GetTopicRequest {
+  string topic = 1;
+}
+
+service Publisher {
+  option (google.api.default_host) = "pubsub.googleapis.com";
+  rpc GetTopic(GetTopicRequest) returns (Topic) {
+    option (google.api.http) = {
+      get: "/v1/{topic=projects/*/topics/*}"
+    };
+  }
+  rpc Publish(PublishRequest) returns (PublishResponse);
+}
+"#;
+        let bundle = synthesize_from_proto("pubsub-cli", "pubsub.proto", pubsub_proto, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(bundle.target.base_url, "https://pubsub.googleapis.com");
+        assert!(bundle.target.unknowns.is_empty());
+        assert_eq!(bundle.target.endpoints.len(), 2);
+
+        let get_topic = bundle.target.endpoints.iter().find(|e| e.command_path == "publisher get-topic").unwrap();
+        assert_eq!(get_topic.method, "GET");
+        assert_eq!(get_topic.path_template, "/v1/{topic}");
+        assert!(get_topic.params.iter().any(|p| p.name == "topic" && p.location == ParamLocation::Path));
+
+        let publish = bundle.target.endpoints.iter().find(|e| e.command_path == "publisher publish").unwrap();
+        assert_eq!(publish.method, "POST");
+        assert_eq!(publish.path_template, "/google.pubsub.v1.Publisher/Publish");
+        assert_eq!(publish.media_type.as_deref(), Some("application/grpc"));
+    }
+
+    #[test]
+    fn server_url_prefers_https_and_emits_unknown_when_servers_empty() {
+        let http_then_https = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "AWS Lambda" },
+            "servers": [
+                { "url": "http://lambda.us-east-1.amazonaws.com" },
+                { "url": "https://lambda.us-east-1.amazonaws.com" }
+            ],
+            "paths": { "/functions": { "get": { "summary": "List functions" } } }
+        }"#;
+        let b1 = synthesize_from_openapi("lambda-cli", "lambda.json", http_then_https, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(b1.target.base_url, "https://lambda.us-east-1.amazonaws.com");
+        assert!(b1.target.unknowns.is_empty());
+
+        let empty_servers = r#"{
+            "openapi": "3.0.3",
+            "info": { "title": "Ory Kratos" },
+            "servers": [],
+            "paths": { "/sessions": { "get": { "summary": "List sessions" } } }
+        }"#;
+        let b2 = synthesize_from_openapi("kratos-cli", "kratos.json", empty_servers, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(b2.target.base_url, "https://api.example.com");
+        assert_eq!(b2.target.unknowns.len(), 1);
+        assert_eq!(b2.target.unknowns[0].kind, "base_url");
     }
 }
 

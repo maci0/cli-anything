@@ -6,12 +6,14 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BinaryOperator, BindingPatternKind, CallExpression,
     ChainElement, ClassBody, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression,
     FunctionBody, JSXAttributeItem, JSXAttributeValue, JSXChild, JSXElement, JSXExpression,
-    ObjectPropertyKind, PropertyKey, Statement, TemplateLiteral, VariableDeclaration,
+    NewExpression, ObjectPropertyKind, PropertyKey, Statement, TemplateLiteral,
+    VariableDeclaration,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// A statically extracted HTTP/tRPC endpoint call site from a JS/TS/JSX/TSX AST.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +106,10 @@ impl AstEndpointExtractor {
                     let var_name = ident.name.as_str().to_string();
                     if let Some(val) = extract_url_or_path_expr(init, &self.string_consts) {
                         let trimmed = val.trim();
-                        if looks_like_url_or_path(trimmed) && !trimmed.contains('{') {
+                        if trimmed.len() <= 256
+                            && looks_like_url_or_path(trimmed)
+                            && !trimmed.contains('{')
+                        {
                             self.string_consts.insert(var_name.clone(), trimmed.to_string());
                         }
                     } else if let Some(base_url) =
@@ -293,6 +298,7 @@ impl AstEndpointExtractor {
                 }
             }
             Expression::NewExpression(n) => {
+                self.inspect_new_expression(n);
                 self.walk_expression(&n.callee);
                 for arg in &n.arguments {
                     self.walk_argument(arg);
@@ -457,6 +463,28 @@ impl AstEndpointExtractor {
         }
     }
 
+    fn inspect_new_expression(&mut self, new_expr: &NewExpression<'_>) {
+        let Some(chain) = flatten_member_chain(&new_expr.callee) else {
+            return;
+        };
+        let Some(last) = chain.last().copied() else {
+            return;
+        };
+        let method = match last {
+            "WebSocket" => "WS",
+            "EventSource" => "SSE",
+            _ => return,
+        };
+        if let Some(first_arg) = new_expr.arguments.first().and_then(Argument::as_expression)
+            && let Some(path) = extract_url_or_path_expr(first_arg, &self.string_consts)
+        {
+            let trimmed = path.trim();
+            if looks_like_url_or_path(trimmed) {
+                self.record(method.to_string(), path, format!("new {}", chain.join(".")));
+            }
+        }
+    }
+
     fn inspect_call_expression(&mut self, call: &CallExpression<'_>) {
         let Some(chain) = flatten_member_chain(&call.callee) else {
             return;
@@ -485,6 +513,54 @@ impl AstEndpointExtractor {
             return;
         }
 
+        // 1a. Nuxt 3 / ofetch calls: `$fetch`, `$fetch.raw`, `$fetch.native`, `ofetch`, `ofetch.raw`,
+        //     `ofetch.native`, `useFetch`, `useLazyFetch`, `useAsyncData`, `useLazyAsyncData`.
+        let is_nuxt_fetch = matches!(
+            chain.last().copied(),
+            Some("$fetch" | "ofetch" | "useFetch" | "useLazyFetch")
+        ) || (chain.len() >= 2
+            && matches!(chain[chain.len() - 2], "$fetch" | "ofetch")
+            && matches!(chain.last().copied(), Some("raw" | "native")));
+        if is_nuxt_fetch {
+            if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
+                && let Some(path) = extract_nuxt_url_arg(first_arg, &self.string_consts)
+            {
+                let trimmed = path.trim();
+                if looks_like_url_or_path(trimmed) {
+                    let method = call
+                        .arguments
+                        .get(1)
+                        .and_then(Argument::as_expression)
+                        .and_then(|e| extract_object_string_prop(e, "method", &self.string_consts))
+                        .unwrap_or_else(|| "GET".to_string());
+                    self.record(method, path, chain.join("."));
+                }
+            }
+            return;
+        }
+
+        if matches!(
+            chain.last().copied(),
+            Some("useAsyncData" | "useLazyAsyncData")
+        ) {
+            if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
+                && let Some(path) = extract_url_or_path_expr(first_arg, &self.string_consts)
+            {
+                let trimmed = path.trim();
+                if looks_like_url_or_path(trimmed) {
+                    let method = call
+                        .arguments
+                        .get(2)
+                        .or_else(|| call.arguments.get(1))
+                        .and_then(Argument::as_expression)
+                        .and_then(|e| extract_object_string_prop(e, "method", &self.string_consts))
+                        .unwrap_or_else(|| "GET".to_string());
+                    self.record(method, path, chain.join("."));
+                }
+            }
+            return;
+        }
+
         // 1b. XMLHttpRequest: xhr.open("GET", "/api/...")
         if chain.len() >= 2
             && chain.last() == Some(&"open")
@@ -503,20 +579,39 @@ impl AstEndpointExtractor {
             }
         }
 
-        // 2. axios({ url, method }) or configured client({ url, method }) single-argument config call
+        // 2. axios({ url, method }) or configured client({ url, method }) / client(url, opts?)
         if chain.len() == 1
             && (chain[0] == "axios" || self.client_base_urls.contains_key(chain[0]))
         {
-            if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
-                && let Some(raw_path) = extract_object_string_prop(first_arg, "url", &self.string_consts)
-            {
-                let path = match self.client_base_urls.get(chain[0]) {
-                    Some(base) => join_base_and_path(base, &raw_path),
-                    None => raw_path,
-                };
-                let method = extract_object_string_prop(first_arg, "method", &self.string_consts)
-                    .unwrap_or_else(|| "GET".to_string());
-                self.record(method, path, chain[0].to_string());
+            if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression) {
+                if let Some(raw_path) =
+                    extract_object_string_prop(first_arg, "url", &self.string_consts)
+                {
+                    let path = match self.client_base_urls.get(chain[0]) {
+                        Some(base) => join_base_and_path(base, &raw_path),
+                        None => raw_path,
+                    };
+                    let method =
+                        extract_object_string_prop(first_arg, "method", &self.string_consts)
+                            .unwrap_or_else(|| "GET".to_string());
+                    self.record(method, path, chain[0].to_string());
+                } else if let Some(base) = self.client_base_urls.get(chain[0])
+                    && let Some(raw_path) = extract_url_or_path_expr(first_arg, &self.string_consts)
+                {
+                    let trimmed = raw_path.trim();
+                    if looks_like_url_or_path(trimmed) {
+                        let path = join_base_and_path(base, trimmed);
+                        let method = call
+                            .arguments
+                            .get(1)
+                            .and_then(Argument::as_expression)
+                            .and_then(|e| {
+                                extract_object_string_prop(e, "method", &self.string_consts)
+                            })
+                            .unwrap_or_else(|| "GET".to_string());
+                        self.record(method, path, chain[0].to_string());
+                    }
+                }
             }
             return;
         }
@@ -580,6 +675,29 @@ impl AstEndpointExtractor {
     }
 }
 
+fn extract_nuxt_url_arg(
+    expr: &Expression<'_>,
+    consts: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(direct) = extract_url_or_path_expr(expr, consts) {
+        return Some(direct);
+    }
+    // Support reactive getter form: `useFetch(() => `/api/items/${id}`, { method: 'POST' })`
+    if let Expression::ArrowFunctionExpression(arrow) = expr {
+        if arrow.expression
+            && let Some(Statement::ExpressionStatement(stmt)) = arrow.body.statements.first()
+        {
+            return extract_url_or_path_expr(&stmt.expression, consts);
+        }
+        if let Some(Statement::ReturnStatement(ret)) = arrow.body.statements.first()
+            && let Some(arg) = &ret.argument
+        {
+            return extract_url_or_path_expr(arg, consts);
+        }
+    }
+    None
+}
+
 fn exact_http_verb(name: &str) -> Option<&'static str> {
     match name {
         "get" => Some("GET"),
@@ -612,12 +730,20 @@ fn prefixed_http_helper_verb(name: &str) -> Option<&'static str> {
 }
 
 fn looks_like_url_or_path(raw: &str) -> bool {
-    raw.starts_with('/') || raw.starts_with("http://") || raw.starts_with("https://")
+    raw.starts_with('/')
+        || raw.starts_with("http://")
+        || raw.starts_with("https://")
+        || raw.starts_with("ws://")
+        || raw.starts_with("wss://")
 }
 
 fn join_base_and_path(base: &str, path: &str) -> String {
     let trimmed_path = path.trim();
-    if trimmed_path.starts_with("http://") || trimmed_path.starts_with("https://") {
+    if trimmed_path.starts_with("http://")
+        || trimmed_path.starts_with("https://")
+        || trimmed_path.starts_with("ws://")
+        || trimmed_path.starts_with("wss://")
+    {
         return trimmed_path.to_string();
     }
     let clean_base = base.trim().trim_end_matches('/');
@@ -724,6 +850,9 @@ fn collect_concat_parts(
     out: &mut Vec<String>,
     has_literal: &mut bool,
 ) {
+    if out.len() >= 32 {
+        return;
+    }
     match expr {
         Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
             collect_concat_parts(&b.left, consts, out, has_literal);
@@ -838,10 +967,13 @@ fn normalize_extracted_path(raw: &str) -> String {
         return String::new();
     }
     // Strip query strings / fragments while preserving the scheme+host origin for absolute
-    // `http://` and `https://` URLs so downstream filters can reject noisy third-party hosts
-    // (such as `w3.org` SVG/MathML namespaces) and detect dedicated `api.*` origins.
+    // `http://`, `https://`, `ws://`, and `wss://` URLs so downstream filters can reject noisy
+    // third-party hosts (such as `w3.org` SVG/MathML namespaces) and detect dedicated origins.
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
-    if (without_query.starts_with("http://") || without_query.starts_with("https://"))
+    if (without_query.starts_with("http://")
+        || without_query.starts_with("https://")
+        || without_query.starts_with("ws://")
+        || without_query.starts_with("wss://"))
         && let Ok(parsed) = url::Url::parse(without_query)
     {
         let unescaped_path = parsed
@@ -858,18 +990,28 @@ fn normalize_extracted_path(raw: &str) -> String {
 /// Extracts named GraphQL `query` and `mutation` operations from JS/TS source,
 /// supporting `gql`/`graphql` tagged templates, template literals, and minified string definitions.
 pub fn extract_js_graphql_operations(source: &str) -> Vec<JsGraphqlOperation> {
-    let mut ops = BTreeSet::new();
-    let Ok(re) = regex::Regex::new(
-        r#"(?:^|["'`\s\\n;,(])(query|mutation)\s+([A-Z][A-Za-z0-9_]{1,60})\s*(?:\([^)]{0,400}\))?\s*\{"#,
-    ) else {
+    static GQL_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    let Some(re) = GQL_RE
+        .get_or_init(|| {
+            regex::Regex::new(
+                r#"(?:^|["'`\s\\n;,(])(query|mutation)\s+([A-Z][A-Za-z0-9_]+)\s*(?:\([^)]*\))?\s*\{"#,
+            )
+            .ok()
+        })
+        .as_ref()
+    else {
         return Vec::new();
     };
+    let mut ops = BTreeSet::new();
     for cap in re.captures_iter(source) {
         if let (Some(kind), Some(name)) = (cap.get(1), cap.get(2)) {
-            ops.insert(JsGraphqlOperation {
-                kind: kind.as_str().to_ascii_lowercase(),
-                name: name.as_str().to_string(),
-            });
+            let name_str = name.as_str();
+            if (2..=61).contains(&name_str.len()) && cap.get(0).is_some_and(|m| m.as_str().len() <= 512) {
+                ops.insert(JsGraphqlOperation {
+                    kind: kind.as_str().to_ascii_lowercase(),
+                    name: name_str.to_string(),
+                });
+            }
         }
     }
     ops.into_iter().collect()
@@ -925,5 +1067,71 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn extracts_websocket_and_eventsource_new_expressions() {
+        let js = r#"
+            const ws1 = new WebSocket("wss://stream.example.test/ws/ticker");
+            const ws2 = (room) => new window.WebSocket(`ws://chat.example.test/rooms/${room}`);
+            const sse1 = new EventSource("/api/v1/events");
+            const sse2 = (id) => new globalThis.EventSource(`/api/v1/jobs/${id}/stream`);
+        "#;
+        let cands = extract_js_ast_endpoints(js, "realtime.js").unwrap();
+        assert!(
+            cands.iter().any(|c| c.method == "WS"
+                && c.path == "wss://stream.example.test/ws/ticker"
+                && c.call_site == "new WebSocket"),
+            "cands={cands:?}"
+        );
+        assert!(
+            cands.iter().any(|c| c.method == "WS"
+                && c.path == "ws://chat.example.test/rooms/{room}"
+                && c.call_site == "new window.WebSocket"),
+            "cands={cands:?}"
+        );
+        assert!(
+            cands.iter().any(|c| c.method == "SSE"
+                && c.path == "/api/v1/events"
+                && c.call_site == "new EventSource"),
+            "cands={cands:?}"
+        );
+        assert!(
+            cands.iter().any(|c| c.method == "SSE"
+                && c.path == "/api/v1/jobs/{id}/stream"
+                && c.call_site == "new globalThis.EventSource"),
+            "cands={cands:?}"
+        );
+    }
+
+    #[test]
+    fn extracts_nuxt3_fetch_use_fetch_use_async_data_and_ofetch() {
+        let js = r#"
+            const api = $fetch.create({ baseURL: "/api/v2" });
+            async function run(id) {
+                await $fetch("/api/v1/modules");
+                await $fetch(`/api/v1/modules/${id}`, { method: "DELETE" });
+                await $fetch.raw("/api/v1/stats", { method: "POST" });
+                await ofetch("/api/v1/search", { method: "PUT" });
+                await api("/releases", { method: "PATCH" });
+                const { data } = useFetch("/api/v1/docs");
+                const { data: item } = useFetch(() => `/api/v1/items/${id}`, { method: "POST" });
+                const { data: asyncRes } = useAsyncData("/api/v1/overview", () => $fetch("/api/v1/inner"));
+            }
+        "#;
+        let cands = extract_js_ast_endpoints(js, "nuxt_app.ts").unwrap();
+        let pairs: BTreeSet<(&str, &str)> = cands
+            .iter()
+            .map(|c| (c.method.as_str(), c.path.as_str()))
+            .collect();
+        assert!(pairs.contains(&("GET", "/api/v1/modules")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("DELETE", "/api/v1/modules/{id}")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("POST", "/api/v1/stats")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("PUT", "/api/v1/search")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("PATCH", "/api/v2/releases")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("GET", "/api/v1/docs")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("POST", "/api/v1/items/{id}")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("GET", "/api/v1/overview")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("GET", "/api/v1/inner")), "pairs={pairs:?}");
     }
 }

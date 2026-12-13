@@ -64,8 +64,14 @@ const SIG_ZIP64_EOCD: u32 = 0x0606_4b50;
 const SIG_CD_HEADER: u32 = 0x0201_4b50;
 const SIG_LOCAL_HEADER: u32 = 0x0403_4b50;
 
-/// Strict per-entry decompression cap (16 MiB) preventing ZIP decompression bombs.
+/// Strict per-entry decompression cap (16 MiB) for generic text/XML entries preventing ZIP bombs.
 const MAX_DECOMPRESSED_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+/// Elevated per-entry decompression cap (128 MiB) for primary mobile binaries and bundles
+/// (Mach-O executables, Flutter `libapp.so`/`App.framework/App`, React Native bundles,
+/// Xamarin assembly stores, and app-owned native `.so` libraries).
+const MAX_PRIMARY_BINARY_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+/// Upper bound on a single LZ4-decompressed Xamarin `XALZ` assembly payload (32 MiB).
+const MAX_XALZ_ASSEMBLY_BYTES: usize = 32 * 1024 * 1024;
 /// Upper bound on Dalvik DEX string_ids count to prevent OOM on malformed headers.
 const MAX_DEX_STRING_IDS: usize = 500_000;
 /// Upper bound on a single Dalvik DEX string payload (64 KiB).
@@ -76,6 +82,8 @@ const MAX_HERMES_STRING_COUNT: usize = 500_000;
 const MAX_HERMES_STRING_BYTES: usize = 64 * 1024;
 /// Hermes bytecode file magic (`c6 1f bc 03 c1 03 19 1f`).
 const HERMES_BYTECODE_MAGIC: [u8; 8] = [0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f];
+/// Deterministic ABI preference order for Android native libraries.
+const PREFERRED_APK_ABIS: &[&str] = &["arm64-v8a", "armeabi-v7a", "x86_64", "x86"];
 /// Deterministic ABI preference order for Flutter AOT snapshots (`libapp.so`).
 const FLUTTER_LIBAPP_PRIORITY: &[&str] = &[
     "lib/arm64-v8a/libapp.so",
@@ -84,21 +92,39 @@ const FLUTTER_LIBAPP_PRIORITY: &[&str] = &[
     "lib/x86/libapp.so",
 ];
 
+#[derive(Debug, Default, Clone, Copy)]
+struct MobileAuthHints {
+    has_api_key_header: bool,
+    has_basic_auth: bool,
+    has_bearer_auth: bool,
+}
+
 /// Inspects raw Android APK bytes (ZIP archive) under `AuthorizedDeep` policy.
 ///
 /// Strictly refuses execution in `CleanRoom` mode and never performs SSL-pinning bypasses.
 /// Supports Dalvik DEX (`classes*.dex`), binary AXML (`AndroidManifest.xml`), Flutter AOT
 /// snapshots (`lib/<abi>/libapp.so`, deterministically selecting one ABI preferring `arm64-v8a`),
-/// and React Native bundles (`assets/index.android.bundle`, plain JS or Hermes bytecode).
+/// React Native bundles (`assets/index.android.bundle`, plain JS or Hermes bytecode),
+/// Xamarin / .NET Android assembly stores (`assemblies.blob`, `libassemblies*.blob.so`,
+/// `libassembly-store.so`, `assemblies/*.dll`), and app-owned native `lib/<abi>/lib*.so`.
 pub fn inspect_android_apk_bytes(
     source_name: &str,
     apk_bytes: &[u8],
     policy: PolicyMode,
 ) -> Result<AndroidApkReport, ToolError> {
+    inspect_android_apk_with_hints(source_name, apk_bytes, policy).map(|(report, _)| report)
+}
+
+fn inspect_android_apk_with_hints(
+    source_name: &str,
+    apk_bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<(AndroidApkReport, MobileAuthHints), ToolError> {
     enforce_policy("android-apk", policy)?;
 
     let header_entries = parse_zip_entries_filtered(source_name, apk_bytes, |_| false)?;
     let selected_libapp = select_preferred_flutter_libapp(&header_entries);
+    let preferred_abi = select_preferred_apk_abi(&header_entries);
 
     let zip_entries = parse_zip_entries_with_options(
         source_name,
@@ -114,14 +140,20 @@ pub fn inspect_android_apk_bytes(
                 || is_scannable_text_entry(&lower)
                 || selected_libapp.as_deref() == Some(name)
                 || is_react_native_bundle_entry(&lower)
+                || is_selected_xamarin_entry(&lower, preferred_abi.as_deref())
+                || is_app_owned_so_entry(&lower, preferred_abi.as_deref())
         },
         |name| {
             let lower = name.to_ascii_lowercase();
-            selected_libapp.as_deref() == Some(name) || is_react_native_bundle_entry(&lower)
+            selected_libapp.as_deref() == Some(name)
+                || is_react_native_bundle_entry(&lower)
+                || is_selected_xamarin_entry(&lower, preferred_abi.as_deref())
+                || is_app_owned_so_entry(&lower, preferred_abi.as_deref())
         },
     )?;
     let mut entries = Vec::with_capacity(zip_entries.len());
     let mut endpoints = BTreeSet::new();
+    let mut auth_hints = MobileAuthHints::default();
     let mut proto_files = Vec::new();
     let mut has_network_security_config = false;
     let mut has_android_manifest = false;
@@ -142,19 +174,27 @@ pub fn inspect_android_apk_bytes(
 
         if let Some(payload) = entry.data.as_deref() {
             if selected_libapp.as_deref() == Some(entry.name.as_str()) && is_elf_magic(payload) {
-                extract_flutter_libapp_endpoints(payload, &mut endpoints);
+                extract_flutter_libapp_endpoints(payload, &mut endpoints, &mut auth_hints);
             } else if is_react_native_bundle_entry(&lower) {
-                extract_react_native_bundle_endpoints(payload, &mut endpoints);
+                extract_react_native_bundle_endpoints(payload, &mut endpoints, &mut auth_hints);
+            } else if is_selected_xamarin_entry(&lower, preferred_abi.as_deref()) {
+                extract_xamarin_assembly_endpoints(payload, &mut endpoints, &mut auth_hints);
+            } else if is_app_owned_so_entry(&lower, preferred_abi.as_deref())
+                && is_elf_magic(payload)
+            {
+                extract_native_so_endpoints(payload, &mut endpoints, &mut auth_hints);
             } else if is_dex_magic(payload) {
                 for s in extract_dex_strings(payload) {
                     collect_endpoints_from_dex_string(&s, &mut endpoints);
+                    extract_atproto_xrpc_from_string(&s, &mut endpoints);
+                    record_auth_hints_from_string(&s, &mut auth_hints);
                 }
             } else if is_binary_axml(payload) {
                 for s in extract_axml_strings(payload) {
                     collect_urls_from_text(&s, &mut endpoints);
                 }
             } else if is_scannable_text_entry(&lower) {
-                let is_js = lower.ends_with(".js");
+                let is_js = lower.ends_with(".js") || lower.ends_with(".mjs");
                 let is_json = lower.ends_with(".json");
                 let text = match std::str::from_utf8(payload) {
                     Ok(s) => Cow::Borrowed(s),
@@ -163,8 +203,10 @@ pub fn inspect_android_apk_bytes(
                 if is_json && is_aboutlibraries_json(&text) {
                     continue;
                 }
+                record_auth_hints_from_text(&text, &mut auth_hints);
                 if is_js {
                     collect_endpoints_from_text(&text, &mut endpoints);
+                    extract_atproto_xrpc_from_text(&text, &mut endpoints);
                 } else {
                     collect_urls_from_text(&text, &mut endpoints);
                 }
@@ -174,13 +216,16 @@ pub fn inspect_android_apk_bytes(
 
     proto_files.sort();
 
-    Ok(AndroidApkReport {
-        entries,
-        endpoints: endpoints.into_iter().collect(),
-        proto_files,
-        has_network_security_config,
-        has_android_manifest,
-    })
+    Ok((
+        AndroidApkReport {
+            entries,
+            endpoints: endpoints.into_iter().collect(),
+            proto_files,
+            has_network_security_config,
+            has_android_manifest,
+        },
+        auth_hints,
+    ))
 }
 
 /// Synthesizes a deterministic [`TargetSpec`] and [`EvidenceLedger`] from raw Android APK bytes.
@@ -193,7 +238,7 @@ pub fn synthesize_from_apk_bytes(
     apk_bytes: &[u8],
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
-    let report = inspect_android_apk_bytes(source_name, apk_bytes, policy)?;
+    let (report, auth_hints) = inspect_android_apk_with_hints(source_name, apk_bytes, policy)?;
     if report.endpoints.is_empty() {
         return Err(ToolError::new(
             ErrorKind::Usage,
@@ -227,7 +272,7 @@ pub fn synthesize_from_apk_bytes(
     .into_iter()
     .collect();
 
-    let auth = infer_mobile_auth_flow(cli_name, &base_url, &path_templates);
+    let auth = infer_mobile_auth_flow(cli_name, &base_url, &path_templates, &auth_hints);
 
     for path_template in path_templates {
         let (method, effects, destructive) = infer_mobile_http_method(&path_template);
@@ -313,8 +358,30 @@ fn segment_matches_action_verb(seg: &str, verb: &str) -> bool {
 /// Infers an HTTP method, side-effect classification, and destructive flag for a statically
 /// discovered mobile endpoint path instead of defaulting every route to `GET`.
 fn infer_mobile_http_method(path_template: &str) -> (&'static str, Effects, bool) {
-    if path_template == "/graphql" || path_template.starts_with("/graphql/") {
+    if path_template == "/graphql"
+        || path_template.starts_with("/graphql/")
+        || is_grpc_method_path(path_template)
+    {
         return ("POST", Effects::NonIdempotent, false);
+    }
+
+    if let Some(nsid) = path_template.strip_prefix("/xrpc/")
+        && let Some(method_name) = nsid.rsplit('.').next()
+    {
+        let lower_m = method_name.to_ascii_lowercase();
+        if lower_m.starts_with("create")
+            || lower_m.starts_with("delete")
+            || lower_m.starts_with("put")
+            || lower_m.starts_with("update")
+            || lower_m.starts_with("send")
+            || lower_m.starts_with("refresh")
+            || lower_m.starts_with("upload")
+            || lower_m.starts_with("mute")
+            || lower_m.starts_with("unmute")
+        {
+            return ("POST", Effects::NonIdempotent, lower_m.starts_with("delete"));
+        }
+        return ("GET", Effects::ReadOnly, false);
     }
 
     let last_static = path_template
@@ -389,17 +456,76 @@ fn cli_env_prefix(cli_name: &str) -> String {
     }
 }
 
-/// Infers `AuthFlow::OAuth2Pkce` or `AuthFlow::BearerToken` from statically discovered mobile
-/// endpoint paths (`/oauth/authorize`, `/oauth/token`, `/auth/...`, `/login`, `/signin`, etc.).
+fn record_auth_hints_from_string(s: &str, hints: &mut MobileAuthHints) {
+    let trimmed = s.trim();
+    if trimmed.len() < 8 || trimmed.len() > 2048 {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "x-api-key"
+        || lower.contains("\"x-api-key\"")
+        || lower.contains("'x-api-key'")
+        || lower.contains("x-api-key:")
+    {
+        hints.has_api_key_header = true;
+    }
+    if lower.contains("authorization: basic")
+        || lower.contains("www-authenticate: basic")
+        || lower == "basic_auth"
+        || lower == "basicauth"
+    {
+        hints.has_basic_auth = true;
+    }
+    if lower.contains("authorization: bearer")
+        || lower.contains("com.atproto.server.createsession")
+        || lower.contains("/api/v3/user/login")
+        || lower.contains("/api/authorize")
+    {
+        hints.has_bearer_auth = true;
+    }
+}
+
+fn record_auth_hints_from_text(text: &str, hints: &mut MobileAuthHints) {
+    if !hints.has_api_key_header
+        && (text.contains("X-API-Key")
+            || text.contains("x-api-key")
+            || text.contains("X-Api-Key")
+            || text.contains("X-API-KEY"))
+    {
+        hints.has_api_key_header = true;
+    }
+    if !hints.has_basic_auth
+        && (text.contains("Authorization: Basic")
+            || text.contains("authorization: basic")
+            || text.contains("WWW-Authenticate: Basic"))
+    {
+        hints.has_basic_auth = true;
+    }
+    if !hints.has_bearer_auth
+        && (text.contains("Authorization: Bearer")
+            || text.contains("authorization: bearer")
+            || text.contains("com.atproto.server.createSession")
+            || text.contains("/api/v3/user/login")
+            || text.contains("/api/authorize"))
+    {
+        hints.has_bearer_auth = true;
+    }
+}
+
+/// Infers `AuthFlow` (`OAuth2Pkce`, `BearerToken`, `ApiKey`, or `BasicAuth`) uniformly across
+/// Android APK and iOS IPA from statically discovered endpoint paths and binary/text auth hints.
 fn infer_mobile_auth_flow(
     cli_name: &str,
     base_url: &str,
     path_templates: &BTreeSet<String>,
+    hints: &MobileAuthHints,
 ) -> AuthFlow {
     let base = base_url.trim_end_matches('/');
     let mut oauth_authorize: Option<&str> = None;
     let mut oauth_token: Option<&str> = None;
     let mut has_auth_or_login = false;
+    let mut has_api_key_path = false;
+    let mut has_basic_path = false;
     let mut refresh_path: Option<&str> = None;
 
     for path in path_templates {
@@ -421,11 +547,25 @@ fn infer_mobile_auth_flow(
             || lower.ends_with("/signin")
             || lower.ends_with("/sign-in")
             || lower.ends_with("/authenticate")
+            || lower.ends_with("/authorize")
+            || lower.contains("/api/v3/user/login")
+            || lower.contains("com.atproto.server.createsession")
         {
             has_auth_or_login = true;
         }
+        if lower.contains("/api-key") || lower.contains("/apikey") || lower.contains("/api_key") {
+            has_api_key_path = true;
+        }
+        if lower.contains("/basic-auth")
+            || lower.ends_with("/auth/basic")
+            || lower.contains("/auth/basic/")
+        {
+            has_basic_path = true;
+        }
         if refresh_path.is_none()
-            && (lower.ends_with("/auth/refresh") || lower.ends_with("/token/refresh"))
+            && (lower.ends_with("/auth/refresh")
+                || lower.ends_with("/token/refresh")
+                || lower.contains("com.atproto.server.refreshsession"))
         {
             refresh_path = Some(path.as_str());
         }
@@ -441,8 +581,30 @@ fn infer_mobile_auth_flow(
         };
     }
 
+    let env_prefix = cli_env_prefix(cli_name);
+
     if has_auth_or_login {
-        let env_prefix = cli_env_prefix(cli_name);
+        return AuthFlow::BearerToken {
+            env_var: format!("{env_prefix}_TOKEN"),
+            refresh_url: refresh_path.map(|p| format!("{base}{p}")),
+        };
+    }
+
+    if hints.has_api_key_header || has_api_key_path {
+        return AuthFlow::ApiKey {
+            placement: ParamLocation::Header,
+            name: "X-API-Key".to_string(),
+            env_var: format!("{env_prefix}_API_KEY"),
+        };
+    }
+
+    if hints.has_basic_auth || has_basic_path {
+        return AuthFlow::BasicAuth {
+            env_var: format!("{env_prefix}_BASIC_AUTH"),
+        };
+    }
+
+    if hints.has_bearer_auth {
         return AuthFlow::BearerToken {
             env_var: format!("{env_prefix}_TOKEN"),
             refresh_url: refresh_path.map(|p| format!("{base}{p}")),
@@ -665,21 +827,38 @@ fn extract_path_params(path_template: &str) -> Vec<ParamSpec> {
     params
 }
 
-/// Maximum number of bytes scanned from an iOS Mach-O executable (16 MiB).
-const MAX_MACHO_SCAN_BYTES: usize = MAX_DECOMPRESSED_ENTRY_BYTES;
+/// Maximum number of bytes scanned from an iOS Mach-O executable (128 MiB).
+const MAX_MACHO_SCAN_BYTES: usize = MAX_PRIMARY_BINARY_ENTRY_BYTES;
+
+/// Extracts the path relative to the top-level `.app/` bundle directory for both
+/// `Payload/<App>.app/<rel>` and root-level `<App>.app/<rel>` IPA layouts.
+fn ios_app_relative_path(lower_name: &str) -> Option<&str> {
+    let after_payload = lower_name.strip_prefix("payload/").unwrap_or(lower_name);
+    let (app_dir, rel) = after_payload.split_once(".app/")?;
+    if app_dir.is_empty() || app_dir.contains('/') {
+        return None;
+    }
+    Some(rel)
+}
 
 fn is_ios_app_executable_entry(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let Some(after_payload) = lower.strip_prefix("payload/") else {
-        return false;
-    };
-    let Some((_app_dir, rel)) = after_payload.split_once(".app/") else {
+    let Some(rel) = ios_app_relative_path(&lower) else {
         return false;
     };
     if rel.is_empty() || rel.contains('/') || rel.contains('.') {
         return false;
     }
     !matches!(rel, "pkginfo" | "coderesources")
+}
+
+fn is_ios_flutter_app_framework_entry(lower_name: &str) -> bool {
+    ios_app_relative_path(lower_name) == Some("frameworks/app.framework/app")
+}
+
+fn is_ios_react_native_bundle_entry(lower_name: &str) -> bool {
+    ios_app_relative_path(lower_name)
+        .is_some_and(|rel| rel == "main.jsbundle" || rel.ends_with("/main.jsbundle"))
 }
 
 fn is_macho_magic(bytes: &[u8]) -> bool {
@@ -701,45 +880,40 @@ fn is_macho_magic(bytes: &[u8]) -> bool {
 }
 
 /// Scans a Mach-O executable (bounded to `MAX_MACHO_SCAN_BYTES`) for contiguous printable
-/// ASCII/UTF-8 strings containing API URLs or REST paths using strict host/noise filters.
-fn extract_macho_api_endpoints(bytes: &[u8], out: &mut BTreeSet<String>) {
+/// ASCII/UTF-8 strings containing API URLs, REST paths, gRPC methods, or concatenated routes
+/// using strict host/noise filters.
+fn extract_macho_api_endpoints_inner(
+    bytes: &[u8],
+    filter_dart_noise: bool,
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
     if !is_macho_magic(bytes) {
         return;
     }
     let bounded = &bytes[..bytes.len().min(MAX_MACHO_SCAN_BYTES)];
-    let mut start: Option<usize> = None;
-
-    for (idx, &b) in bounded.iter().enumerate() {
-        let printable = (0x20..=0x7e).contains(&b);
-        if printable {
-            if start.is_none() {
-                start = Some(idx);
-            }
-        } else if let Some(s) = start.take()
-            && idx - s >= 4
-            && let Ok(text) = std::str::from_utf8(&bounded[s..idx])
-        {
-            collect_endpoints_from_dex_string(text, out);
-        }
-    }
-    if let Some(s) = start
-        && bounded.len() - s >= 4
-        && let Ok(text) = std::str::from_utf8(&bounded[s..])
-    {
-        collect_endpoints_from_dex_string(text, out);
-    }
+    scan_native_binary_ascii_endpoints(bounded, filter_dart_noise, out, auth_hints);
 }
 
 /// Inspects raw iOS IPA bytes (ZIP archive) under `AuthorizedDeep` policy.
 ///
-/// Decompresses STORED and DEFLATE `Info.plist` (XML and `bplist00`), text/JS resources,
-/// and scans the main Mach-O executable (`Payload/*.app/<exec>`, bounded at 16 MiB) for
-/// printable API URLs and REST paths.
+/// Supports both `Payload/*.app/` and root-level `*.app/` layouts. Decompresses STORED and
+/// DEFLATE `Info.plist` (XML and `bplist00`), text/JS resources, React Native `main.jsbundle`
+/// (Hermes HBC or plain JS), Flutter `Frameworks/App.framework/App` (Mach-O Dart AOT), and
+/// the main Mach-O executable (bounded at 128 MiB) for API URLs and REST/gRPC paths.
 pub fn inspect_ios_ipa_bytes(
     source_name: &str,
     ipa_bytes: &[u8],
     policy: PolicyMode,
 ) -> Result<IosBundleReport, ToolError> {
+    inspect_ios_ipa_with_hints(source_name, ipa_bytes, policy).map(|(report, _)| report)
+}
+
+fn inspect_ios_ipa_with_hints(
+    source_name: &str,
+    ipa_bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<(IosBundleReport, MobileAuthHints), ToolError> {
     enforce_policy("ios-bundle", policy)?;
 
     let zip_entries = parse_zip_entries_with_options(
@@ -747,30 +921,49 @@ pub fn inspect_ios_ipa_bytes(
         ipa_bytes,
         |name| {
             let lower = name.to_ascii_lowercase();
+            if is_noise_apk_entry(&lower) {
+                return false;
+            }
             lower.ends_with(".plist")
                 || is_scannable_text_entry(&lower)
                 || is_ios_app_executable_entry(name)
+                || is_ios_flutter_app_framework_entry(&lower)
+                || is_ios_react_native_bundle_entry(&lower)
         },
-        is_ios_app_executable_entry,
+        |name| {
+            let lower = name.to_ascii_lowercase();
+            is_ios_app_executable_entry(name)
+                || is_ios_flutter_app_framework_entry(&lower)
+                || is_ios_react_native_bundle_entry(&lower)
+        },
     )?;
     let mut entries = Vec::with_capacity(zip_entries.len());
     let mut bundle_id: Option<String> = None;
     let mut url_schemes = BTreeSet::new();
     let mut ats_domains = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
+    let mut auth_hints = MobileAuthHints::default();
 
     for entry in &zip_entries {
         entries.push(entry.name.clone());
         let lower = entry.name.to_ascii_lowercase();
 
         if let Some(payload) = entry.data.as_deref() {
-            if is_ios_app_executable_entry(&entry.name) && is_macho_magic(payload) {
-                extract_macho_api_endpoints(payload, &mut endpoints);
-            } else if lower == "info.plist" || lower.ends_with(".app/info.plist") {
+            if is_ios_flutter_app_framework_entry(&lower) && is_macho_magic(payload) {
+                extract_macho_api_endpoints_inner(payload, true, &mut endpoints, &mut auth_hints);
+            } else if is_ios_app_executable_entry(&entry.name) && is_macho_magic(payload) {
+                extract_macho_api_endpoints_inner(payload, false, &mut endpoints, &mut auth_hints);
+            } else if is_ios_react_native_bundle_entry(&lower) {
+                extract_react_native_bundle_endpoints(payload, &mut endpoints, &mut auth_hints);
+            } else if lower == "info.plist"
+                || ios_app_relative_path(&lower) == Some("info.plist")
+                || lower.ends_with(".app/info.plist")
+            {
                 if payload.starts_with(b"bplist00") {
                     if let Ok(strings) = parse_bplist00_strings(payload) {
                         for s in &strings {
                             collect_urls_from_text(s, &mut endpoints);
+                            record_auth_hints_from_string(s, &mut auth_hints);
                         }
                         extract_bplist00_info_metadata(
                             payload,
@@ -792,17 +985,21 @@ pub fn inspect_ios_ipa_bytes(
                         ats_domains.insert(domain);
                     }
                     collect_urls_from_text(plist_xml, &mut endpoints);
+                    record_auth_hints_from_text(plist_xml, &mut auth_hints);
                 }
             } else if lower.ends_with(".plist") && payload.starts_with(b"bplist00") {
                 if let Ok(strings) = parse_bplist00_strings(payload) {
                     for s in &strings {
                         collect_urls_from_text(s, &mut endpoints);
+                        record_auth_hints_from_string(s, &mut auth_hints);
                     }
                 }
             } else if is_scannable_text_entry(&lower) || lower.ends_with(".plist") {
                 let text = String::from_utf8_lossy(payload);
-                if lower.ends_with(".js") {
+                record_auth_hints_from_text(&text, &mut auth_hints);
+                if lower.ends_with(".js") || lower.ends_with(".mjs") {
                     collect_endpoints_from_text(&text, &mut endpoints);
+                    extract_atproto_xrpc_from_text(&text, &mut endpoints);
                 } else {
                     collect_urls_from_text(&text, &mut endpoints);
                 }
@@ -810,13 +1007,16 @@ pub fn inspect_ios_ipa_bytes(
         }
     }
 
-    Ok(IosBundleReport {
-        entries,
-        bundle_id,
-        url_schemes: url_schemes.into_iter().collect(),
-        ats_domains: ats_domains.into_iter().collect(),
-        endpoints: endpoints.into_iter().collect(),
-    })
+    Ok((
+        IosBundleReport {
+            entries,
+            bundle_id,
+            url_schemes: url_schemes.into_iter().collect(),
+            ats_domains: ats_domains.into_iter().collect(),
+            endpoints: endpoints.into_iter().collect(),
+        },
+        auth_hints,
+    ))
 }
 
 /// Synthesizes a deterministic [`TargetSpec`] and [`EvidenceLedger`] from raw iOS IPA bytes.
@@ -829,7 +1029,7 @@ pub fn synthesize_from_ipa_bytes(
     ipa_bytes: &[u8],
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
-    let report = inspect_ios_ipa_bytes(source_name, ipa_bytes, policy)?;
+    let (report, auth_hints) = inspect_ios_ipa_with_hints(source_name, ipa_bytes, policy)?;
 
     let mut origin_candidates = report.endpoints.clone();
     for domain in &report.ats_domains {
@@ -875,7 +1075,7 @@ pub fn synthesize_from_ipa_bytes(
     .into_iter()
     .collect();
 
-    let auth = infer_mobile_auth_flow(cli_name, &base_url, &path_templates);
+    let auth = infer_mobile_auth_flow(cli_name, &base_url, &path_templates, &auth_hints);
 
     for path_template in path_templates {
         let (method, effects, destructive) = infer_mobile_http_method(&path_template);
@@ -1117,8 +1317,8 @@ fn parse_zip_entries_with_options<'a>(
                 0 => {
                     let stored_size = if comp > 0 { comp } else { uncomp };
                     extract_local_raw_slice(bytes, loc, stored_size).map(|slice| {
-                        if prefix_cap && slice.len() > MAX_DECOMPRESSED_ENTRY_BYTES {
-                            Cow::Borrowed(&slice[..MAX_DECOMPRESSED_ENTRY_BYTES])
+                        if prefix_cap && slice.len() > MAX_PRIMARY_BINARY_ENTRY_BYTES {
+                            Cow::Borrowed(&slice[..MAX_PRIMARY_BINARY_ENTRY_BYTES])
                         } else {
                             Cow::Borrowed(slice)
                         }
@@ -1127,7 +1327,7 @@ fn parse_zip_entries_with_options<'a>(
                 8 => extract_local_raw_slice(bytes, loc, comp)
                     .and_then(|raw| {
                         if prefix_cap {
-                            inflate_entry_prefix(raw, MAX_DECOMPRESSED_ENTRY_BYTES)
+                            inflate_entry_prefix(raw, MAX_PRIMARY_BINARY_ENTRY_BYTES)
                         } else {
                             inflate_entry_bounded(raw)
                         }
@@ -1465,6 +1665,90 @@ fn is_hermes_bytecode(bytes: &[u8]) -> bool {
     bytes.len() >= HERMES_BYTECODE_MAGIC.len() && bytes[..8] == HERMES_BYTECODE_MAGIC
 }
 
+/// Parses `lib/<abi>/<filename>` and returns `(<abi>, <filename>)`.
+fn split_apk_lib_entry(lower_name: &str) -> Option<(&str, &str)> {
+    let rest = lower_name.strip_prefix("lib/")?;
+    let (abi, filename) = rest.split_once('/')?;
+    if abi.is_empty() || filename.is_empty() || filename.contains('/') {
+        return None;
+    }
+    Some((abi, filename))
+}
+
+/// Deterministically selects a single preferred ABI across all `lib/<abi>/*.so` entries,
+/// preferring `arm64-v8a` -> `armeabi-v7a` -> `x86_64` -> `x86` -> lexicographically first ABI.
+fn select_preferred_apk_abi(entries: &[ZipEntry<'_>]) -> Option<String> {
+    let mut abis = BTreeSet::new();
+    for e in entries {
+        let lower = e.name.to_ascii_lowercase();
+        if let Some((abi, filename)) = split_apk_lib_entry(&lower)
+            && filename.ends_with(".so")
+        {
+            abis.insert(abi.to_string());
+        }
+    }
+    if abis.is_empty() {
+        return None;
+    }
+    for preferred in PREFERRED_APK_ABIS {
+        if abis.contains(*preferred) {
+            return Some((*preferred).to_string());
+        }
+    }
+    abis.into_iter().next()
+}
+
+/// Known third-party runtime `.so` libraries skipped when scanning app-owned native binaries.
+fn is_third_party_runtime_so(lower_basename: &str) -> bool {
+    matches!(
+        lower_basename,
+        "libflutter.so" | "libskiasharp.so" | "libc++_shared.so"
+    ) || lower_basename.starts_with("libmonosgen")
+        || lower_basename.starts_with("libsqlcipher")
+        || lower_basename.starts_with("libsqlite")
+        || lower_basename.starts_with("libconscrypt")
+        || lower_basename.starts_with("libandroidx")
+        || lower_basename.starts_with("libhermes")
+        || lower_basename.starts_with("libjsc")
+        || lower_basename.starts_with("libreact")
+        || lower_basename.starts_with("libfbjni")
+}
+
+fn is_xamarin_so_basename(lower_basename: &str) -> bool {
+    lower_basename == "libassembly-store.so"
+        || (lower_basename.starts_with("libassemblies") && lower_basename.ends_with(".blob.so"))
+}
+
+fn is_selected_xamarin_entry(lower_name: &str, preferred_abi: Option<&str>) -> bool {
+    if lower_name == "assemblies/assemblies.blob"
+        || lower_name.ends_with("/assemblies.blob")
+        || (lower_name.starts_with("assemblies/") && lower_name.ends_with(".dll"))
+    {
+        return true;
+    }
+    if let Some((abi, filename)) = split_apk_lib_entry(lower_name)
+        && is_xamarin_so_basename(filename)
+    {
+        return preferred_abi.is_none_or(|p| p == abi);
+    }
+    false
+}
+
+fn is_app_owned_so_entry(lower_name: &str, preferred_abi: Option<&str>) -> bool {
+    let Some((abi, filename)) = split_apk_lib_entry(lower_name) else {
+        return false;
+    };
+    if !filename.starts_with("lib") || !filename.ends_with(".so") {
+        return false;
+    }
+    if preferred_abi.is_some_and(|p| p != abi) {
+        return false;
+    }
+    filename != "libapp.so"
+        && !is_xamarin_so_basename(filename)
+        && !is_third_party_runtime_so(filename)
+}
+
 /// Deterministically selects a single Flutter `lib/<abi>/libapp.so` entry from an APK,
 /// preferring `arm64-v8a` -> `armeabi-v7a` -> `x86_64` -> `x86` -> lexicographically first ABI.
 fn select_preferred_flutter_libapp(entries: &[ZipEntry<'_>]) -> Option<String> {
@@ -1491,28 +1775,54 @@ fn select_preferred_flutter_libapp(entries: &[ZipEntry<'_>]) -> Option<String> {
     candidates.into_iter().next().map(|(_, orig)| orig)
 }
 
-/// Scans a Flutter AOT ELF snapshot (`libapp.so`, bounded to `MAX_DECOMPRESSED_ENTRY_BYTES`)
+/// Scans a Flutter AOT ELF snapshot (`libapp.so`, bounded to `MAX_PRIMARY_BINARY_ENTRY_BYTES`)
 /// for printable ASCII/UTF-8 strings containing API URLs or REST/GraphQL paths, filtering
 /// Dart/Flutter SDK and package URI noise.
-fn extract_flutter_libapp_endpoints(bytes: &[u8], out: &mut BTreeSet<String>) {
+fn extract_flutter_libapp_endpoints(
+    bytes: &[u8],
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
     if !is_elf_magic(bytes) {
         return;
     }
-    let bounded = &bytes[..bytes.len().min(MAX_DECOMPRESSED_ENTRY_BYTES)];
-    scan_printable_ascii_endpoints(bounded, true, out);
+    let bounded = &bytes[..bytes.len().min(MAX_PRIMARY_BINARY_ENTRY_BYTES)];
+    scan_printable_ascii_endpoints(bounded, true, out, auth_hints);
 }
 
-/// Extracts API URLs and REST/GraphQL routes from a React Native `assets/index.android.bundle`
-/// (either Hermes HBC bytecode or plain JavaScript, bounded to `MAX_DECOMPRESSED_ENTRY_BYTES`).
-fn extract_react_native_bundle_endpoints(bytes: &[u8], out: &mut BTreeSet<String>) {
-    let bounded = &bytes[..bytes.len().min(MAX_DECOMPRESSED_ENTRY_BYTES)];
+/// Scans an app-owned native ELF `.so` binary (Rust JNI, Go Mobile, C/C++, bounded to
+/// `MAX_PRIMARY_BINARY_ENTRY_BYTES`) for API URLs, REST routes, gRPC methods
+/// (`/package.Service/Method`), and non-NUL-terminated Rust `.rodata` concatenated routes.
+fn extract_native_so_endpoints(
+    bytes: &[u8],
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
+    if !is_elf_magic(bytes) {
+        return;
+    }
+    let bounded = &bytes[..bytes.len().min(MAX_PRIMARY_BINARY_ENTRY_BYTES)];
+    scan_native_binary_ascii_endpoints(bounded, false, out, auth_hints);
+}
+
+/// Extracts API URLs, REST/GraphQL routes, and ATProto `/xrpc/<nsid>` endpoints from a React
+/// Native bundle (`assets/index.android.bundle` or `*.app/main.jsbundle`, Hermes HBC or plain JS,
+/// bounded to `MAX_PRIMARY_BINARY_ENTRY_BYTES`).
+fn extract_react_native_bundle_endpoints(
+    bytes: &[u8],
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
+    let bounded = &bytes[..bytes.len().min(MAX_PRIMARY_BINARY_ENTRY_BYTES)];
     if is_hermes_bytecode(bounded) {
         if let Some(strings) = extract_hermes_strings(bounded) {
             for s in strings {
                 collect_endpoints_from_dex_string(&s, out);
+                extract_atproto_xrpc_from_string(&s, out);
+                record_auth_hints_from_string(&s, auth_hints);
             }
         } else {
-            scan_printable_ascii_endpoints(bounded, false, out);
+            scan_printable_ascii_endpoints(bounded, false, out, auth_hints);
         }
     } else {
         let text = match std::str::from_utf8(bounded) {
@@ -1520,6 +1830,190 @@ fn extract_react_native_bundle_endpoints(bytes: &[u8], out: &mut BTreeSet<String
             Err(_) => String::from_utf8_lossy(bounded),
         };
         collect_endpoints_from_text(&text, out);
+        extract_atproto_xrpc_from_text(&text, out);
+        record_auth_hints_from_text(&text, auth_hints);
+    }
+}
+
+/// Extracts API URLs and REST paths from Xamarin / .NET MAUI / .NET Android assembly stores
+/// (`assemblies.blob` with `XABA` header, ELF-wrapped `libassemblies*.blob.so` /
+/// `libassembly-store.so`, and loose `assemblies/*.dll`), supporting uncompressed PE/CLI
+/// `#Strings` (UTF-8), `#US` (UTF-16LE), and LZ4-compressed `XALZ` assembly entries.
+fn extract_xamarin_assembly_endpoints(
+    bytes: &[u8],
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
+    let bounded = &bytes[..bytes.len().min(MAX_PRIMARY_BINARY_ENTRY_BYTES)];
+    if bounded.starts_with(b"XABA") {
+        extract_xaba_store_endpoints(bounded, out, auth_hints);
+    } else if is_elf_magic(bounded) {
+        if let Some(xaba_off) = bounded.windows(4).position(|w| w == b"XABA") {
+            extract_xaba_store_endpoints(&bounded[xaba_off..], out, auth_hints);
+        } else {
+            scan_dotnet_assembly_bytes(bounded, out, auth_hints);
+        }
+    } else if bounded.starts_with(b"XALZ") {
+        if let Some(decompressed) = decode_xalz_assembly(bounded) {
+            scan_dotnet_assembly_bytes(&decompressed, out, auth_hints);
+        }
+    } else {
+        scan_dotnet_assembly_bytes(bounded, out, auth_hints);
+    }
+}
+
+fn extract_xaba_store_endpoints(
+    xaba: &[u8],
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
+    let mut parsed_any = false;
+    if xaba.len() >= 20 && &xaba[0..4] == b"XABA" {
+        let local_count = read_u32_le(xaba, 8).unwrap_or(0) as usize;
+        let max_entries = xaba.len().saturating_sub(20) / 24;
+        let entry_count = local_count.min(max_entries).min(4096);
+        let mut total_decompressed = 0usize;
+
+        for idx in 0..entry_count {
+            let desc_off = 20 + idx * 24;
+            let Some(data_off) = read_u32_le(xaba, desc_off).map(|v| v as usize) else {
+                break;
+            };
+            let Some(data_size) = read_u32_le(xaba, desc_off + 4).map(|v| v as usize) else {
+                break;
+            };
+            let Some(data_end) = data_off.checked_add(data_size) else {
+                continue;
+            };
+            if data_size < 4 || data_end > xaba.len() {
+                continue;
+            }
+            let slice = &xaba[data_off..data_end];
+            if slice.starts_with(b"XALZ") {
+                if total_decompressed >= MAX_PRIMARY_BINARY_ENTRY_BYTES {
+                    continue;
+                }
+                if let Some(decompressed) = decode_xalz_assembly(slice) {
+                    total_decompressed = total_decompressed.saturating_add(decompressed.len());
+                    scan_dotnet_assembly_bytes(&decompressed, out, auth_hints);
+                    parsed_any = true;
+                }
+            } else if slice.starts_with(b"MZ") {
+                scan_dotnet_assembly_bytes(slice, out, auth_hints);
+                parsed_any = true;
+            }
+        }
+    }
+
+    if !parsed_any {
+        scan_dotnet_assembly_bytes(xaba, out, auth_hints);
+    }
+}
+
+fn decode_xalz_assembly(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"XALZ" {
+        return None;
+    }
+    let uncompressed_len = read_u32_le(bytes, 8)? as usize;
+    decompress_lz4_block(&bytes[12..], uncompressed_len, MAX_XALZ_ASSEMBLY_BYTES)
+}
+
+/// Safe pure-Rust LZ4 raw block decoder with strict output bounds checks (for Xamarin `XALZ`).
+fn decompress_lz4_block(src: &[u8], expected_len: usize, max_len: usize) -> Option<Vec<u8>> {
+    if expected_len == 0 || expected_len > max_len {
+        return None;
+    }
+    let mut dst = Vec::with_capacity(expected_len.min(1024 * 1024));
+    let mut i = 0usize;
+    while i < src.len() {
+        let token = *src.get(i)?;
+        i += 1;
+
+        let mut lit_len = usize::from(token >> 4);
+        if lit_len == 15 {
+            loop {
+                let b = *src.get(i)?;
+                i += 1;
+                lit_len = lit_len.checked_add(usize::from(b))?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if dst.len().checked_add(lit_len)? > expected_len {
+            return None;
+        }
+        let lit_end = i.checked_add(lit_len)?;
+        dst.extend_from_slice(src.get(i..lit_end)?);
+        i = lit_end;
+        if i >= src.len() {
+            break;
+        }
+
+        let offset = usize::from(read_u16_le(src, i)?);
+        i += 2;
+        if offset == 0 || offset > dst.len() {
+            return None;
+        }
+
+        let mut match_len = usize::from(token & 0x0f).checked_add(4)?;
+        if (token & 0x0f) == 15 {
+            loop {
+                let b = *src.get(i)?;
+                i += 1;
+                match_len = match_len.checked_add(usize::from(b))?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if dst.len().checked_add(match_len)? > expected_len {
+            return None;
+        }
+        for _ in 0..match_len {
+            let byte = dst[dst.len() - offset];
+            dst.push(byte);
+        }
+    }
+    Some(dst)
+}
+
+fn scan_dotnet_assembly_bytes(
+    bytes: &[u8],
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
+    scan_printable_ascii_endpoints(bytes, false, out, auth_hints);
+    scan_utf16le_ascii_endpoints(bytes, out, auth_hints);
+}
+
+/// Scans UTF-16LE encoded ASCII runs (`.NET` `#US` User String heap) regardless of even/odd
+/// byte alignment.
+fn scan_utf16le_ascii_endpoints(
+    bounded: &[u8],
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
+    let mut i = 0usize;
+    let mut run = String::new();
+    while i + 1 < bounded.len() {
+        let lo = bounded[i];
+        let hi = bounded[i + 1];
+        if (0x20..=0x7e).contains(&lo) && hi == 0x00 {
+            run.push(lo as char);
+            i += 2;
+        } else {
+            if run.len() >= 4 {
+                collect_endpoints_from_dex_string(&run, out);
+                record_auth_hints_from_string(&run, auth_hints);
+            }
+            run.clear();
+            i += 1;
+        }
+    }
+    if run.len() >= 4 {
+        collect_endpoints_from_dex_string(&run, out);
+        record_auth_hints_from_string(&run, auth_hints);
     }
 }
 
@@ -1527,6 +2021,7 @@ fn scan_printable_ascii_endpoints(
     bounded: &[u8],
     filter_dart_noise: bool,
     out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
 ) {
     let mut start: Option<usize> = None;
 
@@ -1544,6 +2039,7 @@ fn scan_printable_ascii_endpoints(
                 continue;
             }
             collect_endpoints_from_dex_string(text, out);
+            record_auth_hints_from_string(text, auth_hints);
         }
     }
     if let Some(s) = start
@@ -1552,6 +2048,271 @@ fn scan_printable_ascii_endpoints(
         && !(filter_dart_noise && is_dart_sdk_noise_string(text))
     {
         collect_endpoints_from_dex_string(text, out);
+        record_auth_hints_from_string(text, auth_hints);
+    }
+}
+
+/// Scans printable ASCII runs in native ELF `.so` and Mach-O binaries, handling NUL-terminated
+/// strings, non-NUL-terminated Rust `.rodata` concatenated route slices (`/_matrix/`, `/api/v`,
+/// `/localapi/v`), and gRPC method paths (`/package.Service/Method`).
+fn scan_native_binary_ascii_endpoints(
+    bounded: &[u8],
+    filter_dart_noise: bool,
+    out: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
+    let mut start: Option<usize> = None;
+
+    let process_run = |text: &str, out: &mut BTreeSet<String>, auth_hints: &mut MobileAuthHints| {
+        if filter_dart_noise && is_dart_sdk_noise_string(text) {
+            return;
+        }
+        collect_endpoints_from_dex_string(text, out);
+        if text.len() > MAX_DEX_URL_SCAN_BYTES
+            && (text.contains("http://") || text.contains("https://"))
+        {
+            collect_urls_from_text(text, out);
+        }
+        extract_concatenated_rodata_routes(text, out);
+        extract_grpc_paths_from_text(text, out);
+        extract_atproto_xrpc_from_string(text, out);
+        record_auth_hints_from_string(text, auth_hints);
+        if text.len() > 2048 {
+            record_auth_hints_from_text(text, auth_hints);
+        }
+    };
+
+    for (idx, &b) in bounded.iter().enumerate() {
+        let printable = (0x20..=0x7e).contains(&b);
+        if printable {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take()
+            && idx - s >= 4
+            && let Ok(text) = std::str::from_utf8(&bounded[s..idx])
+        {
+            process_run(text, out, auth_hints);
+        }
+    }
+    if let Some(s) = start
+        && bounded.len() - s >= 4
+        && let Ok(text) = std::str::from_utf8(&bounded[s..])
+    {
+        process_run(text, out, auth_hints);
+    }
+}
+
+const RODATA_ROUTE_PREFIXES: &[&str] = &["/_matrix/", "/api/v", "/localapi/v"];
+
+fn find_next_rodata_prefix(s: &str, from: usize) -> Option<usize> {
+    let slice = s.get(from..)?;
+    RODATA_ROUTE_PREFIXES
+        .iter()
+        .filter_map(|p| slice.find(p).map(|rel| from + rel))
+        .min()
+}
+
+/// Splits non-NUL-terminated Rust/Go `.rodata` slices on concatenated route prefixes
+/// (`/_matrix/`, `/api/v`, `/localapi/v`).
+fn extract_concatenated_rodata_routes(text: &str, out: &mut BTreeSet<String>) {
+    if !text.contains("/_matrix/") && !text.contains("/api/v") && !text.contains("/localapi/v") {
+        return;
+    }
+    let mut search_from = 0usize;
+    while let Some(start) = find_next_rodata_prefix(text, search_from) {
+        let after_start = start + 1;
+        let next_prefix = find_next_rodata_prefix(text, after_start);
+        let next_http = text
+            .get(after_start..)
+            .and_then(|s| s.find("http://").or_else(|| s.find("https://")))
+            .map(|rel| after_start + rel);
+        let hard_end = match (next_prefix, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => text.len(),
+        };
+
+        let segment = &text[start..hard_end];
+        let mut valid_len = 0usize;
+        for (i, ch) in segment.char_indices() {
+            if ch.is_ascii_alphanumeric()
+                || matches!(ch, '_' | '.' | '/' | '{' | '}' | ':' | '-')
+            {
+                valid_len = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let candidate = segment[..valid_len].trim_end_matches(['.', '-', '/']);
+        if candidate.len() >= 6
+            && candidate.len() <= 200
+            && !candidate.contains("..")
+            && !is_non_api_static_path(candidate)
+        {
+            let valid_prefix = if let Some(rest) = candidate.strip_prefix("/api/v") {
+                is_versioned_api_tail(rest)
+            } else if let Some(rest) = candidate.strip_prefix("/localapi/v") {
+                is_versioned_api_tail(rest)
+            } else {
+                candidate.starts_with("/_matrix/")
+            };
+            if valid_prefix {
+                out.insert(candidate.to_string());
+            }
+        }
+        search_from = start.saturating_add(valid_len.max(1));
+    }
+}
+
+fn grpc_path_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"/[a-z][a-z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)*\.[A-Z][A-Za-z0-9_]*/[A-Z][A-Za-z0-9_]*",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn is_grpc_method_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let Some((service_part, method_part)) = rest.split_once('/') else {
+        return false;
+    };
+    if method_part.is_empty()
+        || method_part.contains('/')
+        || !method_part
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_uppercase())
+        || !method_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = service_part.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let Some(first) = parts.first() else {
+        return false;
+    };
+    let Some(last) = parts.last() else {
+        return false;
+    };
+    if !first
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase())
+        || !last.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+    {
+        return false;
+    }
+    parts.iter().all(|seg| {
+        !seg.is_empty()
+            && seg.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn extract_grpc_paths_from_text(text: &str, out: &mut BTreeSet<String>) {
+    if !text.contains('/') || !text.contains('.') {
+        return;
+    }
+    let Some(re) = grpc_path_regex() else {
+        return;
+    };
+    let bytes = text.as_bytes();
+    for m in re.find_iter(text) {
+        if m.start() >= 2 && &bytes[m.start() - 2..m.start()] == b":/" {
+            continue;
+        }
+        let path = m.as_str();
+        if path.len() <= 200 && !is_non_api_static_path(path) {
+            out.insert(path.to_string());
+        }
+    }
+}
+
+fn is_valid_atproto_nsid(nsid: &str) -> bool {
+    if nsid.len() < 10 || nsid.len() > 160 {
+        return false;
+    }
+    if !(nsid.starts_with("app.bsky.")
+        || nsid.starts_with("com.atproto.")
+        || nsid.starts_with("chat.bsky."))
+    {
+        return false;
+    }
+    let parts: Vec<&str> = nsid.split('.').collect();
+    if parts.len() < 4 {
+        return false;
+    }
+    let Some(last) = parts.last() else {
+        return false;
+    };
+    if last.len() < 2
+        || !last.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !last.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    if matches!(
+        last.to_ascii_lowercase().as_str(),
+        "js" | "ts" | "json" | "png" | "jpg" | "svg" | "css" | "html" | "xml" | "txt"
+    ) {
+        return false;
+    }
+    parts[..parts.len() - 1].iter().all(|seg| {
+        !seg.is_empty()
+            && seg.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn extract_atproto_xrpc_from_string(s: &str, out: &mut BTreeSet<String>) {
+    let trimmed = s.trim();
+    let candidate = trimmed.strip_prefix("/xrpc/").unwrap_or(trimmed);
+    let candidate = candidate.split(['?', '#']).next().unwrap_or(candidate);
+    if is_valid_atproto_nsid(candidate) {
+        out.insert(format!("/xrpc/{candidate}"));
+    }
+}
+
+fn atproto_nsid_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:/xrpc/|["'])((?:app\.bsky|com\.atproto|chat\.bsky)\.[a-zA-Z0-9-]+(?:\.[a-zA-Z][a-zA-Z0-9-]*)+)"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn extract_atproto_xrpc_from_text(text: &str, out: &mut BTreeSet<String>) {
+    if !text.contains("app.bsky.") && !text.contains("com.atproto.") && !text.contains("chat.bsky.")
+    {
+        return;
+    }
+    let Some(re) = atproto_nsid_regex() else {
+        return;
+    };
+    for cap in re.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let nsid = m.as_str();
+            if is_valid_atproto_nsid(nsid) {
+                out.insert(format!("/xrpc/{nsid}"));
+            }
+        }
     }
 }
 
@@ -1656,14 +2417,15 @@ fn is_scannable_text_entry(lower_name: &str) -> bool {
         || lower_name.ends_with(".txt")
         || lower_name.ends_with(".properties")
         || lower_name.ends_with(".js")
+        || lower_name.ends_with(".mjs")
         || lower_name.ends_with(".proto")
         || lower_name.ends_with(".cfg")
         || lower_name.ends_with(".conf")
 }
 
-/// Identifies APK archive entries that only contain license/library metadata, well-known
-/// protobuf descriptor definitions, word dictionaries, or unrelated native `.so` libraries
-/// (never real app API endpoints; Flutter's `lib/<abi>/libapp.so` is explicitly preserved).
+/// Identifies mobile archive entries that only contain license/library metadata, well-known
+/// protobuf descriptor definitions, public suffix lists, word dictionaries, or third-party
+/// runtime `.so` libraries (never real app API endpoints).
 fn is_noise_apk_entry(lower_name: &str) -> bool {
     lower_name.starts_with("meta-inf/")
         || lower_name.starts_with("google/protobuf/")
@@ -1674,8 +2436,14 @@ fn is_noise_apk_entry(lower_name: &str) -> bool {
         || lower_name == "notice.txt"
         || lower_name.ends_with("/aboutlibraries.json")
         || lower_name == "aboutlibraries.json"
+        || lower_name.contains("public-suffix-list")
+        || lower_name.contains("publicsuffix")
         || (lower_name.contains("/dictionaries/") && lower_name.ends_with(".txt"))
-        || (lower_name.ends_with(".so") && !is_flutter_libapp_entry(lower_name))
+        || (lower_name.ends_with(".so")
+            && lower_name
+                .rsplit('/')
+                .next()
+                .is_some_and(is_third_party_runtime_so))
 }
 
 /// Detects Mikepenz AboutLibraries JSON resources even when R8/aapt2 obfuscates their path
@@ -1866,6 +2634,11 @@ fn is_ignored_url(url_str: &str) -> bool {
         "codemirror.net",
         "momentjs.com",
         "unicode.org",
+        "capacitorjs.com",
+        "test.com",
+        "fcmregistrations.googleapis.com",
+        "api.maptiler.com",
+        "api.redgifs.com",
     ];
     if matches!(
         h.as_str(),
@@ -2030,6 +2803,7 @@ fn is_ignored_url(url_str: &str) -> bool {
             | "dontkillmyapp.com"
             | "drift.simonbinder.eu"
     ) || h.starts_with("127.")
+        || h.starts_with("crash.")
         || h.ends_with(".github.io")
         || h.ends_with(".googlesource.com")
         || h.ends_with(".googlecode.com")
@@ -2065,6 +2839,10 @@ fn is_non_api_static_path(path: &str) -> bool {
         || lower.contains("/property/accessexternal")
         || lower.contains("/-/wikis/")
         || lower.contains("/wiki/")
+        || lower.contains("/2007/ops")
+        || lower == "/ofl"
+        || lower.starts_with("/ofl/")
+        || lower.ends_with("/ofl")
     {
         return true;
     }
@@ -2211,6 +2989,8 @@ fn collect_endpoints_from_dex_string(s: &str, out: &mut BTreeSet<String>) {
     } else if path_only.starts_with("api/")
         || path_only.starts_with("rest/")
         || path_only.starts_with("oauth/")
+        || path_only.starts_with("_matrix/")
+        || path_only.starts_with("xrpc/")
         || path_only == "graphql"
         || path_only.starts_with("graphql/")
         || is_versioned_api_path_no_slash(path_only)
@@ -2222,11 +3002,17 @@ fn collect_endpoints_from_dex_string(s: &str, out: &mut BTreeSet<String>) {
 
     let is_api = with_slash.starts_with("/api/")
         || with_slash.starts_with("/rest/")
+        || with_slash.starts_with("/_matrix/")
+        || with_slash
+            .strip_prefix("/localapi/v")
+            .is_some_and(is_versioned_api_tail)
+        || with_slash.starts_with("/xrpc/")
         || with_slash == "/graphql"
         || with_slash.starts_with("/graphql/")
         || with_slash.starts_with("/oauth/")
         || is_versioned_api_path(&with_slash)
-        || is_parameterized_rest_path(&with_slash);
+        || is_parameterized_rest_path(&with_slash)
+        || is_grpc_method_path(&with_slash);
     if is_api && !is_non_api_static_path(&with_slash) {
         out.insert(with_slash.into_owned());
     }
@@ -3970,5 +4756,527 @@ mod tests {
         let ipa_conf = validate_clispec(&compile_target_to_clispec(&ipa_bundle.target));
         assert!(ipa_conf.valid, "clispec findings: {:#?}", ipa_conf.findings);
         assert_eq!(ipa_conf.score, 100);
+    }
+
+    fn encode_utf16le(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() * 2);
+        for u in s.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out
+    }
+
+    /// Minimal LZ4 literal-only block encoder for constructing valid `XALZ` test fixtures.
+    fn build_synthetic_xalz(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"XALZ");
+        out.extend_from_slice(&0u32.to_le_bytes()); // descriptor index
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        // Single LZ4 sequence: literal-only token
+        if payload.len() < 15 {
+            out.push((payload.len() as u8) << 4);
+        } else {
+            out.push(0xf0);
+            let mut rem = payload.len() - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_synthetic_xaba(assemblies: &[&[u8]]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"XABA");
+        buf.extend_from_slice(&1u32.to_le_bytes()); // version
+        buf.extend_from_slice(&(assemblies.len() as u32).to_le_bytes()); // local_entry_count
+        buf.extend_from_slice(&(assemblies.len() as u32).to_le_bytes()); // global_entry_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // store_id
+
+        let desc_table_start = buf.len();
+        buf.resize(desc_table_start + assemblies.len() * 24, 0);
+
+        for (idx, asm) in assemblies.iter().enumerate() {
+            let off = buf.len() as u32;
+            let size = asm.len() as u32;
+            let d = desc_table_start + idx * 24;
+            buf[d..d + 4].copy_from_slice(&off.to_le_bytes());
+            buf[d + 4..d + 8].copy_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(asm);
+        }
+        buf
+    }
+
+    #[test]
+    fn primary_mobile_binary_exceeds_16mib_while_generic_text_remains_capped() {
+        assert_eq!(MAX_DECOMPRESSED_ENTRY_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_PRIMARY_BINARY_ENTRY_BYTES, 128 * 1024 * 1024);
+
+        // Place an endpoint past 16 MiB inside a Flutter libapp.so (16 MiB + 1 KiB of zeros)
+        let mut large_libapp = vec![0u8; MAX_DECOMPRESSED_ENTRY_BYTES + 1024];
+        large_libapp[0..4].copy_from_slice(b"\x7fELF");
+        let marker = b"https://large-bin.acme.example/api/v1/past16m";
+        let tail_start = MAX_DECOMPRESSED_ENTRY_BYTES + 128;
+        large_libapp[tail_start..tail_start + marker.len()].copy_from_slice(marker);
+
+        let apk = build_deflate_zip(&[("lib/arm64-v8a/libapp.so", &large_libapp)], false);
+        let report =
+            inspect_android_apk_bytes("large-flutter.apk", &apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://large-bin.acme.example/api/v1/past16m".to_string()),
+            "expected endpoint past 16 MiB to be extracted from libapp.so: {:?}",
+            report.endpoints
+        );
+    }
+
+    #[test]
+    fn root_level_app_ipa_scans_main_jsbundle_and_flutter_app_framework() {
+        let info_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.mattermost.rn</string>
+</dict></plist>"#;
+
+        let hbc = build_synthetic_hermes_hbc(
+            98,
+            &[
+                "https://community.mattermost.example/api/v4/users/me",
+                "/api/v4/channels/{channel_id}/posts",
+            ],
+        );
+
+        let mut app_fw_macho = vec![0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0];
+        app_fw_macho.extend_from_slice(
+            b"\0https://flutter-ios.acme.example/api/v2/timeline\0package:flutter/widgets.dart\0",
+        );
+
+        // Root-level `Mattermost.app/` layout (no `Payload/` prefix)
+        let ipa = build_deflate_zip(
+            &[
+                ("Mattermost.app/Info.plist", info_plist),
+                ("Mattermost.app/main.jsbundle", &hbc),
+                ("Mattermost.app/Frameworks/App.framework/App", &app_fw_macho),
+            ],
+            false,
+        );
+
+        let report =
+            inspect_ios_ipa_bytes("mattermost.ipa", &ipa, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.bundle_id.as_deref(), Some("com.mattermost.rn"));
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://community.mattermost.example/api/v4/users/me".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/api/v4/channels/{channel_id}/posts".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://flutter-ios.acme.example/api/v2/timeline".to_string())
+        );
+        assert!(!report.endpoints.iter().any(|e| e.contains("package:")));
+
+        let bundle = synthesize_from_ipa_bytes(
+            "mattermost-cli",
+            "mattermost.ipa",
+            &ipa,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        let conf = validate_clispec(&compile_target_to_clispec(&bundle.target));
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+    }
+
+    #[test]
+    fn xamarin_xaba_xalz_elf_wrapper_and_loose_dll_extract_utf8_and_utf16le_strings() {
+        // 1. Uncompressed .NET DLL with UTF-8 (#Strings) and odd-aligned UTF-16LE (#US)
+        let mut dll1 = b"MZ\x90\x00".to_vec();
+        dll1.push(0);
+        dll1.extend_from_slice(b"https://vault.bitwarden.example/api/sync");
+        dll1.push(0);
+        // Odd offset before UTF-16LE #US literal
+        dll1.push(0x21);
+        dll1.extend_from_slice(&encode_utf16le("/api/v1/ciphers/{id}"));
+        dll1.push(0);
+
+        // 2. LZ4-compressed XALZ .NET DLL inside XABA
+        let mut dll2_plain = b"MZ\x90\x00".to_vec();
+        dll2_plain.push(0);
+        dll2_plain.extend_from_slice(&encode_utf16le("https://identity.bitwarden.example/connect/token"));
+        dll2_plain.push(0);
+        dll2_plain.extend_from_slice(&encode_utf16le("/api/v2/folders"));
+        dll2_plain.push(0);
+        let xalz2 = build_synthetic_xalz(&dll2_plain);
+
+        let xaba = build_synthetic_xaba(&[&dll1, &xalz2]);
+
+        // Wrap XABA inside an ELF `.so` (simulating libassemblies.arm64-v8a.blob.so)
+        let mut elf_wrapped = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00".to_vec();
+        elf_wrapped.extend_from_slice(&xaba);
+
+        // Loose assemblies/*.dll with UTF-16LE route
+        let mut loose_dll = b"MZ\x90\x00\x00".to_vec();
+        loose_dll.extend_from_slice(&encode_utf16le("/api/v1/collections"));
+        loose_dll.push(0);
+
+        let apk = build_deflate_zip(
+            &[
+                ("lib/arm64-v8a/libassemblies.arm64-v8a.blob.so", &elf_wrapped),
+                ("assemblies/App.Core.dll", &loose_dll),
+            ],
+            false,
+        );
+
+        let report =
+            inspect_android_apk_bytes("xamarin.apk", &apk, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://vault.bitwarden.example/api/sync".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/api/v1/ciphers/{id}".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"https://identity.bitwarden.example/connect/token".to_string())
+        );
+        assert!(report.endpoints.contains(&"/api/v2/folders".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/collections".to_string()));
+
+        let bundle = synthesize_from_apk_bytes(
+            "xamarin-cli",
+            "xamarin.apk",
+            &apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        let conf = validate_clispec(&compile_target_to_clispec(&bundle.target));
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+    }
+
+    #[test]
+    fn native_so_extracts_grpc_and_concatenated_rust_rodata_routes_while_skipping_runtime_libs() {
+        // App-owned Rust JNI `.so` with gRPC routes + non-NUL-terminated `.rodata` slices
+        let mut app_so = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        app_so.push(0);
+        app_so.extend_from_slice(
+            b"https://api.mullvad.example/app/v1/relays\0\
+            /mullvad_daemon.ManagementService/GetAccountData/mullvad_daemon.ManagementService/GetRelays\0\
+            /_matrix/client/v3/sync/_matrix/client/v3/rooms/{roomId}/send/_matrix/client/v3/login\0\
+            /localapi/v0/status/localapi/v0/prefs/api/v2/devices\0",
+        );
+
+        // Third-party runtime `.so` libraries that must be skipped
+        let mut skia_so = b"\x7fELF\x02\x01\x01\x00\0".to_vec();
+        skia_so.extend_from_slice(b"https://skia-decoy.acme.example/api/v1/ignored\0");
+        let mut sqlcipher_so = b"\x7fELF\x02\x01\x01\x00\0".to_vec();
+        sqlcipher_so.extend_from_slice(b"https://sqlcipher-decoy.acme.example/api/v1/ignored\0");
+        let mut cpp_so = b"\x7fELF\x02\x01\x01\x00\0".to_vec();
+        cpp_so.extend_from_slice(b"https://cpp-decoy.acme.example/api/v1/ignored\0");
+
+        let apk = build_deflate_zip(
+            &[
+                ("lib/arm64-v8a/libmullvad_jni.so", &app_so),
+                ("lib/arm64-v8a/libSkiaSharp.so", &skia_so),
+                ("lib/arm64-v8a/libsqlcipher.so", &sqlcipher_so),
+                ("lib/arm64-v8a/libc++_shared.so", &cpp_so),
+            ],
+            false,
+        );
+
+        let report =
+            inspect_android_apk_bytes("native-rust.apk", &apk, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(
+            report
+                .endpoints
+                .contains(&"/mullvad_daemon.ManagementService/GetAccountData".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/mullvad_daemon.ManagementService/GetRelays".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/_matrix/client/v3/sync".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/_matrix/client/v3/rooms/{roomId}/send".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/_matrix/client/v3/login".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/localapi/v0/status".to_string())
+        );
+        assert!(
+            report
+                .endpoints
+                .contains(&"/localapi/v0/prefs".to_string())
+        );
+        assert!(report.endpoints.contains(&"/api/v2/devices".to_string()));
+        assert!(
+            !report
+                .endpoints
+                .iter()
+                .any(|e| e.contains("decoy.acme.example")),
+            "third-party runtime .so leaked: {:?}",
+            report.endpoints
+        );
+
+        let bundle = synthesize_from_apk_bytes(
+            "mullvad-cli",
+            "native-rust.apk",
+            &apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        let grpc_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/mullvad_daemon.ManagementService/GetAccountData")
+            .expect("gRPC endpoint present");
+        assert_eq!(grpc_ep.method, "POST");
+        let conf = validate_clispec(&compile_target_to_clispec(&bundle.target));
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+    }
+
+    #[test]
+    fn atproto_xrpc_endpoints_and_jwt_bearer_auth_extracted_from_hermes_and_js() {
+        let hbc = build_synthetic_hermes_hbc(
+            98,
+            &[
+                "https://bsky.social",
+                "app.bsky.feed.getTimeline",
+                "app.bsky.actor.getProfile",
+                "com.atproto.server.createSession",
+                "com.atproto.server.refreshSession",
+                "com.atproto.repo.createRecord",
+            ],
+        );
+        let apk = build_deflate_zip(&[("assets/index.android.bundle", &hbc)], false);
+        let bundle = synthesize_from_apk_bytes(
+            "bluesky-cli",
+            "bluesky.apk",
+            &apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+
+        let paths: BTreeSet<&str> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| e.path_template.as_str())
+            .collect();
+        assert!(paths.contains("/xrpc/app.bsky.feed.getTimeline"));
+        assert!(paths.contains("/xrpc/app.bsky.actor.getProfile"));
+        assert!(paths.contains("/xrpc/com.atproto.server.createSession"));
+        assert!(paths.contains("/xrpc/com.atproto.repo.createRecord"));
+
+        assert_eq!(
+            bundle.target.auth,
+            AuthFlow::BearerToken {
+                env_var: "BLUESKY_CLI_TOKEN".to_string(),
+                refresh_url: Some(
+                    "https://bsky.social/xrpc/com.atproto.server.refreshSession".to_string()
+                ),
+            }
+        );
+
+        let create_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/xrpc/com.atproto.repo.createRecord")
+            .expect("createRecord present");
+        assert_eq!(create_ep.method, "POST");
+        let get_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/xrpc/app.bsky.feed.getTimeline")
+            .expect("getTimeline present");
+        assert_eq!(get_ep.method, "GET");
+
+        let conf = validate_clispec(&compile_target_to_clispec(&bundle.target));
+        assert!(conf.valid, "clispec findings: {:#?}", conf.findings);
+        assert_eq!(conf.score, 100);
+    }
+
+    #[test]
+    fn filters_public_suffix_list_and_framework_test_crash_hosts() {
+        let dex = build_synthetic_dex(
+            b"039",
+            &[
+                "https://api.audiobookshelf.example/api/libraries",
+                "https://capacitorjs.com/docs/plugins",
+                "https://staging.test.com/api/v1/ping",
+                "https://fcmregistrations.googleapis.com/v1/projects/demo/registrations",
+                "https://crash.metrics.example/v1/report",
+                "https://api.maptiler.com/maps/streets/tiles.json",
+                "https://api.redgifs.com/v2/gifs/search",
+                "https://idpf.org/2007/ops",
+                "https://scripts.sil.org/OFL",
+            ],
+        );
+        let psl = b"// https://publicsuffix.org/list/\n// https://api.psl-decoy.example/v1/noise\ncom\norg\n";
+        let apk = build_deflate_zip(
+            &[
+                ("classes.dex", &dex),
+                ("mozilla/public-suffix-list.txt", psl),
+                ("assets/publicsuffixes.txt", psl),
+            ],
+            false,
+        );
+
+        let report =
+            inspect_android_apk_bytes("noise-filter.apk", &apk, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert_eq!(
+            report.endpoints,
+            vec!["https://api.audiobookshelf.example/api/libraries".to_string()]
+        );
+    }
+
+    #[test]
+    fn apk_and_ipa_share_unified_auth_parity_for_bearer_apikey_and_basic() {
+        // 1. Audiobookshelf /api/authorize -> identical BearerToken on both APK and IPA
+        let js = br#"
+            const BASE = "https://abs.acme.example";
+            fetch("/api/authorize");
+            fetch("/api/libraries");
+        "#;
+        let apk = build_deflate_zip(&[("assets/public/app.js", js)], false);
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.audiobookshelf.app</string>
+</dict></plist>"#;
+        let ipa = build_deflate_zip(
+            &[
+                ("Payload/App.app/Info.plist", plist),
+                ("Payload/App.app/public/app.js", js),
+            ],
+            false,
+        );
+
+        let apk_bundle = synthesize_from_apk_bytes(
+            "audiobookshelf",
+            "abs.apk",
+            &apk,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        let ipa_bundle = synthesize_from_ipa_bytes(
+            "audiobookshelf",
+            "abs.ipa",
+            &ipa,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(
+            apk_bundle.target.auth,
+            AuthFlow::BearerToken {
+                env_var: "AUDIOBOOKSHELF_TOKEN".to_string(),
+                refresh_url: None,
+            }
+        );
+        assert_eq!(apk_bundle.target.auth, ipa_bundle.target.auth);
+
+        // 2. X-API-Key detection
+        let dex_apikey = build_synthetic_dex(
+            b"039",
+            &[
+                "https://photos.immich.example/api/assets",
+                "X-API-Key",
+            ],
+        );
+        let apk_apikey = build_deflate_zip(&[("classes.dex", &dex_apikey)], false);
+        let apikey_bundle = synthesize_from_apk_bytes(
+            "immich-cli",
+            "immich.apk",
+            &apk_apikey,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(
+            apikey_bundle.target.auth,
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Header,
+                name: "X-API-Key".to_string(),
+                env_var: "IMMICH_CLI_API_KEY".to_string(),
+            }
+        );
+
+        // 3. HTTP Basic detection
+        let dex_basic = build_synthetic_dex(
+            b"039",
+            &[
+                "https://dav.acme.example/api/v1/calendars",
+                "Authorization: Basic",
+            ],
+        );
+        let apk_basic = build_deflate_zip(&[("classes.dex", &dex_basic)], false);
+        let basic_bundle = synthesize_from_apk_bytes(
+            "dav-cli",
+            "dav.apk",
+            &apk_basic,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(
+            basic_bundle.target.auth,
+            AuthFlow::BasicAuth {
+                env_var: "DAV_CLI_BASIC_AUTH".to_string(),
+            }
+        );
+
+        // 4. Lemmy /api/v3/user/login -> BearerToken
+        let dex_lemmy = build_synthetic_dex(
+            b"039",
+            &[
+                "https://lemmy.world/api/v3/user/login",
+                "/api/v3/post/list",
+            ],
+        );
+        let apk_lemmy = build_deflate_zip(&[("classes.dex", &dex_lemmy)], false);
+        let lemmy_bundle = synthesize_from_apk_bytes(
+            "lemmy-cli",
+            "lemmy.apk",
+            &apk_lemmy,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(
+            lemmy_bundle.target.auth,
+            AuthFlow::BearerToken {
+                env_var: "LEMMY_CLI_TOKEN".to_string(),
+                refresh_url: None,
+            }
+        );
     }
 }

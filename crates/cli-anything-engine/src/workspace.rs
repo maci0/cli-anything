@@ -1,15 +1,16 @@
 use crate::safefile::atomic_write_checked;
 use cli_anything_codegen::{GeneratedArtifacts, generate_workspace_artifacts};
-use cli_anything_evidence::{ErrorKind, ToolError, sha256_hex};
+use cli_anything_evidence::{ErrorKind, EvidenceLedger, ToolError, sha256_hex};
 use cli_anything_inspect::desktop::{
-    synthesize_from_asar_bytes, synthesize_from_macos_app_zip_bytes,
+    synthesize_from_asar_bytes, synthesize_from_jvm_archive_bytes, synthesize_from_macos_app_dir,
+    synthesize_from_macos_app_zip_bytes, synthesize_from_tar_gz_bytes,
 };
 use cli_anything_inspect::{
     SynthesisBundle, WebFrontendOptions, classify_input, detect_native_binary_format,
     enforce_policy, synthesize_from_apk_bytes, synthesize_from_dbus_xml,
     synthesize_from_graphql_sdl, synthesize_from_har, synthesize_from_ipa_bytes,
-    synthesize_from_native_binary_bytes, synthesize_from_openapi, synthesize_from_sdef_xml,
-    synthesize_from_web_url,
+    synthesize_from_native_binary_bytes, synthesize_from_openapi, synthesize_from_proto,
+    synthesize_from_sdef_xml, synthesize_from_web_url,
 };
 use cli_anything_ir::{
     AuthFlow, PolicyMode, TargetKind, TargetSpec, WireBody, WireExchange,
@@ -169,6 +170,16 @@ pub fn synthesize_workspace_with_probe_get(
                 "android-apk",
             )
         }
+        "ios-bundle"
+            if input_path.is_dir()
+                && (input_path.join("Contents/Info.plist").exists()
+                    || input_path.join("Contents/MacOS").exists()) =>
+        {
+            (
+                synthesize_from_macos_app_dir(cli_name, input_path, policy)?,
+                "macos-app-dir",
+            )
+        }
         "ios-bundle" => {
             let bytes = fs::read(input_path).map_err(|e| {
                 ToolError::new(
@@ -203,6 +214,30 @@ pub fn synthesize_workspace_with_probe_get(
             (
                 synthesize_from_macos_app_zip_bytes(cli_name, &source_name, &bytes, policy)?,
                 "macos-app-zip",
+            )
+        }
+        "tar-gz-archive" => {
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_tar_gz_bytes(cli_name, &source_name, &bytes, policy)?,
+                "tar-gz-archive",
+            )
+        }
+        "jvm-archive" => {
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_jvm_archive_bytes(cli_name, &source_name, &bytes, policy)?,
+                "jvm-archive",
             )
         }
         "sdef-xml" => {
@@ -245,6 +280,18 @@ pub fn synthesize_workspace_with_probe_get(
                     policy,
                 )?,
                 "graphql-sdl",
+            )
+        }
+        "grpc-proto" => {
+            let raw = fs::read_to_string(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_proto(cli_name, &source_name, &raw, policy)?,
+                "grpc-proto",
             )
         }
         "har-1.2" => {
@@ -649,14 +696,175 @@ fn exchanges_to_har_json(exchanges: &[WireExchange]) -> Result<String, ToolError
     })
 }
 
+/// Redacts secret-like patterns (e.g. AWS documentation example `AKIA[0-9A-Z]{16}` keys,
+/// GitHub tokens, Stripe live keys, JWTs, or PEM private key headers) embedded inside
+/// specification descriptions and evidence metadata so synthesis does not self-trip
+/// `policy_denied` on official API documentation examples.
+pub(crate) fn redact_doc_example_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        // 1. AWS Access Key ID: `AKIA[0-9A-Z]{16}`
+        if i + 20 <= len
+            && &bytes[i..i + 4] == b"AKIA"
+            && bytes[i + 4..i + 20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            out.push_str("<REDACTED:AWS_ACCESS_KEY_EXAMPLE>");
+            i += 20;
+            continue;
+        }
+        // 2. GitHub token: `gh[pousr]_[A-Za-z0-9]{20,}`
+        if i + 24 <= len
+            && bytes[i] == b'g'
+            && bytes[i + 1] == b'h'
+            && matches!(bytes[i + 2], b'p' | b'o' | b'u' | b's' | b'r')
+            && bytes[i + 3] == b'_'
+        {
+            let mut end = i + 4;
+            while end < len && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end - (i + 4) >= 20 {
+                out.push_str("<REDACTED:GITHUB_TOKEN_EXAMPLE>");
+                i = end;
+                continue;
+            }
+        }
+        // 3. Stripe live key: `sk_live_[A-Za-z0-9]{16,}`
+        if i + 24 <= len && &bytes[i..i + 8] == b"sk_live_" {
+            let mut end = i + 8;
+            while end < len && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end - (i + 8) >= 16 {
+                out.push_str("<REDACTED:STRIPE_KEY_EXAMPLE>");
+                i = end;
+                continue;
+            }
+        }
+        // 4. JWT: `eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*`
+        if i + 23 <= len && &bytes[i..i + 3] == b"eyJ" {
+            let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            let mut p1 = i + 3;
+            while p1 < len && is_b64url(bytes[p1]) {
+                p1 += 1;
+            }
+            if p1 - (i + 3) >= 10 && p1 < len && bytes[p1] == b'.' {
+                let mut p2 = p1 + 1;
+                while p2 < len && is_b64url(bytes[p2]) {
+                    p2 += 1;
+                }
+                if p2 - (p1 + 1) >= 8 && p2 < len && bytes[p2] == b'.' {
+                    let mut p3 = p2 + 1;
+                    while p3 < len && is_b64url(bytes[p3]) {
+                        p3 += 1;
+                    }
+                    out.push_str("<REDACTED:JWT_EXAMPLE>");
+                    i = p3;
+                    continue;
+                }
+            }
+        }
+        // 5. PEM private key header: `-----BEGIN [A-Z ]*PRIVATE KEY-----`
+        if i + 27 <= len && &bytes[i..i + 11] == b"-----BEGIN " {
+            let mut p = i + 11;
+            while p < len && (bytes[p].is_ascii_uppercase() || bytes[p] == b' ') {
+                p += 1;
+            }
+            if let Some(rel) = input.get(i..).and_then(|s| s.find("PRIVATE KEY-----")) {
+                let end = i + rel + "PRIVATE KEY-----".len();
+                let middle = &bytes[i + 11..i + rel];
+                if middle
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || *b == b' ')
+                {
+                    out.push_str("<REDACTED:PRIVATE_KEY_PEM_EXAMPLE>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // Advance one UTF-8 character safely.
+        if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_json_strings(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            *s = redact_doc_example_secrets(s);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                redact_json_strings(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_spec_bundle_secrets(bundle: &mut SynthesisBundle) {
+    bundle.target.description = redact_doc_example_secrets(&bundle.target.description);
+    for ep in &mut bundle.target.endpoints {
+        ep.description = redact_doc_example_secrets(&ep.description);
+        for p in &mut ep.params {
+            if let Some(desc) = &mut p.description {
+                *desc = redact_doc_example_secrets(desc);
+            }
+        }
+    }
+    for unk in &mut bundle.target.unknowns {
+        unk.question = redact_doc_example_secrets(&unk.question);
+        unk.suggested_action = redact_doc_example_secrets(&unk.suggested_action);
+    }
+
+    let mut clean_ledger = EvidenceLedger::new();
+    for rec in bundle.ledger.iter() {
+        let mut cloned = rec.clone();
+        cloned.locator = redact_doc_example_secrets(&cloned.locator);
+        cloned.summary = redact_doc_example_secrets(&cloned.summary);
+        for lim in &mut cloned.limitations {
+            *lim = redact_doc_example_secrets(lim);
+        }
+        for unk in &mut cloned.unknowns {
+            unk.question = redact_doc_example_secrets(&unk.question);
+            unk.suggested_action = redact_doc_example_secrets(&unk.suggested_action);
+        }
+        redact_json_strings(&mut cloned.data);
+        clean_ledger.insert(cloned);
+    }
+    bundle.ledger = clean_ledger;
+}
+
 fn persist_workspace_bundle(
-    bundle: SynthesisBundle,
+    mut bundle: SynthesisBundle,
     cli_name: &str,
     out_dir: &Path,
     policy: PolicyMode,
     source_name: String,
     resolved_format: &str,
 ) -> Result<SynthesizeResult, ToolError> {
+    // Redact secret-like doc examples (e.g. AWS `AKIA*` keys) in spec descriptions
+    // and evidence records before serialization; raw wire cassettes remain strictly gated below.
+    sanitize_spec_bundle_secrets(&mut bundle);
+
     // Serialize all artifacts in memory first and verify zero unredacted secrets BEFORE disk I/O.
     let mut cassette_jsonl = String::new();
     let mut total_redactions = 0usize;
@@ -965,4 +1173,74 @@ pub fn workspace_obligations(ws_dir: &Path) -> Result<ObligationsReport, ToolErr
 
 fn is_obligation_satisfied(status: &str) -> bool {
     status.eq_ignore_ascii_case("satisfied") || status.eq_ignore_ascii_case("waived")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aws_doc_example_access_key_redacted_during_workspace_synthesis() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cli_anything_aws_doc_redact_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create tmp dir");
+
+        let spec_path = tmp.join("aws_sts.json");
+        let ws_dir = tmp.join("ws");
+        let example_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let aws_spec = format!(
+            r#"{{
+            "openapi": "3.0.0",
+            "info": {{
+                "title": "AWS Security Token Service",
+                "description": "Example key ID: {example_key}"
+            }},
+            "servers": [{{ "url": "https://sts.amazonaws.com" }}],
+            "components": {{
+                "securitySchemes": {{
+                    "hmac": {{
+                        "type": "apiKey",
+                        "name": "Authorization",
+                        "in": "header",
+                        "x-amazon-apigateway-authtype": "awsSigv4"
+                    }}
+                }}
+            }},
+            "paths": {{
+                "/": {{
+                    "post": {{
+                        "summary": "AssumeRole using example {example_key}",
+                        "parameters": [
+                            {{
+                                "name": "RoleArn",
+                                "in": "query",
+                                "description": "Docs example credential {example_key}",
+                                "schema": {{ "type": "string" }}
+                            }}
+                        ]
+                    }}
+                }}
+            }}
+        }}"#
+        );
+        fs::write(&spec_path, aws_spec).expect("write aws spec");
+
+        let res = synthesize_workspace(&spec_path, "aws-sts", &ws_dir, PolicyMode::CleanRoom)
+            .expect("AWS spec with doc-example AKIA key must synthesize without policy_denied");
+        assert_eq!(res.endpoints, 1);
+
+        let ledger_text =
+            fs::read_to_string(ws_dir.join("evidence/ledger.jsonl")).expect("read ledger");
+        assert!(!ledger_text.contains(&example_key));
+        assert!(ledger_text.contains("<REDACTED:AWS_ACCESS_KEY_EXAMPLE>"));
+
+        let ir_text =
+            fs::read_to_string(ws_dir.join("specs/target-ir.json")).expect("read target-ir");
+        assert!(!ir_text.contains(&example_key));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

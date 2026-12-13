@@ -10,12 +10,14 @@ use cli_anything_ir::clispec::{Cardinality, Effects, FieldItems, FieldType, Outp
 use cli_anything_ir::{
     AuthFlow, EndpointSpec, ParamLocation, ParamSpec, PolicyMode, TargetKind, TargetSpec,
 };
-use flate2::read::DeflateDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::path::Path;
 use std::sync::OnceLock;
 
 /// Report from static inspection of an Electron `.asar` archive (`AuthorizedDeep`).
@@ -26,7 +28,8 @@ pub struct AsarReport {
     pub api_routes: Vec<String>,
 }
 
-/// Summary of static inspection of a macOS `.app.zip` release archive (`AuthorizedDeep`).
+/// Summary of static inspection of a macOS `.app.zip`, unpacked `.app` directory,
+/// `.tar.gz`/`.tgz` release archive, or generic `.zip` archive (`AuthorizedDeep`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacosAppReport {
     pub app_name: Option<String>,
@@ -40,6 +43,8 @@ pub struct MacosAppReport {
     pub ipc_channels: Vec<String>,
     pub api_routes: Vec<String>,
     pub entries_count: usize,
+    #[serde(default)]
+    pub auth_detected: AuthFlow,
 }
 
 /// Report from inspecting a persisted desktop project/data file (SQLite 3, JSON, TOML, XML/Plist).
@@ -50,26 +55,38 @@ pub struct PersistedFormatReport {
     pub suggested_commands: Vec<String>,
 }
 
-/// Report from static inspection of a native binary (ELF, PE, or Mach-O) (`AuthorizedDeep`).
+/// Report from static inspection of a native binary (ELF, PE, Mach-O) or JVM `.jar`/`.war` (`AuthorizedDeep`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeBinaryReport {
     pub format: String,
     pub origins: Vec<String>,
     pub endpoints: Vec<String>,
+    #[serde(default)]
+    pub auth_detected: AuthFlow,
 }
 
 /// Maximum size of a single ASAR file entry scanned for IPC/API strings (8 MiB).
 const MAX_ASAR_SCANNED_FILE_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum decompressed size for regular plist/sdef/text entries inside a macOS `.app.zip` (16 MiB).
+/// Maximum decompressed size for regular plist/sdef/text entries inside an archive (16 MiB).
 const MAX_MACOS_ZIP_TEXT_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum decompressed size for an embedded `app.asar` inside a macOS `.app.zip` (256 MiB).
+/// Maximum decompressed size for an embedded `app.asar` inside an archive (256 MiB).
 const MAX_MACOS_ZIP_ASAR_BYTES: usize = 256 * 1024 * 1024;
-/// Maximum decompressed size for a top-level Mach-O executable inside a macOS `.app.zip` (64 MiB).
-const MAX_MACOS_ZIP_BINARY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum decompressed size for an embedded native executable inside a `.zip`/`.tar.gz` (128 MiB).
+const MAX_MACOS_ZIP_BINARY_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum byte slice scanned in a native ELF/PE/Mach-O binary (512 MiB).
 const MAX_NATIVE_BINARY_SCAN_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of endpoints returned from a single native binary inspection.
 const MAX_NATIVE_BINARY_ENDPOINTS: usize = 256;
+/// Maximum total decompressed bytes streamed from a `.tar.gz`/`.tgz` archive (512 MiB).
+const MAX_TAR_STREAM_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum number of `.class` files scanned in a single JVM `.jar`/`.war` archive.
+const MAX_JVM_CLASS_FILES: usize = 4096;
+/// Maximum size of a single `.class` file scanned in a JVM `.jar`/`.war` (4 MiB).
+const MAX_JVM_CLASS_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum total decompressed bytes scanned from PyInstaller CArchive entries (32 MiB).
+const MAX_PYINSTALLER_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of embedded native binaries scanned inside a generic `.zip`/`.tar.gz`.
+const MAX_ARCHIVE_NATIVE_BINARIES: usize = 8;
 
 /// Inspects an Electron `.asar` binary archive under `AuthorizedDeep` policy.
 ///
@@ -646,12 +663,21 @@ fn push_desktop_http_endpoint(
     });
 }
 
-/// Inspects a real macOS `.app.zip` release archive under `AuthorizedDeep` policy.
+/// Extracted components of a macOS `.app` bundle (from `.app.zip`, `.tar.gz`, or unpacked directory).
+struct MacosBundleParts<'a> {
+    info_plist: Option<(String, Cow<'a, [u8]>)>,
+    sdef_entries: Vec<(String, Cow<'a, [u8]>)>,
+    asar_entry: Option<(String, Cow<'a, [u8]>)>,
+    macho_entries: Vec<(usize, String, Cow<'a, [u8]>)>,
+    entries_count: usize,
+}
+
+/// Inspects a macOS `.app.zip` or generic `.zip` release archive under `AuthorizedDeep` policy.
 ///
-/// Parses the top-level `*.app/Contents/Info.plist` (XML plist or binary `bplist00`),
-/// optional `*.app/Contents/Resources/*.sdef` AppleScript scripting dictionaries, optional
-/// `*.app/Contents/Resources/app.asar` Electron archives, and (when neither `.sdef` nor `app.asar`
-/// is present) top-level `*.app/Contents/MacOS/*` Mach-O executables for embedded web API routes.
+/// When the archive contains a macOS `.app` bundle (`*.app/Contents/Info.plist`, `.sdef`, or
+/// `app.asar`), inspects bundle metadata, `.sdef` dictionaries, Electron `app.asar`, and top-level
+/// Mach-O executables. Otherwise falls back to scanning JVM `.jar`/`.war` bytecode or embedded
+/// ELF/PE/Mach-O/`app.asar`/`.jar` payloads inside the archive.
 pub fn inspect_macos_app_zip_bytes(
     source_name: &str,
     bytes: &[u8],
@@ -659,60 +685,394 @@ pub fn inspect_macos_app_zip_bytes(
 ) -> Result<MacosAppReport, ToolError> {
     enforce_macos_app_zip_policy(policy)?;
 
-    let entries = parse_macos_zip_entries(source_name, bytes)?;
-    let entries_count = entries.len();
+    let dir = parse_zip_directory(source_name, bytes)?;
+    if let Some(parts) = collect_macos_bundle_parts_from_zip(bytes, &dir) {
+        return inspect_macos_bundle_parts(source_name, &parts, policy);
+    }
 
-    let mut best_info_plist: Option<(usize, &MacosZipEntry<'_>)> = None;
-    let mut sdef_entries: Vec<&MacosZipEntry<'_>> = Vec::new();
-    let mut asar_entry: Option<&MacosZipEntry<'_>> = None;
-    let mut macho_entries: Vec<(usize, &MacosZipEntry<'_>)> = Vec::new();
+    // Fallback 1: direct JVM `.jar` / `.war` archive.
+    if is_jvm_zip_directory(&dir) {
+        let jvm = inspect_jvm_zip_directory(source_name, bytes, &dir, policy)?;
+        return Ok(native_report_to_macos_app_report(
+            source_name,
+            &jvm,
+            dir.len(),
+        ));
+    }
 
-    for entry in &entries {
-        let norm = normalize_zip_entry_name(&entry.name);
+    // Fallback 2: generic `.zip` containing embedded `app.asar`, `.jar`/`.war`, or ELF/PE/Mach-O binaries.
+    inspect_generic_zip_directory(source_name, bytes, &dir, policy)
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from a macOS `.app.zip` or generic `.zip` release archive under `AuthorizedDeep` policy.
+pub fn synthesize_from_macos_app_zip_bytes(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    enforce_macos_app_zip_policy(policy)?;
+
+    let dir = parse_zip_directory(source_name, bytes)?;
+    if let Some(parts) = collect_macos_bundle_parts_from_zip(bytes, &dir) {
+        return synthesize_from_macos_bundle_parts(cli_name, source_name, &parts, policy);
+    }
+
+    // Fallback 1: direct JVM `.jar` / `.war` archive.
+    if is_jvm_zip_directory(&dir) {
+        let jvm = inspect_jvm_zip_directory(source_name, bytes, &dir, policy)?;
+        return synthesize_from_native_report(cli_name, source_name, &jvm, policy);
+    }
+
+    // Fallback 2: generic `.zip` containing embedded `app.asar`, `.jar`/`.war`, or ELF/PE/Mach-O binaries.
+    synthesize_from_generic_zip_directory(cli_name, source_name, bytes, &dir, policy)
+}
+
+/// Inspects an unpacked macOS `.app` directory on disk (containing `Contents/Info.plist` or
+/// `Contents/MacOS/`) under `AuthorizedDeep` policy.
+pub fn inspect_macos_app_dir(path: &Path, policy: PolicyMode) -> Result<MacosAppReport, ToolError> {
+    enforce_macos_app_zip_policy(policy)?;
+    let source_name = path.to_string_lossy().into_owned();
+    let parts = collect_macos_bundle_parts_from_dir(path)?;
+    inspect_macos_bundle_parts(&source_name, &parts, policy)
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from an unpacked macOS `.app` directory on disk under `AuthorizedDeep` policy.
+pub fn synthesize_from_macos_app_dir(
+    cli_name: &str,
+    path: &Path,
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    enforce_macos_app_zip_policy(policy)?;
+    let source_name = path.to_string_lossy().into_owned();
+    let parts = collect_macos_bundle_parts_from_dir(path)?;
+    synthesize_from_macos_bundle_parts(cli_name, &source_name, &parts, policy)
+}
+
+/// Inspects a `.tar.gz` / `.tgz` release archive under `AuthorizedDeep` policy using a pure-Rust
+/// bounded streaming POSIX ustar/PAX tar reader.
+///
+/// Supports embedded macOS `.app/` bundles, Electron `app.asar` archives, JVM `.jar`/`.war`
+/// archives, and native ELF/PE/Mach-O executables.
+pub fn inspect_tar_gz_bytes(
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<MacosAppReport, ToolError> {
+    enforce_macos_app_zip_policy(policy)?;
+    let scanned = scan_tar_gz_archive(source_name, bytes, policy)?;
+    match scanned {
+        TarScanResult::MacosBundle(parts) => inspect_macos_bundle_parts(source_name, &parts, policy),
+        TarScanResult::Generic {
+            report,
+            asar_report,
+            native_report,
+        } => {
+            let _ = (asar_report, native_report);
+            Ok(*report)
+        }
+    }
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from a `.tar.gz` / `.tgz` release archive under `AuthorizedDeep` policy.
+pub fn synthesize_from_tar_gz_bytes(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    enforce_macos_app_zip_policy(policy)?;
+    let scanned = scan_tar_gz_archive(source_name, bytes, policy)?;
+    match scanned {
+        TarScanResult::MacosBundle(parts) => {
+            synthesize_from_macos_bundle_parts(cli_name, source_name, &parts, policy)
+        }
+        TarScanResult::Generic {
+            report: _,
+            asar_report,
+            native_report,
+        } => {
+            if let Some(ref asar) = asar_report
+                && !asar.ipc_channels.is_empty()
+            {
+                return synthesize_from_asar_report(cli_name, source_name, asar, policy);
+            }
+            if let Some(ref native) = native_report
+                && !native.endpoints.is_empty()
+            {
+                return synthesize_from_native_report(cli_name, source_name, native, policy);
+            }
+            if let Some(ref asar) = asar_report {
+                return synthesize_from_asar_report(cli_name, source_name, asar, policy);
+            }
+            Err(ToolError::new(
+                ErrorKind::Usage,
+                format!(
+                    "no macOS .app bundle, Electron app.asar, JVM .jar, or native binary REST routes discovered in '{source_name}'"
+                ),
+            )
+            .with_hint(
+                "Verify the .tar.gz/.tgz archive contains a native executable, .app bundle, app.asar, or .jar with HTTP/IPC routes",
+            ))
+        }
+    }
+}
+
+/// Inspects a JVM `.jar` or `.war` archive under `AuthorizedDeep` policy by parsing
+/// `META-INF/MANIFEST.MF` and `CONSTANT_Utf8` (`tag == 1`) constant-pool entries from `.class` files.
+pub fn inspect_jvm_archive_bytes(
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<NativeBinaryReport, ToolError> {
+    if policy == PolicyMode::CleanRoom {
+        return Err(ToolError::new(
+            ErrorKind::PolicyDenied,
+            "inspecting 'jvm-archive' artifacts is refused in clean-room mode",
+        )
+        .with_hint(
+            "Only inspect JVM archives you own or are authorized to examine; pass --policy authorized-deep",
+        ));
+    }
+    let dir = parse_zip_directory(source_name, bytes)?;
+    if !is_jvm_zip_directory(&dir) {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' is not a recognized JVM .jar/.war archive (missing META-INF/MANIFEST.MF and .class entries)"),
+        ));
+    }
+    inspect_jvm_zip_directory(source_name, bytes, &dir, policy)
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from a JVM `.jar` or `.war` archive under `AuthorizedDeep` policy.
+pub fn synthesize_from_jvm_archive_bytes(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let report = inspect_jvm_archive_bytes(source_name, bytes, policy)?;
+    synthesize_from_native_report(cli_name, source_name, &report, policy)
+}
+
+fn collect_macos_bundle_parts_from_zip<'a>(
+    bytes: &'a [u8],
+    dir: &[ZipEntryMeta],
+) -> Option<MacosBundleParts<'a>> {
+    let mut best_info_plist: Option<(usize, &ZipEntryMeta)> = None;
+    let mut sdef_metas: Vec<&ZipEntryMeta> = Vec::new();
+    let mut asar_meta: Option<&ZipEntryMeta> = None;
+    let mut macho_metas: Vec<(usize, &ZipEntryMeta)> = Vec::new();
+
+    for meta in dir {
+        let norm = normalize_zip_entry_name(&meta.name);
         if is_ignored_macos_zip_path(&norm) {
             continue;
         }
         let lower = norm.to_ascii_lowercase();
-        if lower.ends_with(".app/contents/info.plist")
-            && !is_nested_macos_subbundle(&lower)
-        {
+        if lower.ends_with(".app/contents/info.plist") && !is_nested_macos_subbundle(&lower) {
             let depth = norm.matches('/').count();
             if best_info_plist.is_none_or(|(d, _)| depth < d) {
-                best_info_plist = Some((depth, entry));
+                best_info_plist = Some((depth, meta));
             }
         } else if lower.ends_with(".sdef") && lower.contains(".app/contents/resources/") {
-            sdef_entries.push(entry);
+            sdef_metas.push(meta);
         } else if lower.ends_with(".app/contents/resources/app.asar")
             && !is_nested_macos_subbundle(&lower)
-            && asar_entry.is_none()
+            && asar_meta.is_none()
         {
-            asar_entry = Some(entry);
+            asar_meta = Some(meta);
         } else if is_top_level_macos_executable_path(&norm, &lower) {
             let depth = norm.matches('/').count();
-            macho_entries.push((depth, entry));
+            macho_metas.push((depth, meta));
         }
     }
 
-    if best_info_plist.is_none() && sdef_entries.is_empty() && asar_entry.is_none() {
+    if best_info_plist.is_none() && sdef_metas.is_empty() && asar_meta.is_none() {
+        return None;
+    }
+
+    let info_plist = best_info_plist.and_then(|(_, m)| {
+        extract_zip_entry(bytes, m, MAX_MACOS_ZIP_TEXT_BYTES).map(|d| (m.name.clone(), d))
+    });
+
+    sdef_metas.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut sdef_entries = Vec::new();
+    for m in sdef_metas {
+        if let Some(d) = extract_zip_entry(bytes, m, MAX_MACOS_ZIP_TEXT_BYTES) {
+            sdef_entries.push((m.name.clone(), d));
+        }
+    }
+
+    let asar_entry = asar_meta.and_then(|m| {
+        extract_zip_entry(bytes, m, MAX_MACOS_ZIP_ASAR_BYTES).map(|d| (m.name.clone(), d))
+    });
+
+    macho_metas.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    let mut macho_entries = Vec::new();
+    if sdef_entries.is_empty() && asar_entry.is_none() {
+        for (depth, m) in macho_metas.into_iter().take(4) {
+            if let Some(d) = extract_zip_entry(bytes, m, MAX_MACOS_ZIP_BINARY_BYTES) {
+                macho_entries.push((depth, m.name.clone(), d));
+            }
+        }
+    }
+
+    Some(MacosBundleParts {
+        info_plist,
+        sdef_entries,
+        asar_entry,
+        macho_entries,
+        entries_count: dir.len(),
+    })
+}
+
+fn collect_macos_bundle_parts_from_dir(path: &Path) -> Result<MacosBundleParts<'static>, ToolError> {
+    if !path.is_dir() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{}' is not a directory", path.display()),
+        ));
+    }
+
+    let contents_dir = path.join("Contents");
+    let plist_path = contents_dir.join("Info.plist");
+    let macos_dir = contents_dir.join("MacOS");
+    let resources_dir = contents_dir.join("Resources");
+
+    if !plist_path.is_file() && !macos_dir.is_dir() {
         return Err(ToolError::new(
             ErrorKind::Usage,
             format!(
-                "'{source_name}' does not contain a recognized macOS .app bundle (missing *.app/Contents/Info.plist, .sdef, or app.asar)"
+                "'{}' is not a recognized unpacked macOS .app directory (missing Contents/Info.plist and Contents/MacOS/)",
+                path.display()
             ),
         )
-        .with_hint("Provide a macOS .app.zip release archive containing <App>.app/Contents/Info.plist"));
+        .with_hint("Provide a macOS .app directory containing Contents/Info.plist or Contents/MacOS/"));
     }
 
+    let bundle_dir_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("App.app");
+
+    let mut entries_count = 0usize;
+
+    let info_plist = if plist_path.is_file() {
+        entries_count += 1;
+        read_bounded_file(&plist_path, MAX_MACOS_ZIP_TEXT_BYTES)
+            .map(|d| (format!("{bundle_dir_name}/Contents/Info.plist"), Cow::Owned(d)))
+    } else {
+        None
+    };
+
+    let mut sdef_entries = Vec::new();
+    let mut asar_entry = None;
+    if resources_dir.is_dir()
+        && let Ok(rd) = std::fs::read_dir(&resources_dir)
+    {
+        let mut res_paths: Vec<std::path::PathBuf> =
+            rd.filter_map(Result::ok).map(|e| e.path()).collect();
+        res_paths.sort();
+        for p in res_paths {
+            if !p.is_file() {
+                continue;
+            }
+            entries_count += 1;
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            if lower.ends_with(".sdef") {
+                if let Some(d) = read_bounded_file(&p, MAX_MACOS_ZIP_TEXT_BYTES) {
+                    sdef_entries.push((
+                        format!("{bundle_dir_name}/Contents/Resources/{fname}"),
+                        Cow::Owned(d),
+                    ));
+                }
+            } else if lower == "app.asar"
+                && asar_entry.is_none()
+                && let Some(d) = read_bounded_file(&p, MAX_MACOS_ZIP_ASAR_BYTES)
+            {
+                asar_entry = Some((
+                    format!("{bundle_dir_name}/Contents/Resources/{fname}"),
+                    Cow::Owned(d),
+                ));
+            }
+        }
+    }
+
+    let mut macho_entries = Vec::new();
+    if macos_dir.is_dir()
+        && let Ok(rd) = std::fs::read_dir(&macos_dir)
+    {
+        let mut bin_paths: Vec<std::path::PathBuf> =
+            rd.filter_map(Result::ok).map(|e| e.path()).collect();
+        bin_paths.sort();
+        for p in bin_paths {
+            if !p.is_file() {
+                continue;
+            }
+            entries_count += 1;
+            if !sdef_entries.is_empty() || asar_entry.is_some() || macho_entries.len() >= 4 {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(d) = read_bounded_file(&p, MAX_MACOS_ZIP_BINARY_BYTES) {
+                macho_entries.push((
+                    3usize,
+                    format!("{bundle_dir_name}/Contents/MacOS/{fname}"),
+                    Cow::Owned(d),
+                ));
+            }
+        }
+    }
+
+    Ok(MacosBundleParts {
+        info_plist,
+        sdef_entries,
+        asar_entry,
+        macho_entries,
+        entries_count,
+    })
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    f.by_ref().take(limit).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn inspect_macos_bundle_parts(
+    source_name: &str,
+    parts: &MacosBundleParts<'_>,
+    policy: PolicyMode,
+) -> Result<MacosAppReport, ToolError> {
     let mut app_name: Option<String> = None;
     let mut bundle_id: Option<String> = None;
     let mut version: Option<String> = None;
     let mut executable: Option<String> = None;
     let mut url_schemes = BTreeSet::new();
     let mut api_routes = BTreeSet::new();
+    let mut auth_detected = AuthFlow::None;
 
-    if let Some((_, info_entry)) = best_info_plist {
-        // Derive fallback app_name from `<App>.app/Contents/Info.plist`
-        let norm = normalize_zip_entry_name(&info_entry.name);
+    if let Some((info_name, payload)) = &parts.info_plist {
+        let norm = normalize_zip_entry_name(info_name);
         for seg in norm.split('/') {
             if let Some(stem) = seg.strip_suffix(".app")
                 && !stem.is_empty()
@@ -722,10 +1082,21 @@ pub fn inspect_macos_app_zip_bytes(
             }
         }
 
-        if let Some(payload) = info_entry.data.as_deref() {
-            if payload.starts_with(b"bplist00") {
-                let parsed_dict = extract_bplist00_dict_macos_metadata(
-                    payload,
+        if payload.starts_with(b"bplist00") {
+            let parsed_dict = extract_bplist00_dict_macos_metadata(
+                payload,
+                &mut app_name,
+                &mut bundle_id,
+                &mut version,
+                &mut executable,
+                &mut url_schemes,
+                &mut api_routes,
+            );
+            if !parsed_dict
+                && let Ok(strings) = crate::mobile::parse_bplist00_strings(payload)
+            {
+                extract_bplist_macos_metadata(
+                    &strings,
                     &mut app_name,
                     &mut bundle_id,
                     &mut version,
@@ -733,71 +1104,53 @@ pub fn inspect_macos_app_zip_bytes(
                     &mut url_schemes,
                     &mut api_routes,
                 );
-                if !parsed_dict
-                    && let Ok(strings) = crate::mobile::parse_bplist00_strings(payload)
-                {
-                    extract_bplist_macos_metadata(
-                        &strings,
-                        &mut app_name,
-                        &mut bundle_id,
-                        &mut version,
-                        &mut executable,
-                        &mut url_schemes,
-                        &mut api_routes,
-                    );
-                }
-            } else if let Ok(xml) = std::str::from_utf8(payload) {
-                if let Some(v) = extract_xml_plist_string(xml, "CFBundleDisplayName")
-                    .or_else(|| extract_xml_plist_string(xml, "CFBundleName"))
-                {
-                    app_name = Some(v);
-                }
-                bundle_id = extract_xml_plist_string(xml, "CFBundleIdentifier");
-                version = extract_xml_plist_string(xml, "CFBundleShortVersionString")
-                    .or_else(|| extract_xml_plist_string(xml, "CFBundleVersion"));
-                executable = extract_xml_plist_string(xml, "CFBundleExecutable");
-                for scheme in extract_xml_plist_string_array(xml, "CFBundleURLSchemes") {
-                    url_schemes.insert(scheme);
-                }
-                if let Some(re) = http_url_regex() {
-                    for m in re.find_iter(xml) {
-                        let candidate = m.as_str();
-                        if let Ok(u) = url::Url::parse(candidate)
-                            && let Some(host) = u.host_str()
-                            && is_valid_http_host(host)
-                            && !is_ignored_desktop_host(host)
-                            && !u.path().to_ascii_lowercase().ends_with(".dtd")
-                        {
-                            api_routes.insert(candidate.to_string());
-                        }
+            }
+        } else if let Ok(xml) = std::str::from_utf8(payload) {
+            if let Some(v) = extract_xml_plist_string(xml, "CFBundleDisplayName")
+                .or_else(|| extract_xml_plist_string(xml, "CFBundleName"))
+            {
+                app_name = Some(v);
+            }
+            bundle_id = extract_xml_plist_string(xml, "CFBundleIdentifier");
+            version = extract_xml_plist_string(xml, "CFBundleShortVersionString")
+                .or_else(|| extract_xml_plist_string(xml, "CFBundleVersion"));
+            executable = extract_xml_plist_string(xml, "CFBundleExecutable");
+            for scheme in extract_xml_plist_string_array(xml, "CFBundleURLSchemes") {
+                url_schemes.insert(scheme);
+            }
+            if let Some(re) = http_url_regex() {
+                for m in re.find_iter(xml) {
+                    let candidate = m.as_str();
+                    if let Ok(u) = url::Url::parse(candidate)
+                        && let Some(host) = u.host_str()
+                        && is_valid_http_host(host)
+                        && !is_ignored_desktop_host(host)
+                        && !u.path().to_ascii_lowercase().ends_with(".dtd")
+                    {
+                        api_routes.insert(candidate.to_string());
                     }
                 }
             }
         }
     }
 
-    sdef_entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut sdef_files = Vec::new();
     let mut sdef_commands = BTreeSet::new();
-    for entry in &sdef_entries {
-        sdef_files.push(normalize_zip_entry_name(&entry.name));
-        if let Some(payload) = entry.data.as_deref() {
-            let xml = String::from_utf8_lossy(payload);
-            if let Ok(bundle) = synthesize_from_sdef_xml("preview", &entry.name, &xml, policy) {
-                for ep in bundle.target.endpoints {
-                    sdef_commands.insert(ep.command_path);
-                }
+    for (name, payload) in &parts.sdef_entries {
+        sdef_files.push(normalize_zip_entry_name(name));
+        let xml = String::from_utf8_lossy(payload);
+        if let Ok(bundle) = synthesize_from_sdef_xml("preview", name, &xml, policy) {
+            for ep in bundle.target.endpoints {
+                sdef_commands.insert(ep.command_path);
             }
         }
     }
 
     let mut has_electron_asar = false;
     let mut ipc_channels = BTreeSet::new();
-    if let Some(asar) = asar_entry
-        && let Some(payload) = asar.data.as_deref()
-    {
+    if let Some((asar_name, payload)) = &parts.asar_entry {
         has_electron_asar = true;
-        if let Ok(report) = inspect_electron_asar_bytes(&asar.name, payload, policy) {
+        if let Ok(report) = inspect_electron_asar_bytes(asar_name, payload, policy) {
             for ch in report.ipc_channels {
                 ipc_channels.insert(ch);
             }
@@ -809,25 +1162,26 @@ pub fn inspect_macos_app_zip_bytes(
 
     // For native macOS apps without `.sdef` or `app.asar`, scan the top-level Mach-O executable
     // under `*.app/Contents/MacOS/*` for embedded REST/HTTP API routes and origins.
-    if sdef_files.is_empty() && !has_electron_asar && !macho_entries.is_empty() {
-        macho_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    if sdef_files.is_empty() && !has_electron_asar && !parts.macho_entries.is_empty() {
         let selected = executable
             .as_deref()
             .and_then(|exe_name| {
-                macho_entries.iter().find(|(_, e)| {
-                    normalize_zip_entry_name(&e.name)
+                parts.macho_entries.iter().find(|(_, name, _)| {
+                    normalize_zip_entry_name(name)
                         .rsplit('/')
                         .next()
                         .is_some_and(|base| base == exe_name)
                 })
             })
-            .or_else(|| macho_entries.first());
+            .or_else(|| parts.macho_entries.first());
 
-        if let Some((_, bin_entry)) = selected
-            && let Some(payload) = bin_entry.data.as_deref()
-            && detect_native_binary_format(payload) == Some("macho")
-            && let Ok(native_report) = inspect_native_binary_bytes(&bin_entry.name, payload, policy)
+        if let Some((_, bin_name, payload)) = selected
+            && detect_native_binary_format(payload).is_some()
+            && let Ok(native_report) = inspect_native_binary_bytes(bin_name, payload, policy)
         {
+            if auth_detected == AuthFlow::None {
+                auth_detected = native_report.auth_detected;
+            }
             for origin in native_report.origins {
                 api_routes.insert(origin);
             }
@@ -837,6 +1191,7 @@ pub fn inspect_macos_app_zip_bytes(
         }
     }
 
+    let _ = source_name;
     Ok(MacosAppReport {
         app_name,
         bundle_id,
@@ -848,27 +1203,18 @@ pub fn inspect_macos_app_zip_bytes(
         has_electron_asar,
         ipc_channels: ipc_channels.into_iter().collect(),
         api_routes: api_routes.into_iter().collect(),
-        entries_count,
+        entries_count: parts.entries_count,
+        auth_detected,
     })
 }
 
-/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
-/// from a macOS `.app.zip` release archive under `AuthorizedDeep` policy.
-///
-/// Synthesizes commands from embedded `.sdef` AppleScript dictionaries, embedded Electron
-/// `app.asar` IPC channels, registered `CFBundleURLSchemes`, and standard macOS bundle
-/// lifecycle/preferences operations (`app launch`, `app status`, `app quit`, `defaults read`)
-/// when neither `.sdef` nor `app.asar` commands are present.
-pub fn synthesize_from_macos_app_zip_bytes(
+fn synthesize_from_macos_bundle_parts(
     cli_name: &str,
     source_name: &str,
-    bytes: &[u8],
+    parts: &MacosBundleParts<'_>,
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
-    enforce_macos_app_zip_policy(policy)?;
-
-    let report = inspect_macos_app_zip_bytes(source_name, bytes, policy)?;
-    let entries = parse_macos_zip_entries(source_name, bytes)?;
+    let report = inspect_macos_bundle_parts(source_name, parts, policy)?;
 
     let mut ledger = EvidenceLedger::new();
     let mut endpoints = Vec::new();
@@ -889,41 +1235,27 @@ pub fn synthesize_from_macos_app_zip_bytes(
         .unwrap_or_else(|| "0.1.0".to_string());
 
     // 1. Synthesize endpoints from any embedded `.sdef` AppleScript dictionaries.
-    let mut sdef_entries: Vec<&MacosZipEntry<'_>> = entries
-        .iter()
-        .filter(|e| {
-            let norm = normalize_zip_entry_name(&e.name);
-            let lower = norm.to_ascii_lowercase();
-            !is_ignored_macos_zip_path(&norm)
-                && lower.ends_with(".sdef")
-                && lower.contains(".app/contents/resources/")
-        })
-        .collect();
-    sdef_entries.sort_by(|a, b| a.name.cmp(&b.name));
-
-    for entry in sdef_entries {
-        if let Some(payload) = entry.data.as_deref() {
-            let xml = String::from_utf8_lossy(payload);
-            let sdef_source = format!("{source_name}!{}", normalize_zip_entry_name(&entry.name));
-            if let Ok(sub) = synthesize_from_sdef_xml(cli_name, &sdef_source, &xml, policy) {
-                for mut ep in sub.target.endpoints {
-                    let unique_cmd =
-                        ensure_unique_command_path(&ep.command_path, "sdef", &mut seen_commands);
-                    ep.command_path = unique_cmd;
-                    let ev_id = ledger.insert(EvidenceRecord::new(
-                        SourceKind::DesktopIpc,
-                        format!("{sdef_source}#{}", ep.command_path),
-                        format!("macOS .sdef command '{}'", ep.command_path),
-                        Confidence::Verified,
-                        serde_json::json!({
-                            "transport": "sdef",
-                            "bundle_id": bundle_id_str,
-                            "command_path": ep.command_path,
-                        }),
-                    ));
-                    ep.evidence_ids = vec![ev_id];
-                    endpoints.push(ep);
-                }
+    for (name, payload) in &parts.sdef_entries {
+        let xml = String::from_utf8_lossy(payload);
+        let sdef_source = format!("{source_name}!{}", normalize_zip_entry_name(name));
+        if let Ok(sub) = synthesize_from_sdef_xml(cli_name, &sdef_source, &xml, policy) {
+            for mut ep in sub.target.endpoints {
+                let unique_cmd =
+                    ensure_unique_command_path(&ep.command_path, "sdef", &mut seen_commands);
+                ep.command_path = unique_cmd;
+                let ev_id = ledger.insert(EvidenceRecord::new(
+                    SourceKind::DesktopIpc,
+                    format!("{sdef_source}#{}", ep.command_path),
+                    format!("macOS .sdef command '{}'", ep.command_path),
+                    Confidence::Verified,
+                    serde_json::json!({
+                        "transport": "sdef",
+                        "bundle_id": bundle_id_str,
+                        "command_path": ep.command_path,
+                    }),
+                ));
+                ep.evidence_ids = vec![ev_id];
+                endpoints.push(ep);
             }
         }
     }
@@ -1107,6 +1439,8 @@ pub fn synthesize_from_macos_app_zip_bytes(
         });
     }
 
+    let auth = rebind_auth_flow_env_var(&report.auth_detected, cli_name);
+
     Ok(SynthesisBundle {
         target: TargetSpec {
             schema_version: 1,
@@ -1119,12 +1453,947 @@ pub fn synthesize_from_macos_app_zip_bytes(
             policy,
             base_url: format!("macos-app://{bundle_id_str}"),
             extra_origins,
-            auth: AuthFlow::None,
+            auth,
             endpoints,
             unknowns,
         },
         scrubbed_exchanges: Vec::new(),
         ledger,
+    })
+}
+
+fn native_report_to_macos_app_report(
+    source_name: &str,
+    native: &NativeBinaryReport,
+    entries_count: usize,
+) -> MacosAppReport {
+    let stem = source_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(source_name)
+        .split('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut api_routes = BTreeSet::new();
+    for o in &native.origins {
+        api_routes.insert(o.clone());
+    }
+    for ep in &native.endpoints {
+        api_routes.insert(ep.clone());
+    }
+    MacosAppReport {
+        app_name: stem,
+        bundle_id: None,
+        version: None,
+        executable: Some(native.format.clone()),
+        url_schemes: Vec::new(),
+        sdef_files: Vec::new(),
+        sdef_commands: Vec::new(),
+        has_electron_asar: false,
+        ipc_channels: Vec::new(),
+        api_routes: api_routes.into_iter().collect(),
+        entries_count,
+        auth_detected: native.auth_detected.clone(),
+    }
+}
+
+fn is_candidate_archive_binary_path(norm: &str) -> Option<u8> {
+    if norm.is_empty() || norm.ends_with('/') || is_ignored_macos_zip_path(norm) {
+        return None;
+    }
+    let fname = norm.rsplit('/').next().unwrap_or(norm);
+    if fname.is_empty() || fname.starts_with('.') {
+        return None;
+    }
+    let lower = fname.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "license"
+            | "readme"
+            | "changelog"
+            | "notice"
+            | "copying"
+            | "authors"
+            | "makefile"
+            | "dockerfile"
+            | "pkginfo"
+    ) {
+        return None;
+    }
+    if lower.ends_with(".exe") {
+        return Some(0);
+    }
+    if !lower.contains('.') {
+        return Some(0);
+    }
+    if lower.ends_with(".dll")
+        || lower.ends_with(".so")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".bin")
+        || lower.contains(".so.")
+    {
+        return Some(1);
+    }
+    None
+}
+
+fn inspect_generic_zip_directory(
+    source_name: &str,
+    bytes: &[u8],
+    dir: &[ZipEntryMeta],
+    policy: PolicyMode,
+) -> Result<MacosAppReport, ToolError> {
+    let (report, _, _) = scan_generic_zip_directory(source_name, bytes, dir, policy)?;
+    Ok(report)
+}
+
+fn synthesize_from_generic_zip_directory(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    dir: &[ZipEntryMeta],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let (_, asar_report, native_report) =
+        scan_generic_zip_directory(source_name, bytes, dir, policy)?;
+    if let Some(ref asar) = asar_report
+        && !asar.ipc_channels.is_empty()
+    {
+        return synthesize_from_asar_report(cli_name, source_name, asar, policy);
+    }
+    if let Some(ref native) = native_report
+        && !native.endpoints.is_empty()
+    {
+        return synthesize_from_native_report(cli_name, source_name, native, policy);
+    }
+    if let Some(ref asar) = asar_report {
+        return synthesize_from_asar_report(cli_name, source_name, asar, policy);
+    }
+    Err(ToolError::new(
+        ErrorKind::Usage,
+        format!(
+            "'{source_name}' does not contain a macOS .app bundle, Electron app.asar, JVM .jar, or native executable with discoverable REST routes"
+        ),
+    )
+    .with_hint(
+        "Provide a macOS .app.zip, Electron app.asar, JVM .jar/.war, or archive containing an ELF/PE/Mach-O executable",
+    ))
+}
+
+fn scan_generic_zip_directory(
+    source_name: &str,
+    bytes: &[u8],
+    dir: &[ZipEntryMeta],
+    policy: PolicyMode,
+) -> Result<(MacosAppReport, Option<AsarReport>, Option<NativeBinaryReport>), ToolError> {
+    let mut asar_report: Option<AsarReport> = None;
+    let mut origins = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut detected_format: Option<String> = None;
+    let mut detected_executable: Option<String> = None;
+    let mut auth_detected = AuthFlow::None;
+    let mut scanned_any_payload = false;
+
+    // 1. Scan any embedded `app.asar` (e.g. Windows/Linux Electron zip `resources/app.asar`).
+    if let Some(asar_meta) = dir.iter().find(|m| {
+        let lower = normalize_zip_entry_name(&m.name).to_ascii_lowercase();
+        !is_ignored_macos_zip_path(&lower) && (lower == "app.asar" || lower.ends_with("/app.asar"))
+    }) && let Some(payload) = extract_zip_entry(bytes, asar_meta, MAX_MACOS_ZIP_ASAR_BYTES)
+        && let Ok(rep) = inspect_electron_asar_bytes(&asar_meta.name, &payload, policy)
+    {
+        scanned_any_payload = true;
+        detected_executable = Some(normalize_zip_entry_name(&asar_meta.name));
+        asar_report = Some(rep);
+    }
+
+    // 2. Scan embedded `.jar` / `.war` files (up to 4).
+    let mut jar_metas: Vec<&ZipEntryMeta> = dir
+        .iter()
+        .filter(|m| {
+            let lower = normalize_zip_entry_name(&m.name).to_ascii_lowercase();
+            !is_ignored_macos_zip_path(&lower)
+                && (lower.ends_with(".jar") || lower.ends_with(".war"))
+                && m.uncomp_size <= MAX_MACOS_ZIP_BINARY_BYTES as u64
+        })
+        .collect();
+    jar_metas.sort_by_key(|m| (Reverse(m.uncomp_size), m.name.as_str()));
+    for jm in jar_metas.into_iter().take(4) {
+        if let Some(payload) = extract_zip_entry(bytes, jm, MAX_MACOS_ZIP_BINARY_BYTES)
+            && let Ok(jvm) = inspect_jvm_archive_bytes(&jm.name, &payload, policy)
+        {
+            scanned_any_payload = true;
+            if detected_format.is_none() {
+                detected_format = Some(jvm.format);
+                detected_executable = Some(normalize_zip_entry_name(&jm.name));
+            }
+            if auth_detected == AuthFlow::None && jvm.auth_detected != AuthFlow::None {
+                auth_detected = jvm.auth_detected;
+            }
+            origins.extend(jvm.origins);
+            endpoints.extend(jvm.endpoints);
+        }
+    }
+
+    // 3. Scan embedded native executables (ELF / PE / Mach-O), prioritized by `.exe` / extensionless + size.
+    let mut bin_candidates: Vec<(u8, u64, &ZipEntryMeta)> = dir
+        .iter()
+        .filter_map(|m| {
+            let norm = normalize_zip_entry_name(&m.name);
+            let prio = is_candidate_archive_binary_path(&norm)?;
+            if m.uncomp_size < 64 || m.uncomp_size > MAX_MACOS_ZIP_BINARY_BYTES as u64 {
+                return None;
+            }
+            Some((prio, m.uncomp_size, m))
+        })
+        .collect();
+    bin_candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.name.cmp(&b.2.name))
+    });
+
+    let mut binaries_scanned = 0usize;
+    for (_, _, bm) in bin_candidates {
+        if binaries_scanned >= MAX_ARCHIVE_NATIVE_BINARIES {
+            break;
+        }
+        let Some(payload) = extract_zip_entry(bytes, bm, MAX_MACOS_ZIP_BINARY_BYTES) else {
+            continue;
+        };
+        let Some(fmt) = detect_native_binary_format(&payload) else {
+            continue;
+        };
+        binaries_scanned += 1;
+        scanned_any_payload = true;
+        if let Ok(native) = inspect_native_binary_bytes(&bm.name, &payload, policy) {
+            if detected_format.is_none() {
+                detected_format = Some(fmt.to_string());
+                detected_executable = Some(normalize_zip_entry_name(&bm.name));
+            }
+            if auth_detected == AuthFlow::None && native.auth_detected != AuthFlow::None {
+                auth_detected = native.auth_detected;
+            }
+            origins.extend(native.origins);
+            endpoints.extend(native.endpoints);
+        }
+    }
+
+    if !scanned_any_payload {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "'{source_name}' does not contain a recognized macOS .app bundle, Electron app.asar, JVM .jar, or ELF/PE/Mach-O executable"
+            ),
+        )
+        .with_hint(
+            "Provide a macOS .app.zip, Electron app.asar, JVM .jar/.war, or archive containing an ELF/PE/Mach-O executable",
+        ));
+    }
+
+    let native_report = detected_format.map(|format| NativeBinaryReport {
+        format,
+        origins: origins.iter().take(32).cloned().collect(),
+        endpoints: endpoints
+            .iter()
+            .take(MAX_NATIVE_BINARY_ENDPOINTS)
+            .cloned()
+            .collect(),
+        auth_detected: auth_detected.clone(),
+    });
+
+    let mut api_routes = BTreeSet::new();
+    let mut ipc_channels = Vec::new();
+    let has_electron_asar = asar_report.is_some();
+    if let Some(asar) = &asar_report {
+        ipc_channels = asar.ipc_channels.clone();
+        for r in &asar.api_routes {
+            api_routes.insert(r.clone());
+        }
+    }
+    for o in origins.iter().take(32) {
+        api_routes.insert(o.clone());
+    }
+    for ep in endpoints.iter().take(MAX_NATIVE_BINARY_ENDPOINTS) {
+        api_routes.insert(ep.clone());
+    }
+
+    let app_name = source_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(source_name)
+        .split('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let report = MacosAppReport {
+        app_name,
+        bundle_id: None,
+        version: None,
+        executable: detected_executable,
+        url_schemes: Vec::new(),
+        sdef_files: Vec::new(),
+        sdef_commands: Vec::new(),
+        has_electron_asar,
+        ipc_channels,
+        api_routes: api_routes.into_iter().collect(),
+        entries_count: dir.len(),
+        auth_detected,
+    };
+
+    Ok((report, asar_report, native_report))
+}
+
+enum TarScanResult {
+    MacosBundle(MacosBundleParts<'static>),
+    Generic {
+        report: Box<MacosAppReport>,
+        asar_report: Option<AsarReport>,
+        native_report: Option<NativeBinaryReport>,
+    },
+}
+
+fn scan_tar_gz_archive(
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<TarScanResult, ToolError> {
+    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' is not a valid gzip-compressed .tar.gz/.tgz archive"),
+        ));
+    }
+
+    let mut gz = GzDecoder::new(bytes);
+    let mut total_read = 0usize;
+    let mut entries_count = 0usize;
+
+    // Potential macOS .app bundle parts
+    let mut best_info_plist: Option<(usize, String, Vec<u8>)> = None;
+    let mut sdef_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut app_asar_entry: Option<(String, Vec<u8>)> = None;
+    let mut app_macho_entries: Vec<(usize, String, Vec<u8>)> = Vec::new();
+
+    // Generic archive payloads
+    let mut generic_asar: Option<AsarReport> = None;
+    let mut origins = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut detected_format: Option<String> = None;
+    let mut detected_executable: Option<String> = None;
+    let mut auth_detected = AuthFlow::None;
+    let mut scanned_binaries = 0usize;
+    let mut scanned_jars = 0usize;
+    let mut scanned_any_generic = false;
+
+    // PAX & GNU LongName state
+    let mut pax_global_path: Option<String> = None;
+    let mut pax_next_path: Option<String> = None;
+    let mut pax_next_size: Option<u64> = None;
+    let mut gnu_long_name: Option<String> = None;
+
+    let mut header = [0u8; 512];
+    loop {
+        if total_read.checked_add(512).is_none_or(|n| n > MAX_TAR_STREAM_BYTES) {
+            break;
+        }
+        if !read_tar_block(&mut gz, &mut header)? {
+            break;
+        }
+        total_read += 512;
+
+        if header.iter().all(|&b| b == 0) {
+            // End-of-archive zero block
+            break;
+        }
+
+        let raw_size = parse_tar_size(&header[124..136]).ok_or_else(|| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' contains a malformed tar header size field"),
+            )
+        })?;
+        let typeflag = header[156];
+
+        // PAX extended header ('x' = next file, 'g' = global)
+        if typeflag == b'x' || typeflag == b'g' {
+            let capped = usize::try_from(raw_size).unwrap_or(usize::MAX);
+            if capped <= 64 * 1024
+                && total_read.checked_add(capped).is_some_and(|n| n <= MAX_TAR_STREAM_BYTES)
+            {
+                let mut pax_buf = vec![0u8; capped];
+                if read_exact_tar_payload(&mut gz, &mut pax_buf)? {
+                    total_read += capped;
+                    let (p_path, p_size) = parse_pax_records(&pax_buf);
+                    if typeflag == b'x' {
+                        if p_path.is_some() {
+                            pax_next_path = p_path;
+                        }
+                        if p_size.is_some() {
+                            pax_next_size = p_size;
+                        }
+                    } else if p_path.is_some() {
+                        pax_global_path = p_path;
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                if !skip_tar_bytes(&mut gz, raw_size, &mut total_read)? {
+                    break;
+                }
+            }
+            let pad = (512 - (raw_size % 512)) % 512;
+            if pad > 0 && !skip_tar_bytes(&mut gz, pad, &mut total_read)? {
+                break;
+            }
+            continue;
+        }
+
+        // GNU LongName ('L')
+        if typeflag == b'L' {
+            let capped = usize::try_from(raw_size).unwrap_or(usize::MAX);
+            if capped <= 64 * 1024
+                && total_read.checked_add(capped).is_some_and(|n| n <= MAX_TAR_STREAM_BYTES)
+            {
+                let mut name_buf = vec![0u8; capped];
+                if read_exact_tar_payload(&mut gz, &mut name_buf)? {
+                    total_read += capped;
+                    while name_buf.last() == Some(&0) {
+                        name_buf.pop();
+                    }
+                    gnu_long_name = Some(String::from_utf8_lossy(&name_buf).into_owned());
+                } else {
+                    break;
+                }
+            } else if !skip_tar_bytes(&mut gz, raw_size, &mut total_read)? {
+                break;
+            }
+            let pad = (512 - (raw_size % 512)) % 512;
+            if pad > 0 && !skip_tar_bytes(&mut gz, pad, &mut total_read)? {
+                break;
+            }
+            continue;
+        }
+
+        let entry_size = pax_next_size.take().unwrap_or(raw_size);
+        let entry_name = pax_next_path
+            .take()
+            .or_else(|| gnu_long_name.take())
+            .or_else(|| pax_global_path.clone())
+            .unwrap_or_else(|| parse_ustar_name(&header));
+        let norm = normalize_zip_entry_name(&entry_name);
+        let lower = norm.to_ascii_lowercase();
+        let is_regular_file = typeflag == b'0' || typeflag == 0;
+        entries_count += 1;
+
+        let mut consumed = false;
+        if is_regular_file && !is_ignored_macos_zip_path(&norm) {
+            let max_allowed = if (lower.ends_with(".app/contents/info.plist")
+                && !is_nested_macos_subbundle(&lower))
+                || (lower.ends_with(".sdef") && lower.contains(".app/contents/resources/"))
+            {
+                Some(MAX_MACOS_ZIP_TEXT_BYTES)
+            } else if (lower.ends_with(".app/contents/resources/app.asar")
+                && !is_nested_macos_subbundle(&lower))
+                || ((lower == "app.asar" || lower.ends_with("/app.asar"))
+                    && generic_asar.is_none())
+            {
+                Some(MAX_MACOS_ZIP_ASAR_BYTES)
+            } else if (is_top_level_macos_executable_path(&norm, &lower)
+                && app_macho_entries.len() < 4)
+                || ((lower.ends_with(".jar") || lower.ends_with(".war")) && scanned_jars < 4)
+                || (is_candidate_archive_binary_path(&norm).is_some()
+                    && entry_size >= 64
+                    && scanned_binaries < MAX_ARCHIVE_NATIVE_BINARIES)
+            {
+                Some(MAX_MACOS_ZIP_BINARY_BYTES)
+            } else {
+                None
+            };
+
+            if let Some(limit) = max_allowed
+                && let Ok(sz_usize) = usize::try_from(entry_size)
+                && sz_usize <= limit
+                && total_read.checked_add(sz_usize).is_some_and(|n| n <= MAX_TAR_STREAM_BYTES)
+            {
+                let mut payload = vec![0u8; sz_usize];
+                if !read_exact_tar_payload(&mut gz, &mut payload)? {
+                    break;
+                }
+                total_read += sz_usize;
+                consumed = true;
+
+                if lower.ends_with(".app/contents/info.plist") && !is_nested_macos_subbundle(&lower)
+                {
+                    let depth = norm.matches('/').count();
+                    if best_info_plist.as_ref().is_none_or(|(d, _, _)| depth < *d) {
+                        best_info_plist = Some((depth, norm.clone(), payload));
+                    }
+                } else if lower.ends_with(".sdef") && lower.contains(".app/contents/resources/") {
+                    sdef_entries.push((norm.clone(), payload));
+                } else if lower.ends_with(".app/contents/resources/app.asar")
+                    && !is_nested_macos_subbundle(&lower)
+                    && app_asar_entry.is_none()
+                {
+                    app_asar_entry = Some((norm.clone(), payload));
+                } else if is_top_level_macos_executable_path(&norm, &lower) {
+                    let depth = norm.matches('/').count();
+                    app_macho_entries.push((depth, norm.clone(), payload));
+                } else if lower == "app.asar" || lower.ends_with("/app.asar") {
+                    if let Ok(rep) = inspect_electron_asar_bytes(&norm, &payload, policy) {
+                        scanned_any_generic = true;
+                        detected_executable = Some(norm.clone());
+                        generic_asar = Some(rep);
+                    }
+                } else if lower.ends_with(".jar") || lower.ends_with(".war") {
+                    scanned_jars += 1;
+                    if let Ok(jvm) = inspect_jvm_archive_bytes(&norm, &payload, policy) {
+                        scanned_any_generic = true;
+                        if detected_format.is_none() {
+                            detected_format = Some(jvm.format);
+                            detected_executable = Some(norm.clone());
+                        }
+                        if auth_detected == AuthFlow::None && jvm.auth_detected != AuthFlow::None {
+                            auth_detected = jvm.auth_detected;
+                        }
+                        origins.extend(jvm.origins);
+                        endpoints.extend(jvm.endpoints);
+                    }
+                } else if let Some(fmt) = detect_native_binary_format(&payload) {
+                    scanned_binaries += 1;
+                    scanned_any_generic = true;
+                    if let Ok(native) = inspect_native_binary_bytes(&norm, &payload, policy) {
+                        if detected_format.is_none() {
+                            detected_format = Some(fmt.to_string());
+                            detected_executable = Some(norm.clone());
+                        }
+                        if auth_detected == AuthFlow::None
+                            && native.auth_detected != AuthFlow::None
+                        {
+                            auth_detected = native.auth_detected;
+                        }
+                        origins.extend(native.origins);
+                        endpoints.extend(native.endpoints);
+                    }
+                }
+            }
+        }
+
+        if !consumed && entry_size > 0 && !skip_tar_bytes(&mut gz, entry_size, &mut total_read)? {
+            break;
+        }
+        let pad = (512 - (entry_size % 512)) % 512;
+        if pad > 0 && !skip_tar_bytes(&mut gz, pad, &mut total_read)? {
+            break;
+        }
+    }
+
+    if best_info_plist.is_some() || !sdef_entries.is_empty() || app_asar_entry.is_some() {
+        sdef_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        app_macho_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return Ok(TarScanResult::MacosBundle(MacosBundleParts {
+            info_plist: best_info_plist.map(|(_, n, d)| (n, Cow::Owned(d))),
+            sdef_entries: sdef_entries
+                .into_iter()
+                .map(|(n, d)| (n, Cow::Owned(d)))
+                .collect(),
+            asar_entry: app_asar_entry.map(|(n, d)| (n, Cow::Owned(d))),
+            macho_entries: app_macho_entries
+                .into_iter()
+                .map(|(depth, n, d)| (depth, n, Cow::Owned(d)))
+                .collect(),
+            entries_count,
+        }));
+    }
+
+    if !scanned_any_generic {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "'{source_name}' does not contain a recognized macOS .app bundle, Electron app.asar, JVM .jar, or ELF/PE/Mach-O executable"
+            ),
+        ));
+    }
+
+    let native_report = detected_format.map(|format| NativeBinaryReport {
+        format,
+        origins: origins.iter().take(32).cloned().collect(),
+        endpoints: endpoints
+            .iter()
+            .take(MAX_NATIVE_BINARY_ENDPOINTS)
+            .cloned()
+            .collect(),
+        auth_detected: auth_detected.clone(),
+    });
+
+    let mut api_routes = BTreeSet::new();
+    let mut ipc_channels = Vec::new();
+    let has_electron_asar = generic_asar.is_some();
+    if let Some(asar) = &generic_asar {
+        ipc_channels = asar.ipc_channels.clone();
+        for r in &asar.api_routes {
+            api_routes.insert(r.clone());
+        }
+    }
+    for o in origins.iter().take(32) {
+        api_routes.insert(o.clone());
+    }
+    for ep in endpoints.iter().take(MAX_NATIVE_BINARY_ENDPOINTS) {
+        api_routes.insert(ep.clone());
+    }
+
+    let app_name = source_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(source_name)
+        .split('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let report = MacosAppReport {
+        app_name,
+        bundle_id: None,
+        version: None,
+        executable: detected_executable,
+        url_schemes: Vec::new(),
+        sdef_files: Vec::new(),
+        sdef_commands: Vec::new(),
+        has_electron_asar,
+        ipc_channels,
+        api_routes: api_routes.into_iter().collect(),
+        entries_count,
+        auth_detected,
+    };
+
+    Ok(TarScanResult::Generic {
+        report: Box::new(report),
+        asar_report: generic_asar,
+        native_report,
+    })
+}
+
+fn read_tar_block<R: Read>(reader: &mut R, buf: &mut [u8; 512]) -> Result<bool, ToolError> {
+    let mut filled = 0usize;
+    while filled < 512 {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => filled += n,
+            Err(e) => {
+                return Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!("failed to decompress .tar.gz archive: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn read_exact_tar_payload<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, ToolError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => filled += n,
+            Err(e) => {
+                return Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!("failed to read .tar.gz entry payload: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn skip_tar_bytes<R: Read>(
+    reader: &mut R,
+    mut to_skip: u64,
+    total_read: &mut usize,
+) -> Result<bool, ToolError> {
+    let mut scratch = [0u8; 8192];
+    while to_skip > 0 {
+        let chunk = (to_skip as usize).min(scratch.len());
+        if total_read.checked_add(chunk).is_none_or(|n| n > MAX_TAR_STREAM_BYTES) {
+            return Ok(false);
+        }
+        match reader.read(&mut scratch[..chunk]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => {
+                *total_read += n;
+                to_skip -= n as u64;
+            }
+            Err(e) => {
+                return Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!("failed to skip .tar.gz entry bytes: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn parse_tar_size(field: &[u8]) -> Option<u64> {
+    if field.is_empty() {
+        return None;
+    }
+    // GNU base-256 binary size (high bit set on first byte)
+    if field[0] & 0x80 != 0 {
+        // Negative base-256 sizes (0xff...) are invalid for file sizes.
+        if field[0] & 0x40 != 0 {
+            return None;
+        }
+        let mut val = u64::from(field[0] & 0x7f);
+        for &b in &field[1..] {
+            val = val.checked_mul(256)?.checked_add(u64::from(b))?;
+        }
+        return Some(val);
+    }
+    let trimmed = field
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .collect::<Vec<u8>>();
+    let s = std::str::from_utf8(&trimmed).ok()?.trim();
+    if s.is_empty() {
+        return Some(0);
+    }
+    let mut val = 0u64;
+    for b in s.bytes() {
+        if !(b'0'..=b'7').contains(&b) {
+            return None;
+        }
+        val = val.checked_mul(8)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_ustar_name(header: &[u8; 512]) -> String {
+    let name_bytes = &header[0..100];
+    let name_end = name_bytes.iter().position(|&b| b == 0).unwrap_or(100);
+    let name = String::from_utf8_lossy(&name_bytes[..name_end]);
+
+    // POSIX ustar prefix at bytes 345..500 when magic at 257..262 is "ustar"
+    if &header[257..262] == b"ustar" {
+        let prefix_bytes = &header[345..500];
+        let prefix_end = prefix_bytes.iter().position(|&b| b == 0).unwrap_or(155);
+        if prefix_end > 0 {
+            let prefix = String::from_utf8_lossy(&prefix_bytes[..prefix_end]);
+            return format!("{prefix}/{name}");
+        }
+    }
+    name.into_owned()
+}
+
+fn parse_pax_records(data: &[u8]) -> (Option<String>, Option<u64>) {
+    let mut path = None;
+    let mut size = None;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(sp_rel) = data[pos..].iter().position(|&b| b == b' ') else {
+            break;
+        };
+        let Ok(len_str) = std::str::from_utf8(&data[pos..pos + sp_rel]) else {
+            break;
+        };
+        let Ok(rec_len) = len_str.parse::<usize>() else {
+            break;
+        };
+        if rec_len == 0 || pos.checked_add(rec_len).is_none_or(|end| end > data.len()) {
+            break;
+        }
+        let rec_end = pos + rec_len;
+        let kv_start = pos + sp_rel + 1;
+        if kv_start < rec_end {
+            let kv_slice = data[kv_start..rec_end].strip_suffix(b"\n").unwrap_or(&data[kv_start..rec_end]);
+            if let Ok(kv) = std::str::from_utf8(kv_slice)
+                && let Some((k, v)) = kv.split_once('=')
+            {
+                match k {
+                    "path" => path = Some(v.to_string()),
+                    "size" => {
+                        if let Ok(sz) = v.parse::<u64>() {
+                            size = Some(sz);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        pos = rec_end;
+    }
+    (path, size)
+}
+
+/// Parses a JVM `.class` binary and returns all `CONSTANT_Utf8` (`tag == 1`) constant-pool strings.
+///
+/// Implements JVMS §4.1 / §4.4 safely in pure Rust with checked arithmetic, handling 2-slot
+/// `CONSTANT_Long` (5) and `CONSTANT_Double` (6) entries accurately.
+pub fn parse_jvm_class_utf8_strings(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() < 10 || bytes[0..4] != [0xca, 0xfe, 0xba, 0xbe] {
+        return Vec::new();
+    }
+    let cp_count = usize::from(u16::from_be_bytes([bytes[8], bytes[9]]));
+    if cp_count <= 1 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut pos = 10usize;
+    let mut idx = 1usize;
+
+    while idx < cp_count && pos < bytes.len() {
+        let tag = bytes[pos];
+        pos += 1;
+        match tag {
+            1 => {
+                // CONSTANT_Utf8: u2 length + bytes
+                let Some(len_slice) = bytes.get(pos..pos.saturating_add(2)) else {
+                    break;
+                };
+                let str_len = usize::from(u16::from_be_bytes([len_slice[0], len_slice[1]]));
+                pos += 2;
+                let Some(end) = pos.checked_add(str_len) else {
+                    break;
+                };
+                let Some(str_bytes) = bytes.get(pos..end) else {
+                    break;
+                };
+                if let Ok(s) = std::str::from_utf8(str_bytes) {
+                    out.push(s.to_string());
+                } else {
+                    out.push(String::from_utf8_lossy(str_bytes).into_owned());
+                }
+                pos = end;
+            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
+                // Integer, Float, Fieldref, Methodref, InterfaceMethodref, NameAndType, Dynamic, InvokeDynamic
+                let Some(next) = pos.checked_add(4) else {
+                    break;
+                };
+                pos = next;
+            }
+            5 | 6 => {
+                // Long, Double (occupy two constant-pool indices!)
+                let Some(next) = pos.checked_add(8) else {
+                    break;
+                };
+                pos = next;
+                idx += 1;
+            }
+            7 | 8 | 16 | 19 | 20 => {
+                // Class, String, MethodType, Module, Package
+                let Some(next) = pos.checked_add(2) else {
+                    break;
+                };
+                pos = next;
+            }
+            15 => {
+                // MethodHandle: u1 reference_kind + u2 reference_index
+                let Some(next) = pos.checked_add(3) else {
+                    break;
+                };
+                pos = next;
+            }
+            _ => break,
+        }
+        idx += 1;
+    }
+
+    out
+}
+
+fn is_jvm_zip_directory(dir: &[ZipEntryMeta]) -> bool {
+    let mut has_manifest = false;
+    let mut has_class = false;
+    for meta in dir {
+        let lower = normalize_zip_entry_name(&meta.name).to_ascii_lowercase();
+        if lower == "meta-inf/manifest.mf" {
+            has_manifest = true;
+        } else if lower.ends_with(".class") {
+            has_class = true;
+        }
+        if has_manifest && has_class {
+            return true;
+        }
+    }
+    has_class
+}
+
+fn inspect_jvm_zip_directory(
+    source_name: &str,
+    bytes: &[u8],
+    dir: &[ZipEntryMeta],
+    _policy: PolicyMode,
+) -> Result<NativeBinaryReport, ToolError> {
+    let mut origins = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut auth_hints = BTreeSet::new();
+    let mut is_war = source_name.to_ascii_lowercase().ends_with(".war");
+
+    // 1. Scan META-INF/MANIFEST.MF if present
+    if let Some(mf) = dir.iter().find(|m| {
+        normalize_zip_entry_name(&m.name).eq_ignore_ascii_case("meta-inf/manifest.mf")
+    }) && let Some(payload) = extract_zip_entry(bytes, mf, MAX_MACOS_ZIP_TEXT_BYTES)
+        && let Ok(text) = std::str::from_utf8(&payload)
+    {
+        for line in text.lines() {
+            scan_native_binary_ascii_run(line, &mut origins, &mut endpoints);
+            scan_native_auth_hints(line, &mut auth_hints);
+        }
+    }
+
+    // 2. Scan `.class` constant-pool `CONSTANT_Utf8` entries
+    let mut class_scanned = 0usize;
+    for meta in dir {
+        let norm = normalize_zip_entry_name(&meta.name);
+        let lower = norm.to_ascii_lowercase();
+        if lower.starts_with("web-inf/") {
+            is_war = true;
+        }
+        if !lower.ends_with(".class") || meta.uncomp_size > MAX_JVM_CLASS_BYTES as u64 {
+            continue;
+        }
+        if class_scanned >= MAX_JVM_CLASS_FILES {
+            break;
+        }
+        class_scanned += 1;
+        let Some(payload) = extract_zip_entry(bytes, meta, MAX_JVM_CLASS_BYTES) else {
+            continue;
+        };
+        for s in parse_jvm_class_utf8_strings(&payload) {
+            if s.len() >= 4 {
+                scan_native_binary_ascii_run(&s, &mut origins, &mut endpoints);
+                scan_native_auth_hints(&s, &mut auth_hints);
+            }
+        }
+    }
+
+    filter_source_specific_noise(source_name, &mut endpoints);
+
+    let origins_vec: Vec<String> = origins.into_iter().take(32).collect();
+    let endpoints_vec: Vec<String> = endpoints
+        .into_iter()
+        .take(MAX_NATIVE_BINARY_ENDPOINTS)
+        .collect();
+    let base_url = select_native_base_url(source_name, source_name, &origins_vec);
+    let auth_detected = infer_native_auth_flow(
+        source_name,
+        &base_url,
+        &auth_hints,
+        &endpoints_vec,
+        &origins_vec,
+    );
+
+    Ok(NativeBinaryReport {
+        format: if is_war { "jvm-war" } else { "jvm-jar" }.to_string(),
+        origins: origins_vec,
+        endpoints: endpoints_vec,
+        auth_detected,
     })
 }
 
@@ -1179,11 +2448,19 @@ pub fn detect_native_binary_format(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// PyInstaller CArchive magic cookie (`MEI\x0c\x0b\x0a\x0b\x0e`).
+const PYINSTALLER_MAGIC: &[u8; 8] = b"MEI\x0c\x0b\x0a\x0b\x0e";
+
+/// Auxiliary/dev localhost ports deprioritized when selecting a primary `base_url` if a better
+/// candidate exists: Vite dev (`:1420`), OTLP (`:4317`), Nomad (`:4646`), Ollama (`:11434`).
+const DEPRIORITIZED_LOCALHOST_PORTS: &[u16] = &[1420, 4317, 4646, 11434];
+
 /// Inspects a native ELF, PE, or Mach-O binary under `AuthorizedDeep` policy.
 ///
 /// Performs a bounded, zero-unsafe scan of printable ASCII string runs (handling both
-/// NUL-terminated C/C++/Rust/Swift binaries and Go packed `.rodata` string tables) while
-/// filtering compiler, runtime, stdlib, XML/W3C, license, and machine-code noise.
+/// NUL-terminated C/C++/Rust/Swift binaries, Go packed `.rodata` string tables, and embedded
+/// PyInstaller `MEI\x0c\x0b\x0a\x0b\x0e` zlib CArchives) while filtering compiler, runtime,
+/// stdlib, XML/W3C, license, and machine-code noise.
 pub fn inspect_native_binary_bytes(
     source_name: &str,
     bytes: &[u8],
@@ -1215,7 +2492,46 @@ pub fn inspect_native_binary_bytes(
 
     let mut origins = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
+    let mut auth_hints = BTreeSet::new();
 
+    scan_printable_ascii_bytes(scan_slice, &mut origins, &mut endpoints, &mut auth_hints);
+
+    // Detect PyInstaller CArchive cookie (`MEI\x0c\x0b\x0a\x0b\x0e`) near the tail of ELF/PE
+    // binaries and scan zlib-compressed CArchive entries when present.
+    if matches!(format, "elf" | "pe") {
+        scan_pyinstaller_carchive(scan_slice, &mut origins, &mut endpoints, &mut auth_hints);
+    }
+
+    filter_source_specific_noise(source_name, &mut endpoints);
+
+    let origins_vec: Vec<String> = origins.into_iter().take(32).collect();
+    let endpoints_vec: Vec<String> = endpoints
+        .into_iter()
+        .take(MAX_NATIVE_BINARY_ENDPOINTS)
+        .collect();
+    let base_url = select_native_base_url(source_name, source_name, &origins_vec);
+    let auth_detected = infer_native_auth_flow(
+        source_name,
+        &base_url,
+        &auth_hints,
+        &endpoints_vec,
+        &origins_vec,
+    );
+
+    Ok(NativeBinaryReport {
+        format: format.to_string(),
+        origins: origins_vec,
+        endpoints: endpoints_vec,
+        auth_detected,
+    })
+}
+
+fn scan_printable_ascii_bytes(
+    scan_slice: &[u8],
+    origins: &mut BTreeSet<String>,
+    endpoints: &mut BTreeSet<String>,
+    auth_hints: &mut BTreeSet<String>,
+) {
     let mut idx = 0usize;
     let len = scan_slice.len();
     while idx < len {
@@ -1230,18 +2546,540 @@ pub fn inspect_native_binary_bytes(
         if idx - start >= 4
             && let Ok(run) = std::str::from_utf8(&scan_slice[start..idx])
         {
-            scan_native_binary_ascii_run(run, &mut origins, &mut endpoints);
+            scan_native_binary_ascii_run(run, origins, endpoints);
+            scan_native_auth_hints(run, auth_hints);
+        }
+    }
+}
+
+/// Scans a PyInstaller CArchive embedded at the tail of a PE or ELF binary when the
+/// `MEI\x0c\x0b\x0a\x0b\x0e` magic cookie is present.
+fn scan_pyinstaller_carchive(
+    bytes: &[u8],
+    origins: &mut BTreeSet<String>,
+    endpoints: &mut BTreeSet<String>,
+    auth_hints: &mut BTreeSet<String>,
+) {
+    if bytes.len() < 32 {
+        return;
+    }
+    // Search within the last 2 MiB of the binary (covers Authenticode trailers on Windows PE).
+    let search_start = bytes.len().saturating_sub(2 * 1024 * 1024);
+    let Some(rel_cookie) = bytes[search_start..]
+        .windows(PYINSTALLER_MAGIC.len())
+        .rposition(|w| w == PYINSTALLER_MAGIC)
+    else {
+        return;
+    };
+    let cookie_pos = search_start + rel_cookie;
+
+    // PyInstaller cookies are 88 bytes (v2.1+ with 64-byte pylibname) or 24 bytes (v2.0).
+    for cookie_size in [88usize, 24usize] {
+        let Some(pkg_end) = cookie_pos.checked_add(cookie_size) else {
+            continue;
+        };
+        if pkg_end > bytes.len() {
+            continue;
+        }
+        let Some(pkg_len) = read_u32_be(bytes, cookie_pos + 8).and_then(|v| usize::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(toc_off) =
+            read_u32_be(bytes, cookie_pos + 12).and_then(|v| usize::try_from(v).ok())
+        else {
+            continue;
+        };
+        let Some(toc_len) =
+            read_u32_be(bytes, cookie_pos + 16).and_then(|v| usize::try_from(v).ok())
+        else {
+            continue;
+        };
+        if pkg_len < cookie_size || toc_len < 18 {
+            continue;
+        }
+        let Some(pkg_start) = pkg_end.checked_sub(pkg_len) else {
+            continue;
+        };
+        let Some(toc_start) = pkg_start.checked_add(toc_off) else {
+            continue;
+        };
+        let Some(toc_end) = toc_start.checked_add(toc_len) else {
+            continue;
+        };
+        if toc_end > cookie_pos {
+            continue;
+        }
+
+        let mut cursor = toc_start;
+        let mut total_decompressed = 0usize;
+        let mut parsed_entries = 0usize;
+        while cursor + 18 <= toc_end {
+            let Some(entry_len) =
+                read_u32_be(bytes, cursor).and_then(|v| usize::try_from(v).ok())
+            else {
+                break;
+            };
+            if entry_len < 18 || cursor.checked_add(entry_len).is_none_or(|e| e > toc_end) {
+                break;
+            }
+            let Some(entry_pos) =
+                read_u32_be(bytes, cursor + 4).and_then(|v| usize::try_from(v).ok())
+            else {
+                break;
+            };
+            let Some(cmprsd_sz) =
+                read_u32_be(bytes, cursor + 8).and_then(|v| usize::try_from(v).ok())
+            else {
+                break;
+            };
+            let Some(uncmprsd_sz) =
+                read_u32_be(bytes, cursor + 12).and_then(|v| usize::try_from(v).ok())
+            else {
+                break;
+            };
+            let cmprs_flag = bytes[cursor + 16];
+            parsed_entries += 1;
+
+            if let Some(data_start) = pkg_start.checked_add(entry_pos)
+                && let Some(data_end) = data_start.checked_add(cmprsd_sz)
+                && data_end <= cookie_pos
+                && uncmprsd_sz <= 8 * 1024 * 1024
+                && total_decompressed < MAX_PYINSTALLER_DECOMPRESSED_BYTES
+            {
+                let raw = &bytes[data_start..data_end];
+                if cmprs_flag == 1 {
+                    let remaining = MAX_PYINSTALLER_DECOMPRESSED_BYTES - total_decompressed;
+                    let cap = remaining.min(8 * 1024 * 1024);
+                    let mut decoder = ZlibDecoder::new(raw);
+                    let mut out = Vec::new();
+                    let limit = (cap as u64).saturating_add(1);
+                    if decoder.by_ref().take(limit).read_to_end(&mut out).is_ok()
+                        && out.len() <= cap
+                    {
+                        total_decompressed += out.len();
+                        scan_printable_ascii_bytes(&out, origins, endpoints, auth_hints);
+                    }
+                } else if cmprs_flag == 0 && raw.len() <= 8 * 1024 * 1024 {
+                    total_decompressed = total_decompressed.saturating_add(raw.len());
+                    scan_printable_ascii_bytes(raw, origins, endpoints, auth_hints);
+                }
+            }
+
+            cursor += entry_len;
+        }
+
+        if parsed_entries > 0 {
+            break;
+        }
+    }
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Filters source-specific false-positive routes such as Sigstore Rekor's `/api/v1/log/entries`
+/// embedded in Go/Cosign binaries that are not Rekor itself.
+fn filter_source_specific_noise(source_name: &str, endpoints: &mut BTreeSet<String>) {
+    let is_rekor = source_name.to_ascii_lowercase().contains("rekor");
+    if !is_rekor {
+        endpoints.retain(|ep| {
+            ep != "/api/v1/log/entries" && !ep.starts_with("/api/v1/log/entries/")
+        });
+    }
+}
+
+/// Scans an ASCII run for deterministic authentication header / scheme hints.
+fn scan_native_auth_hints(run: &str, auth_hints: &mut BTreeSet<String>) {
+    // Fast pre-check to avoid lowercase allocation on unrelated strings.
+    let bytes = run.as_bytes();
+    let has_interesting = bytes.iter().any(|&b| {
+        matches!(
+            b,
+            b'X' | b'x' | b'A' | b'a' | b'B' | b'b' | b'O' | b'o' | b'W' | b'w'
+        )
+    });
+    if !has_interesting {
+        return;
+    }
+
+    if contains_ascii_ci(run, "x-gotify-key") {
+        auth_hints.insert("header:X-Gotify-Key".to_string());
+    }
+    if contains_ascii_ci(run, "x-syncthing-api-key") {
+        auth_hints.insert("header:X-Syncthing-API-Key".to_string());
+    }
+    if contains_ascii_ci(run, "x-api-key") {
+        auth_hints.insert("header:X-API-Key".to_string());
+    }
+    if contains_ascii_ci(run, "x-auth-token") {
+        auth_hints.insert("header:X-Auth-Token".to_string());
+    }
+    if contains_header_token_ci(run, "api-key") {
+        auth_hints.insert("header:api-key".to_string());
+    }
+    if contains_ascii_ci(run, "authorization: bearer")
+        || run.contains("Bearer ")
+        || (contains_ascii_ci(run, "authorization") && contains_ascii_ci(run, "bearer"))
+    {
+        auth_hints.insert("bearer".to_string());
+    }
+    if contains_ascii_ci(run, "authorization: basic")
+        || contains_ascii_ci(run, "www-authenticate: basic")
+        || contains_ascii_ci(run, "basic realm=")
+    {
+        auth_hints.insert("basic".to_string());
+    }
+    if contains_ascii_ci(run, "/oauth/authorize")
+        || contains_ascii_ci(run, "/oauth2/authorize")
+        || contains_ascii_ci(run, "/oauth/token")
+        || contains_ascii_ci(run, "/oauth2/token")
+        || (contains_ascii_ci(run, "oauth2") && contains_ascii_ci(run, "authorization_code"))
+    {
+        auth_hints.insert("oauth2".to_string());
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+    })
+}
+
+/// Checks for an exact header-like token (not embedded inside a longer hyphenated identifier like
+/// `my-api-key-rotation`).
+fn contains_header_token_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    for i in 0..=h.len() - n.len() {
+        let matches = h[i..i + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb);
+        if !matches {
+            continue;
+        }
+        let prev_ok = i == 0 || !(h[i - 1].is_ascii_alphanumeric() || h[i - 1] == b'-' || h[i - 1] == b'_');
+        let next_idx = i + n.len();
+        let next_ok = next_idx == h.len()
+            || !(h[next_idx].is_ascii_alphanumeric() || h[next_idx] == b'-' || h[next_idx] == b'_');
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn env_var_prefix_from_name(name: &str) -> String {
+    let stem = name
+        .rsplit('/')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(".exe")
+        .trim_end_matches(".zip")
+        .trim_end_matches(".tar.gz")
+        .trim_end_matches(".tgz")
+        .trim_end_matches(".jar")
+        .trim_end_matches(".war")
+        .trim_end_matches("-cli");
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "APP".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn infer_native_auth_flow(
+    name: &str,
+    base_url: &str,
+    auth_hints: &BTreeSet<String>,
+    endpoints: &[String],
+    origins: &[String],
+) -> AuthFlow {
+    let env_prefix = env_var_prefix_from_name(name);
+
+    // 1. Specific API-key headers (most specific first)
+    for (hint, header_name) in [
+        ("header:X-Gotify-Key", "X-Gotify-Key"),
+        ("header:X-Syncthing-API-Key", "X-Syncthing-API-Key"),
+        ("header:X-API-Key", "X-API-Key"),
+        ("header:X-Auth-Token", "X-Auth-Token"),
+        ("header:api-key", "api-key"),
+    ] {
+        if auth_hints.contains(hint) {
+            return AuthFlow::ApiKey {
+                placement: ParamLocation::Header,
+                name: header_name.to_string(),
+                env_var: format!("{env_prefix}_API_KEY"),
+            };
         }
     }
 
-    Ok(NativeBinaryReport {
-        format: format.to_string(),
-        origins: origins.into_iter().take(32).collect(),
-        endpoints: endpoints
-            .into_iter()
-            .take(MAX_NATIVE_BINARY_ENDPOINTS)
-            .collect(),
-    })
+    // 2. Bearer token (`Authorization: Bearer`)
+    let signin_route = endpoints.iter().find(|ep| {
+        let lower = ep.to_ascii_lowercase();
+        lower.ends_with("/auth/signin")
+            || lower.ends_with("/auth/login")
+            || lower == "/api/signin"
+            || lower == "/api/login"
+            || lower.ends_with("/auth-with-password")
+            || lower.ends_with("/auth-refresh")
+    });
+    if auth_hints.contains("bearer") {
+        return AuthFlow::BearerToken {
+            env_var: format!("{env_prefix}_TOKEN"),
+            refresh_url: signin_route.map(|r| format!("{}{r}", base_url.trim_end_matches('/'))),
+        };
+    }
+
+    // 3. OAuth2 endpoints or hints
+    let oauth_auth = endpoints
+        .iter()
+        .find(|ep| {
+            let l = ep.to_ascii_lowercase();
+            l.ends_with("/oauth/authorize") || l.ends_with("/oauth2/authorize")
+        })
+        .cloned();
+    let oauth_tok = endpoints
+        .iter()
+        .find(|ep| {
+            let l = ep.to_ascii_lowercase();
+            l.ends_with("/oauth/token") || l.ends_with("/oauth2/token")
+        })
+        .cloned();
+    if auth_hints.contains("oauth2") || (oauth_auth.is_some() && oauth_tok.is_some()) {
+        let base = origins
+            .first()
+            .map(String::as_str)
+            .unwrap_or(base_url)
+            .trim_end_matches('/');
+        let authorize_url = oauth_auth
+            .map(|p| format!("{base}{p}"))
+            .unwrap_or_else(|| format!("{base}/oauth/authorize"));
+        let token_url = oauth_tok
+            .map(|p| format!("{base}{p}"))
+            .unwrap_or_else(|| format!("{base}/oauth/token"));
+        return AuthFlow::OAuth2Pkce {
+            authorize_url,
+            token_url,
+            scopes: Vec::new(),
+        };
+    }
+
+    // 4. Sign-in / login API route (`/api/auth/signin`, `/api/auth/login`, etc.)
+    if let Some(route) = signin_route {
+        return AuthFlow::BearerToken {
+            env_var: format!("{env_prefix}_TOKEN"),
+            refresh_url: Some(format!("{}{route}", base_url.trim_end_matches('/'))),
+        };
+    }
+
+    // 5. HTTP Basic auth
+    if auth_hints.contains("basic") {
+        return AuthFlow::BasicAuth {
+            env_var: format!("{env_prefix}_BASIC_AUTH"),
+        };
+    }
+
+    AuthFlow::None
+}
+
+fn rebind_auth_flow_env_var(auth: &AuthFlow, cli_name: &str) -> AuthFlow {
+    let prefix = env_var_prefix_from_name(cli_name);
+    match auth {
+        AuthFlow::ApiKey {
+            placement, name, ..
+        } => AuthFlow::ApiKey {
+            placement: *placement,
+            name: name.clone(),
+            env_var: format!("{prefix}_API_KEY"),
+        },
+        AuthFlow::BearerToken { refresh_url, .. } => AuthFlow::BearerToken {
+            env_var: format!("{prefix}_TOKEN"),
+            refresh_url: refresh_url.clone(),
+        },
+        AuthFlow::BasicAuth { .. } => AuthFlow::BasicAuth {
+            env_var: format!("{prefix}_BASIC_AUTH"),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Deterministically infers the HTTP method, `Effects`, and `destructive` flag for a native
+/// binary route based on its static path segments.
+fn infer_native_http_method(path_template: &str) -> (&'static str, Effects, bool) {
+    let static_segs: Vec<String> = path_template
+        .split('/')
+        .filter(|s| !s.is_empty() && !s.starts_with('{'))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let Some(last) = static_segs.last().map(String::as_str) else {
+        return ("GET", Effects::ReadOnly, false);
+    };
+
+    // DELETE verbs
+    if matches!(
+        last,
+        "delete"
+            | "remove"
+            | "destroy"
+            | "purge"
+            | "drop"
+            | "prune"
+            | "clear"
+            | "unsubscribe"
+            | "unregister"
+            | "uninstall"
+    ) || last.starts_with("delete-")
+        || last.starts_with("remove-")
+    {
+        return ("DELETE", Effects::Idempotent, true);
+    }
+
+    // PUT verbs
+    if matches!(last, "put" | "replace" | "overwrite" | "set" | "upsert")
+        || last.starts_with("replace-")
+        || last.starts_with("set-")
+    {
+        return ("PUT", Effects::Idempotent, false);
+    }
+
+    // PATCH verbs
+    if matches!(last, "patch" | "update" | "edit" | "modify" | "rename")
+        || last.starts_with("patch-")
+        || last.starts_with("update-")
+    {
+        return ("PATCH", Effects::Idempotent, false);
+    }
+
+    // Destructive POST verbs
+    if matches!(
+        last,
+        "revoke" | "disable" | "deactivate" | "shutdown" | "reset" | "stop" | "kill" | "abort"
+    ) {
+        return ("POST", Effects::NonIdempotent, true);
+    }
+
+    // Standard POST verbs / actions
+    if matches!(
+        last,
+        "signin"
+            | "sign-in"
+            | "login"
+            | "log-in"
+            | "logout"
+            | "log-out"
+            | "signup"
+            | "sign-up"
+            | "register"
+            | "auth-with-password"
+            | "auth-refresh"
+            | "refresh"
+            | "token"
+            | "enable"
+            | "activate"
+            | "elevate"
+            | "batch"
+            | "bulk"
+            | "upload"
+            | "import"
+            | "export"
+            | "create"
+            | "new"
+            | "add"
+            | "insert"
+            | "submit"
+            | "send"
+            | "publish"
+            | "trigger"
+            | "run"
+            | "exec"
+            | "execute"
+            | "start"
+            | "restart"
+            | "reload"
+            | "sync"
+            | "scan"
+            | "backup"
+            | "restore"
+            | "verify"
+            | "validate"
+            | "test"
+            | "search"
+            | "facet-search"
+            | "multi-search"
+            | "query"
+            | "embed"
+            | "rerank"
+            | "fetch"
+            | "apply"
+            | "cancel"
+            | "pause"
+            | "resume"
+            | "close"
+            | "open"
+            | "lock"
+            | "unlock"
+            | "approve"
+            | "reject"
+            | "invite"
+            | "join"
+            | "leave"
+            | "clone"
+            | "copy"
+            | "move"
+            | "merge"
+            | "commit"
+            | "rollback"
+            | "flush"
+            | "compact"
+            | "reindex"
+            | "migrate"
+            | "notify"
+            | "message"
+    ) || last.starts_with("create-")
+        || last.starts_with("upload-")
+        || last.starts_with("batch-")
+    {
+        return ("POST", Effects::NonIdempotent, false);
+    }
+
+    // Check penultimate segment when last segment is a sub-target (e.g. `/api/settings/test/s3`)
+    if static_segs.len() >= 2 {
+        let prev = static_segs[static_segs.len() - 2].as_str();
+        if matches!(prev, "test" | "upload" | "create" | "batch" | "import") {
+            return ("POST", Effects::NonIdempotent, false);
+        }
+        if matches!(prev, "delete" | "remove") {
+            return ("DELETE", Effects::Idempotent, true);
+        }
+    }
+
+    ("GET", Effects::ReadOnly, false)
 }
 
 /// Synthesizes a deterministic 100/100 `clispec` v0.3 [`TargetSpec`] (`TargetKind::Desktop`) and
@@ -1253,7 +3091,15 @@ pub fn synthesize_from_native_binary_bytes(
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
     let report = inspect_native_binary_bytes(source_name, bytes, policy)?;
+    synthesize_from_native_report(cli_name, source_name, &report, policy)
+}
 
+fn synthesize_from_native_report(
+    cli_name: &str,
+    source_name: &str,
+    report: &NativeBinaryReport,
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
     let mut ledger = EvidenceLedger::new();
     let mut endpoints = Vec::new();
     let mut seen_commands = reserved_cli_commands();
@@ -1291,6 +3137,7 @@ pub fn synthesize_from_native_binary_bytes(
         .filter(|o| o.as_str() != base_url.as_str())
         .cloned()
         .collect();
+    let auth = rebind_auth_flow_env_var(&report.auth_detected, cli_name);
 
     let unknowns = vec![ResidualUnknown {
         id: "unk_native_binary_runtime".to_string(),
@@ -1318,7 +3165,7 @@ pub fn synthesize_from_native_binary_bytes(
             policy,
             base_url,
             extra_origins,
-            auth: AuthFlow::None,
+            auth,
             endpoints,
             unknowns,
         },
@@ -1328,24 +3175,6 @@ pub fn synthesize_from_native_binary_bytes(
 }
 
 fn select_native_base_url(cli_name: &str, source_name: &str, origins: &[String]) -> String {
-    // 1. Prefer explicit loopback server origins with a port (e.g. `http://localhost:7700`,
-    // `http://127.0.0.1:8384`), ordered by numeric port ascending so standard app ports like
-    // 7700/8080/8090/8384 are preferred over auxiliary client ports like 11434.
-    let mut loopback: Vec<(u16, &str)> = Vec::new();
-    for origin in origins {
-        if let Ok(u) = url::Url::parse(origin)
-            && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
-            && let Some(port) = u.port()
-        {
-            loopback.push((port, origin.as_str()));
-        }
-    }
-    loopback.sort_by_key(|(port, origin)| (*port, *origin));
-    if let Some((_, best)) = loopback.first() {
-        return (*best).to_string();
-    }
-
-    // 2. Next, prefer an origin whose host mentions the CLI or binary stem (e.g. `caddyserver.com`).
     let cli_stem = cli_name
         .trim_end_matches("-cli")
         .to_ascii_lowercase();
@@ -1357,24 +3186,71 @@ fn select_native_base_url(cli_name: &str, source_name: &str, origins: &[String])
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
+
+    let is_deprioritized_port = |port: u16| -> bool {
+        if port == 11434 && (cli_stem == "ollama" || src_stem == "ollama") {
+            return false;
+        }
+        if port == 4646 && (cli_stem == "nomad" || src_stem == "nomad") {
+            return false;
+        }
+        DEPRIORITIZED_LOCALHOST_PORTS.contains(&port)
+    };
+
+    // 1. Prefer explicit loopback server origins with a non-deprioritized port (e.g.
+    // `http://localhost:7700`, `http://127.0.0.1:8384`), ordered by numeric port ascending.
+    // Deprioritize Vite dev (`:1420`), OTLP (`:4317`), Nomad (`:4646`), and Ollama (`:11434`).
+    let mut preferred_loopback: Vec<(u16, &str)> = Vec::new();
+    let mut deprioritized_loopback: Vec<(u16, &str)> = Vec::new();
+    let mut non_loopback: Vec<&str> = Vec::new();
+
+    for origin in origins {
+        if let Ok(u) = url::Url::parse(origin)
+            && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+            && let Some(port) = u.port()
+        {
+            if is_deprioritized_port(port) {
+                deprioritized_loopback.push((port, origin.as_str()));
+            } else {
+                preferred_loopback.push((port, origin.as_str()));
+            }
+        } else {
+            non_loopback.push(origin.as_str());
+        }
+    }
+
+    preferred_loopback.sort_by_key(|(port, origin)| (*port, *origin));
+    if let Some((_, best)) = preferred_loopback.first() {
+        return (*best).to_string();
+    }
+
+    // 2. Next, prefer an origin whose host mentions the CLI or binary stem (e.g. `caddyserver.com`).
     for stem in [cli_stem.as_str(), src_stem.as_str()] {
         if stem.len() >= 4
-            && let Some(found) = origins.iter().find(|o| {
+            && let Some(found) = non_loopback.iter().find(|o| {
                 url::Url::parse(o)
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
                     .is_some_and(|h| h.contains(stem))
             })
         {
-            return found.clone();
+            return (*found).to_string();
         }
     }
 
-    // 3. Fallback to first discovered origin or default local server origin.
-    origins
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+    // 3. Prefer any clean non-loopback origin over deprioritized auxiliary localhost ports.
+    if let Some(first_public) = non_loopback.first() {
+        return (*first_public).to_string();
+    }
+
+    // 4. Only fall back to deprioritized localhost ports if no better candidate exists.
+    deprioritized_loopback.sort_by_key(|(port, origin)| (*port, *origin));
+    if let Some((_, fallback)) = deprioritized_loopback.first() {
+        return (*fallback).to_string();
+    }
+
+    // 5. Default local server origin.
+    "http://127.0.0.1:8080".to_string()
 }
 
 fn push_native_binary_http_endpoint(
@@ -1433,15 +3309,17 @@ fn push_native_binary_http_endpoint(
     }
     let action = sanitize_desktop_token(&raw_action);
     let command_path = unique_desktop_command_path(&group, &action, seen_commands);
+    let (method, effects, destructive) = infer_native_http_method(path_template);
 
     let rec = EvidenceRecord::new(
         SourceKind::DesktopIpc,
         format!("{source_name}#{format}:{path_template}"),
-        format!("Native {format} binary route '{path_template}' -> {command_path}"),
+        format!("Native {format} binary route '{method} {path_template}' -> {command_path}"),
         Confidence::Medium,
         serde_json::json!({
             "transport": "http",
             "binary_format": format,
+            "method": method,
             "path_template": path_template,
             "command_path": command_path,
         }),
@@ -1450,14 +3328,14 @@ fn push_native_binary_http_endpoint(
 
     endpoints.push(EndpointSpec {
         command_path,
-        description: format!("Call native {format} HTTP route '{path_template}'"),
-        method: "GET".to_string(),
+        description: format!("Call native {format} HTTP route '{method} {path_template}'"),
+        method: method.to_string(),
         path_template: path_template.to_string(),
-        effects: Effects::ReadOnly,
+        effects,
         output_kind: OutputKind::Data,
         cardinality: Some(Cardinality::Single),
         pagination: None,
-        destructive: false,
+        destructive,
         idempotency_header: None,
         static_headers: Vec::new(),
         params,
@@ -1941,6 +3819,9 @@ fn is_ignored_native_binary_host(host: &str) -> bool {
         "garmin.com",
         "wikipedia.org",
         "microsoft.com",
+        "learn.microsoft.com",
+        "swagger.io",
+        "fishshell.com",
         "adobe.com",
         "prismjs.com",
         "9p.io",
@@ -1965,6 +3846,23 @@ fn is_ignored_native_binary_host(host: &str) -> bool {
         .any(|d| h == *d || (h.ends_with(d) && h.as_bytes().get(h.len() - d.len() - 1) == Some(&b'.')))
 }
 
+fn is_rust_source_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    if lower.ends_with(".rs") || lower.starts_with("mod.rs") || lower.starts_with("lib.rs") || lower.starts_with("main.rs") {
+        return true;
+    }
+    if let Some(pos) = lower.find(".rs") {
+        let after = &seg[pos + 3..];
+        if after.is_empty()
+            || !after.as_bytes()[0].is_ascii_alphabetic()
+            || after.as_bytes()[0].is_ascii_uppercase()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn normalize_native_binary_route(raw: &str) -> Option<String> {
     if !raw.starts_with('/') {
         return None;
@@ -1972,6 +3870,15 @@ fn normalize_native_binary_route(raw: &str) -> Option<String> {
     let path_only = raw.split(['?', '#']).next()?;
     let trimmed = path_only.trim_end_matches('/');
     if trimmed.len() < 5 || trimmed.len() > 80 {
+        return None;
+    }
+
+    let trimmed_lower = trimmed.to_ascii_lowercase();
+    // Filter Azure Storage REST documentation paths embedded in Azure SDKs (`rclone`, etc.)
+    // and Rust source tree paths (`src/*.rs`, `mod.rs*`).
+    if trimmed_lower.starts_with("/rest/api/storageservices")
+        || trimmed_lower.contains("/src/") && trimmed_lower.contains(".rs")
+    {
         return None;
     }
 
@@ -1985,6 +3892,9 @@ fn normalize_native_binary_route(raw: &str) -> Option<String> {
     let mut has_static_seg = false;
     for (idx, seg) in raw_segs.iter().enumerate() {
         let is_last = idx + 1 == raw_segs.len();
+        if is_rust_source_segment(seg) {
+            return None;
+        }
         let seg_str = if is_last {
             trim_glued_binary_segment_suffix(seg)?
         } else {
@@ -1996,6 +3906,7 @@ fn normalize_native_binary_route(raw: &str) -> Option<String> {
             || seg_str.contains("..")
             || seg_str.starts_with(['-', '.'])
             || seg_str.ends_with(['-', '.'])
+            || is_rust_source_segment(seg_str)
         {
             return None;
         }
@@ -2155,7 +4066,8 @@ fn has_glued_digit_word(seg: &str) -> bool {
 /// Trims Go/Rust `.rodata` glued suffixes from the final path segment (e.g. `heapprofShutting` ->
 /// `heapprof`, `fileHost` -> `file`, `deviceAccess-Control-Allow-Methods` -> `device`,
 /// `langX-Syncthing-ID` -> `lang`, `embeddingsFound` -> `embeddings`, `searchSearch` -> `search`,
-/// `downloaddownload` -> `download`, `itemsprotobytes` -> `items`, `field_info.protoerror` -> `None`).
+/// `downloaddownload` -> `download`, `itemsprotobytes` -> `items`, `2.0The` -> `2.0`,
+/// `field_info.protoerror` -> `None`).
 /// Returns `None` if the segment is pure binary noise.
 fn trim_glued_binary_segment_suffix(seg: &str) -> Option<&str> {
     if seg.starts_with('{') || seg.starts_with(':') {
@@ -2200,9 +4112,22 @@ fn trim_glued_binary_segment_suffix(seg: &str) -> Option<&str> {
     }
 
     let bytes = seg.as_bytes();
-    // Look for a lowercase-to-uppercase boundary indicating a glued Go/Rust string literal,
-    // HTTP header, or error message (e.g. `heapprofShutting`, `fileHost`, `embeddingsFound`).
+    // Look for a digit-to-uppercase or lowercase-to-uppercase boundary indicating a glued
+    // Go/Rust string literal, HTTP header, or error message (e.g. `2.0The`, `heapprofShutting`,
+    // `fileHost`, `embeddingsFound`).
     for i in 2..bytes.len() {
+        if bytes[i - 1].is_ascii_digit() && bytes[i].is_ascii_uppercase() {
+            let tail = &seg[i..];
+            if tail.len() == 1 {
+                return None;
+            }
+            let prefix = seg[..i].trim_end_matches(['-', '_', '.']);
+            return if prefix.len() >= 2 {
+                Some(prefix)
+            } else {
+                None
+            };
+        }
         if bytes[i - 1].is_ascii_lowercase() && bytes[i].is_ascii_uppercase() {
             let tail = &seg[i..];
             // Single trailing uppercase char (`feedH`, `liceH`) is x86-64 machine code noise:
@@ -2211,14 +4136,30 @@ fn trim_glued_binary_segment_suffix(seg: &str) -> Option<&str> {
                 return None;
             }
             // If the tail starts with an HTTP header, multi-cap acronym, duplicate word
-            // (e.g. `searchSearch`), or capitalized status/error word glued onto a lowercase
-            // route segment, trim at the boundary.
+            // (e.g. `searchSearch`), or capitalized status/error/prose word glued onto a
+            // lowercase route segment, trim at the boundary.
             let is_glued_tail = tail.contains('-')
                 || tail.bytes().take(2).all(|b| b.is_ascii_uppercase())
                 || (i >= 4 && tail.eq_ignore_ascii_case(&seg[..i]))
                 || matches!(
                     tail,
-                    "Host"
+                    "The"
+                        | "This"
+                        | "That"
+                        | "There"
+                        | "These"
+                        | "When"
+                        | "Where"
+                        | "Which"
+                        | "While"
+                        | "Must"
+                        | "Should"
+                        | "Please"
+                        | "Note"
+                        | "Warning"
+                        | "Fatal"
+                        | "Panic"
+                        | "Host"
                         | "Error"
                         | "Invalid"
                         | "Shutting"
@@ -2245,6 +4186,9 @@ fn trim_glued_binary_segment_suffix(seg: &str) -> Option<&str> {
                 )
                 || tail.starts_with("Access-Control")
                 || tail.starts_with("Content-Type")
+                || tail.starts_with("Authorization")
+                || tail.starts_with("User-Agent")
+                || tail.starts_with("Cache-Control")
                 || tail.starts_with("X-Frame")
                 || tail.starts_with("X-Syncthing")
                 || tail.starts_with("X-Accel")
@@ -2969,6 +4913,9 @@ fn is_ignored_desktop_host(host: &str) -> bool {
         "codemirror.net",
         "momentjs.com",
         "unicode.org",
+        "learn.microsoft.com",
+        "swagger.io",
+        "fishshell.com",
     ];
     IGNORED_DOMAINS.iter().any(|d| host_matches_domain(&h, d))
 }
@@ -3030,12 +4977,15 @@ fn normalize_desktop_api_route(raw: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust bounded ZIP reader & macOS plist helpers for `.app.zip` archives
+// Pure-Rust bounded ZIP reader & macOS plist helpers for `.app.zip` / `.zip` / `.jar`
 // ---------------------------------------------------------------------------
 
-struct MacosZipEntry<'a> {
+struct ZipEntryMeta {
     name: String,
-    data: Option<Cow<'a, [u8]>>,
+    compression: u16,
+    comp_size: u64,
+    uncomp_size: u64,
+    local_hdr_off: u64,
 }
 
 const ZIP_SIG_EOCD: u32 = 0x0605_4b50;
@@ -3063,31 +5013,7 @@ fn is_nested_macos_subbundle(lower: &str) -> bool {
         || lower.contains(".bundle/")
 }
 
-fn should_extract_macos_zip_entry(name: &str) -> Option<usize> {
-    let norm = normalize_zip_entry_name(name);
-    if is_ignored_macos_zip_path(&norm) {
-        return None;
-    }
-    let lower = norm.to_ascii_lowercase();
-    if lower.ends_with(".app/contents/info.plist") && !is_nested_macos_subbundle(&lower) {
-        return Some(MAX_MACOS_ZIP_TEXT_BYTES);
-    }
-    if lower.ends_with(".sdef") && lower.contains(".app/contents/resources/") {
-        return Some(MAX_MACOS_ZIP_TEXT_BYTES);
-    }
-    if lower.ends_with(".app/contents/resources/app.asar") && !is_nested_macos_subbundle(&lower) {
-        return Some(MAX_MACOS_ZIP_ASAR_BYTES);
-    }
-    if is_top_level_macos_executable_path(&norm, &lower) {
-        return Some(MAX_MACOS_ZIP_BINARY_BYTES);
-    }
-    None
-}
-
-fn parse_macos_zip_entries<'a>(
-    source_name: &str,
-    bytes: &'a [u8],
-) -> Result<Vec<MacosZipEntry<'a>>, ToolError> {
+fn parse_zip_directory(source_name: &str, bytes: &[u8]) -> Result<Vec<ZipEntryMeta>, ToolError> {
     if bytes.len() < 22 {
         return Err(ToolError::new(
             ErrorKind::Usage,
@@ -3205,17 +5131,32 @@ fn parse_macos_zip_entries<'a>(
         }
 
         let name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
-        let data = if let Some(max_bytes) = should_extract_macos_zip_entry(&name) {
-            extract_zip_entry_payload(bytes, local_hdr_off, compression, comp_size, uncomp_size, max_bytes)
-        } else {
-            None
-        };
-
-        entries.push(MacosZipEntry { name, data });
+        entries.push(ZipEntryMeta {
+            name,
+            compression,
+            comp_size,
+            uncomp_size,
+            local_hdr_off,
+        });
         cursor = next_cursor;
     }
 
     Ok(entries)
+}
+
+fn extract_zip_entry<'a>(
+    archive: &'a [u8],
+    meta: &ZipEntryMeta,
+    max_bytes: usize,
+) -> Option<Cow<'a, [u8]>> {
+    extract_zip_entry_payload(
+        archive,
+        meta.local_hdr_off,
+        meta.compression,
+        meta.comp_size,
+        meta.uncomp_size,
+        max_bytes,
+    )
 }
 
 fn extract_zip_entry_payload<'a>(
@@ -4980,5 +6921,454 @@ mod tests {
         );
         let spec = compile_target_to_clispec(&bundle.target);
         assert_eq!(validate_clispec(&spec).score, 100);
+    }
+
+    fn build_tar_header(name: &str, size: usize, typeflag: u8) -> [u8; 512] {
+        let mut hdr = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        let nlen = name_bytes.len().min(100);
+        hdr[..nlen].copy_from_slice(&name_bytes[..nlen]);
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let sz_octal = format!("{size:011o}\0");
+        hdr[124..136].copy_from_slice(sz_octal.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let chksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let chk_str = format!("{chksum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk_str.as_bytes());
+        hdr
+    }
+
+    fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut tar = Vec::new();
+        for (name, data) in entries {
+            if name.len() > 99 {
+                let rec = format!("{} path={name}\n", name.len() + 7 + 2);
+                // Recompute exact PAX length prefix including its own digit count
+                let mut len = name.len() + 7 + 1;
+                loop {
+                    let s = format!("{len} path={name}\n");
+                    if s.len() == len {
+                        let pax_hdr = build_tar_header("PaxHeader", s.len(), b'x');
+                        tar.extend_from_slice(&pax_hdr);
+                        tar.extend_from_slice(s.as_bytes());
+                        let pad = (512 - (s.len() % 512)) % 512;
+                        tar.extend(std::iter::repeat_n(0u8, pad));
+                        break;
+                    }
+                    len = s.len();
+                }
+                let _ = rec;
+            }
+            let hdr = build_tar_header(name, data.len(), b'0');
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            tar.extend(std::iter::repeat_n(0u8, pad));
+        }
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn build_minimal_jvm_class(utf8_strings: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xcafe_babe_u32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // minor
+        out.extend_from_slice(&61u16.to_be_bytes()); // major (Java 17)
+        // Include 1 CONSTANT_Long (2 slots) + utf8_strings.len() entries => cp_count = 1 + 2 + utf8.len()
+        let cp_count = (1 + 2 + utf8_strings.len()) as u16;
+        out.extend_from_slice(&cp_count.to_be_bytes());
+        // Slot 1 & 2: CONSTANT_Long (tag 5, 8 bytes payload, occupies 2 indices)
+        out.push(5);
+        out.extend_from_slice(&42u64.to_be_bytes());
+        // Remaining slots: CONSTANT_Utf8 (tag 1)
+        for s in utf8_strings {
+            out.push(1);
+            out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn generic_zip_fallback_scans_embedded_pe_and_elf_binaries() {
+        let pe = build_minimal_pe(
+            b"\0http://127.0.0.1:8085\0\
+            X-Gotify-Key\0\
+            /application/{id}/message\0\
+            /client/{id}/delete\0\
+            /api/v1/health\0",
+        );
+        let zip = build_stored_zip(&[
+            ("README.txt", b"Gotify server release"),
+            ("gotify-windows-amd64.exe", &pe),
+        ]);
+
+        let report = inspect_macos_app_zip_bytes(
+            "gotify-windows-amd64.zip",
+            &zip,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(report.executable.as_deref(), Some("gotify-windows-amd64.exe"));
+        assert!(report.api_routes.contains(&"/application/{id}/message".to_string()));
+        assert!(report.api_routes.contains(&"/api/v1/health".to_string()));
+        assert!(matches!(
+            report.auth_detected,
+            AuthFlow::ApiKey { ref name, .. } if name == "X-Gotify-Key"
+        ));
+
+        let bundle = synthesize_from_macos_app_zip_bytes(
+            "gotify",
+            "gotify-windows-amd64.zip",
+            &zip,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "http://127.0.0.1:8085");
+        assert!(matches!(
+            bundle.target.auth,
+            AuthFlow::ApiKey { ref name, ref env_var, .. }
+            if name == "X-Gotify-Key" && env_var == "GOTIFY_API_KEY"
+        ));
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert_eq!(validate_clispec(&spec).score, 100);
+
+        // Also verify generic `.zip` with an ELF binary
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(&[0u8; 56]);
+        elf.extend_from_slice(b"\0https://api.rclone-sync.dev/v1/remotes\0/api/v1/sync/batch\0");
+        let elf_zip = build_stored_zip(&[("bin/rclone", &elf)]);
+        let elf_bundle = synthesize_from_macos_app_zip_bytes(
+            "rclone",
+            "rclone-linux.zip",
+            &elf_zip,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert!(elf_bundle.target.endpoints.iter().any(|e| {
+            e.path_template == "/api/v1/sync/batch" && e.method == "POST"
+        }));
+    }
+
+    #[test]
+    fn tar_gz_reader_scans_embedded_elf_and_pax_long_paths() {
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(&[0u8; 56]);
+        elf.extend_from_slice(
+            b"\0http://127.0.0.1:6333\0\
+            api-key\0\
+            /api/v1/collections/create\0\
+            /api/v1/collections/{name}/delete\0\
+            /metrics\0",
+        );
+        let long_path = format!(
+            "qdrant-v1.12.0-x86_64-unknown-linux-gnu/{}/bin/qdrant",
+            "very-long-release-subdirectory-segment".repeat(3)
+        );
+        let tgz = build_tar_gz(&[("README.md", b"Qdrant vector database"), (&long_path, &elf)]);
+
+        let report =
+            inspect_tar_gz_bytes("qdrant-linux.tar.gz", &tgz, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.api_routes.contains(&"/api/v1/collections/create".to_string()));
+        assert!(report.api_routes.contains(&"/metrics".to_string()));
+        assert!(matches!(
+            report.auth_detected,
+            AuthFlow::ApiKey { ref name, .. } if name == "api-key"
+        ));
+
+        let bundle = synthesize_from_tar_gz_bytes(
+            "qdrant",
+            "qdrant-linux.tar.gz",
+            &tgz,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "http://127.0.0.1:6333");
+        assert!(bundle.target.endpoints.iter().any(|e| {
+            e.path_template == "/api/v1/collections/create" && e.method == "POST"
+        }));
+        assert!(bundle.target.endpoints.iter().any(|e| {
+            e.path_template == "/api/v1/collections/{name}/delete"
+                && e.method == "DELETE"
+                && e.destructive
+        }));
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert_eq!(validate_clispec(&spec).score, 100);
+    }
+
+    #[test]
+    fn unpacked_macos_app_directory_inspects_and_synthesizes() {
+        let unique = format!(
+            "cli-anything-test-app-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let app_dir = std::env::temp_dir().join(format!("{unique}.app"));
+        let contents = app_dir.join("Contents");
+        let macos = contents.join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>io.example.UnpackedApp</string>
+  <key>CFBundleName</key><string>UnpackedApp</string>
+  <key>CFBundleShortVersionString</key><string>3.0.1</string>
+  <key>CFBundleExecutable</key><string>UnpackedApp</string>
+</dict></plist>"#;
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+
+        let mut macho = 0xcffa_edfeu32.to_be_bytes().to_vec();
+        macho.extend_from_slice(
+            b"\0https://api.unpacked.dev/v1/notes\0\
+            Authorization: Bearer\0\
+            /api/v1/notes/create\0",
+        );
+        std::fs::write(macos.join("UnpackedApp"), &macho).unwrap();
+
+        let report = inspect_macos_app_dir(&app_dir, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.app_name.as_deref(), Some("UnpackedApp"));
+        assert_eq!(report.bundle_id.as_deref(), Some("io.example.UnpackedApp"));
+        assert!(report.api_routes.contains(&"/api/v1/notes/create".to_string()));
+        assert!(matches!(report.auth_detected, AuthFlow::BearerToken { .. }));
+
+        let bundle =
+            synthesize_from_macos_app_dir("unpacked", &app_dir, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        assert!(bundle.target.endpoints.iter().any(|e| {
+            e.path_template == "/api/v1/notes/create" && e.method == "POST"
+        }));
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert_eq!(validate_clispec(&spec).score, 100);
+
+        let _ = std::fs::remove_dir_all(&app_dir);
+    }
+
+    #[test]
+    fn jvm_jar_extracts_class_constant_pool_utf8_routes_and_urls() {
+        let class_bytes = build_minimal_jvm_class(&[
+            "com/example/KarateRunner",
+            "https://api.karate-service.io/v1/tests",
+            "/api/v1/scenarios/run",
+            "/api/v1/reports/{id}/delete",
+            "X-API-Key",
+        ]);
+        let strings = parse_jvm_class_utf8_strings(&class_bytes);
+        assert!(strings.contains(&"/api/v1/scenarios/run".to_string()));
+        assert!(strings.contains(&"https://api.karate-service.io/v1/tests".to_string()));
+
+        let jar = build_stored_zip(&[
+            ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMain-Class: com.example.KarateRunner\r\n"),
+            ("com/example/KarateRunner.class", &class_bytes),
+        ]);
+
+        let report =
+            inspect_jvm_archive_bytes("karate.jar", &jar, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.format, "jvm-jar");
+        assert!(report.origins.contains(&"https://api.karate-service.io".to_string()));
+        assert!(report.endpoints.contains(&"/v1/tests".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/scenarios/run".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/reports/{id}/delete".to_string()));
+        assert!(matches!(
+            report.auth_detected,
+            AuthFlow::ApiKey { ref name, .. } if name == "X-API-Key"
+        ));
+
+        let bundle = synthesize_from_jvm_archive_bytes(
+            "karate",
+            "karate.jar",
+            &jar,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "https://api.karate-service.io");
+        assert!(bundle.target.endpoints.iter().any(|e| {
+            e.path_template == "/api/v1/scenarios/run" && e.method == "POST"
+        }));
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert_eq!(validate_clispec(&spec).score, 100);
+    }
+
+    #[test]
+    fn pyinstaller_carchive_zlib_entries_are_scanned_in_pe_binaries() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let script = b"BASE = 'https://api.pytool.io'\nROUTE = '/api/v1/jobs/submit'\nHDR = 'Authorization: Bearer'\n";
+        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::default());
+        zenc.write_all(script).unwrap();
+        let compressed = zenc.finish().unwrap();
+
+        let mut pe = build_minimal_pe(b"\0stub\0");
+        let pkg_start = pe.len();
+        let entry_pos = 0u32;
+        pe.extend_from_slice(&compressed);
+
+        let toc_off = (pe.len() - pkg_start) as u32;
+        let name = b"main.py\0";
+        let entry_len = (18 + name.len()) as u32;
+        pe.extend_from_slice(&entry_len.to_be_bytes());
+        pe.extend_from_slice(&entry_pos.to_be_bytes());
+        pe.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        pe.extend_from_slice(&(script.len() as u32).to_be_bytes());
+        pe.push(1); // zlib compressed
+        pe.push(b's'); // script
+        pe.extend_from_slice(name);
+        let toc_len = (pe.len() - pkg_start - toc_off as usize) as u32;
+
+        // 88-byte PyInstaller v2.1+ cookie
+        let pkg_len = (pe.len() - pkg_start + 88) as u32;
+        pe.extend_from_slice(PYINSTALLER_MAGIC);
+        pe.extend_from_slice(&pkg_len.to_be_bytes());
+        pe.extend_from_slice(&toc_off.to_be_bytes());
+        pe.extend_from_slice(&toc_len.to_be_bytes());
+        pe.extend_from_slice(&312u32.to_be_bytes()); // pyvers
+        pe.extend(std::iter::repeat_n(0u8, 64)); // pylibname
+
+        let report =
+            inspect_native_binary_bytes("pytool.exe", &pe, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.origins.contains(&"https://api.pytool.io".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/jobs/submit".to_string()));
+        assert!(matches!(report.auth_detected, AuthFlow::BearerToken { .. }));
+    }
+
+    #[test]
+    fn native_auth_and_http_method_inference_cover_all_patterns() {
+        // Test `/api/auth/signin` + HTTP methods (POST/PUT/PATCH/DELETE/GET)
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(&[0u8; 56]);
+        elf.extend_from_slice(
+            b"\0http://127.0.0.1:5230\0\
+            /api/auth/signin\0\
+            /api/v1/tokens/revoke\0\
+            /api/v1/plugins/disable\0\
+            /api/v1/items/batch\0\
+            /api/v1/files/upload\0\
+            /api/v1/users/create\0\
+            /api/v1/users/{id}/update\0\
+            /api/v1/users/{id}/replace\0\
+            /api/v1/users/{id}/delete\0\
+            /api/v1/status\0",
+        );
+
+        let bundle = synthesize_from_native_binary_bytes(
+            "memos",
+            "memos",
+            &elf,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert!(matches!(
+            bundle.target.auth,
+            AuthFlow::BearerToken { ref env_var, refresh_url: Some(ref url) }
+            if env_var == "MEMOS_TOKEN" && url == "http://127.0.0.1:5230/api/auth/signin"
+        ));
+
+        let method_of = |path: &str| -> (&str, bool) {
+            let ep = bundle
+                .target
+                .endpoints
+                .iter()
+                .find(|e| e.path_template == path)
+                .unwrap();
+            (ep.method.as_str(), ep.destructive)
+        };
+        assert_eq!(method_of("/api/auth/signin"), ("POST", false));
+        assert_eq!(method_of("/api/v1/tokens/revoke"), ("POST", true));
+        assert_eq!(method_of("/api/v1/plugins/disable"), ("POST", true));
+        assert_eq!(method_of("/api/v1/items/batch"), ("POST", false));
+        assert_eq!(method_of("/api/v1/files/upload"), ("POST", false));
+        assert_eq!(method_of("/api/v1/users/create"), ("POST", false));
+        assert_eq!(method_of("/api/v1/users/{id}/update"), ("PATCH", false));
+        assert_eq!(method_of("/api/v1/users/{id}/replace"), ("PUT", false));
+        assert_eq!(method_of("/api/v1/users/{id}/delete"), ("DELETE", true));
+        assert_eq!(method_of("/api/v1/status"), ("GET", false));
+
+        // Test HTTP Basic auth
+        let mut basic_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        basic_elf.extend_from_slice(&[0u8; 56]);
+        basic_elf.extend_from_slice(b"\0Authorization: Basic\0/api/v1/ping\0");
+        let basic_rep =
+            inspect_native_binary_bytes("traefik", &basic_elf, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(matches!(basic_rep.auth_detected, AuthFlow::BasicAuth { .. }));
+
+        // Test OAuth2 auth
+        let mut oauth_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        oauth_elf.extend_from_slice(&[0u8; 56]);
+        oauth_elf.extend_from_slice(
+            b"\0https://auth.example-app.dev/oauth/authorize\0/v1/oauth/authorize\0/v1/oauth/token\0",
+        );
+        let oauth_rep =
+            inspect_native_binary_bytes("gh", &oauth_elf, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(matches!(oauth_rep.auth_detected, AuthFlow::OAuth2Pkce { .. }));
+    }
+
+    #[test]
+    fn rodata_bleed_rust_paths_noise_and_localhost_deprioritization() {
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(&[0u8; 56]);
+        elf.extend_from_slice(
+            b"\0http://localhost:1420\0\
+            http://localhost:4317\0\
+            http://localhost:4646\0\
+            http://localhost:11434\0\
+            https://api.myservice.io/v1/widgets\0\
+            https://learn.microsoft.com/rest/api/storageservices/get-blob\0\
+            https://swagger.io/specification/\0\
+            https://fishshell.com/docs/current/\0\
+            /rest/api/storageservices/put-blob\0\
+            /api/v1/log/entries\0\
+            /api/2.0The\0\
+            /api/v1/mod.rsCannot\0\
+            /api/src/router.rs\0\
+            /api/v1/statusThe\0",
+        );
+
+        let report =
+            inspect_native_binary_bytes("gh-cli", &elf, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.origins.contains(&"https://api.myservice.io".to_string()));
+        assert!(!report.origins.iter().any(|o| {
+            o.contains("microsoft.com") || o.contains("swagger.io") || o.contains("fishshell.com")
+        }));
+        assert!(report.endpoints.contains(&"/api/2.0".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/status".to_string()));
+        assert!(!report.endpoints.iter().any(|e| {
+            e.contains("storageservices")
+                || e.contains("/log/entries")
+                || e.contains("mod.rs")
+                || e.contains(".rs")
+                || e.contains("2.0The")
+                || e.contains("statusThe")
+        }));
+
+        // Verify base_url deprioritizes Vite (:1420), OTLP (:4317), Nomad (:4646), Ollama (:11434)
+        let bundle = synthesize_from_native_binary_bytes(
+            "myservice",
+            "gh-cli",
+            &elf,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "https://api.myservice.io");
+
+        // Verify Rekor binary itself KEEPS `/api/v1/log/entries`
+        let rekor_report =
+            inspect_native_binary_bytes("rekor-server", &elf, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(rekor_report.endpoints.contains(&"/api/v1/log/entries".to_string()));
     }
 }
