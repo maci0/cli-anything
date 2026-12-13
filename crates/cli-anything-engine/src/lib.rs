@@ -6,25 +6,51 @@
 
 pub mod diagnostics;
 pub mod gate;
+pub mod plugins;
+pub mod refine;
 pub mod replay_verify;
+pub mod safefile;
+pub mod scorer;
+pub mod setup;
+pub mod skill_eval;
 pub mod tools;
 pub mod workspace;
 
-pub use cli_anything_codegen::{GeneratedArtifacts, SkillBudget, SkillLintReport};
-pub use cli_anything_inspect::InspectionSummary;
-pub use cli_anything_wire::WireDiffReport;
+pub use cli_anything_codegen::{DistArtifacts, GeneratedArtifacts, SkillBudget, SkillLintReport};
+pub use cli_anything_inspect::{FusionConflict, InspectionSummary};
+pub use cli_anything_wire::{
+    DriftEntry, DriftKind, DriftReport, ShadowMismatch, ShadowReport, WireDiffReport,
+};
 pub use diagnostics::{DoctorCheck, DoctorReport, FullSelftestReport, doctor_report, run_full_selftest};
 pub use gate::{GateCheckResult, GateReport, run_workspace_gate};
+pub use plugins::{PluginEntry, PluginsReport, list_workspace_plugins};
+pub use refine::{
+    RefineReport, RuleEntry, add_workspace_rule, list_workspace_rules, refine_workspace,
+    waive_workspace_obligation,
+};
 pub use replay_verify::{ReplayVerificationReport, replay_workspace_cassettes};
+pub use safefile::{
+    CheckpointEntry, WorkspaceLock, acquire_workspace_lock, append_checkpoint,
+    atomic_write_checked, load_checkpoints,
+};
+pub use scorer::{BinaryScorecard, RuntimeProbeResult, score_binary};
+pub use setup::{SetupAction, SetupReport, setup_agent_skill};
+pub use skill_eval::{SkillEvalCaseResult, SkillEvalReport, run_workspace_skill_eval};
 pub use tools::{ToolMeta, all_tools, find_tool, tools_for_families};
 pub use workspace::{
     ObligationItem, ObligationsReport, SynthesizeResult, WorkspaceConfig, generate_for_workspace,
-    synthesize_workspace, workspace_obligations,
+    import_pcap_to_workspace, synthesize_workspace, workspace_obligations,
 };
 
 use cli_anything_evidence::{ErrorKind, ToolError};
-use cli_anything_ir::{CliSpecDocument, ConformanceReport, PolicyMode, validate_clispec};
-use cli_anything_wire::{NormalizerConfig, diff_exchanges, load_cassette_jsonl};
+use cli_anything_ir::{
+    CliSpecDocument, ConformanceReport, PolicyMode, TargetSpec, compile_target_to_clispec,
+    validate_clispec,
+};
+use cli_anything_wire::{
+    NormalizerConfig, classify_drift, diff_exchanges, load_cassette_jsonl, render_drift_markdown,
+    run_shadow_compare,
+};
 use std::fs;
 use std::path::Path;
 
@@ -116,6 +142,126 @@ pub fn diff_cassette_files(
         ..NormalizerConfig::default()
     };
     Ok(diff_exchanges(&expected, &actual, &cfg))
+}
+
+/// Replays the workspace's locked baseline cassette against local loopback replay and
+/// optionally compares against a candidate/live upstream cassette, classifying drift
+/// and writing `reports/drift-report.md` atomically.
+pub fn run_workspace_drift(
+    ws_dir: &Path,
+    candidate_cassette: Option<&Path>,
+) -> Result<DriftReport, ToolError> {
+    let (_cassette_file, baseline) = replay_verify::load_workspace_cassette(ws_dir)?;
+    let (expected_http1, actual_replayed) = replay_verify::replay_exchanges_locally(&baseline)?;
+
+    let candidate_exchanges = match candidate_cassette {
+        Some(path) => {
+            let mut exs = load_cassette_jsonl(path)?;
+            for ex in &mut exs {
+                ex.request.protocol = cli_anything_ir::TransportProtocol::Http11;
+                ex.request.content_encoding = cli_anything_ir::ContentEncoding::Identity;
+                ex.response.protocol = cli_anything_ir::TransportProtocol::Http11;
+                ex.response.content_encoding = cli_anything_ir::ContentEncoding::Identity;
+            }
+            Some(exs)
+        }
+        None => None,
+    };
+
+    let report = classify_drift(
+        "captured",
+        &expected_http1,
+        candidate_exchanges.as_deref(),
+        &actual_replayed,
+        &NormalizerConfig::default(),
+    );
+
+    let md = render_drift_markdown(&report);
+    atomic_write_checked(&ws_dir.join("reports/drift-report.md"), md.as_bytes(), false)?;
+
+    Ok(report)
+}
+
+/// Runs strictly read-only (`GET`, `HEAD`, `OPTIONS`) shadow comparison over the workspace's
+/// locked cassette exchanges against `primary_url` and `candidate_url`.
+pub fn run_workspace_shadow(
+    ws_dir: &Path,
+    primary_url: &str,
+    candidate_url: &str,
+) -> Result<ShadowReport, ToolError> {
+    let (_cassette_file, exchanges) = replay_verify::load_workspace_cassette(ws_dir)?;
+    let readonly_exchanges: Vec<_> = exchanges
+        .into_iter()
+        .filter(|ex| {
+            matches!(
+                ex.request.method.to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS"
+            )
+        })
+        .collect();
+
+    run_shadow_compare(
+        primary_url,
+        candidate_url,
+        &readonly_exchanges,
+        &NormalizerConfig::default(),
+    )
+}
+
+/// Computes `SKILL.md` word/token metrics and `clispec` v0.3 score for `ws_dir` and
+/// emits hardened release workflow, Homebrew formula, `mise.toml`, CycloneDX SBOM, and
+/// registry manifest under `<ws_dir>/dist/`.
+pub fn generate_workspace_dist(ws_dir: &Path) -> Result<DistArtifacts, ToolError> {
+    let ir_path = ws_dir.join("specs/target-ir.json");
+    let raw_ir = fs::read_to_string(&ir_path).map_err(|e| {
+        ToolError::new(
+            ErrorKind::NotFound,
+            format!("cannot read workspace TargetSpec '{}': {e}", ir_path.display()),
+        )
+    })?;
+    let target: TargetSpec = serde_json::from_str(&raw_ir).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("invalid TargetSpec JSON in '{}': {e}", ir_path.display()),
+        )
+    })?;
+
+    let clispec_path = ws_dir.join("specs/clispec.v0.3.json");
+    let spec: CliSpecDocument = match fs::read_to_string(&clispec_path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("invalid clispec JSON in '{}': {e}", clispec_path.display()),
+            )
+        })?,
+        Err(_) => compile_target_to_clispec(&target),
+    };
+    let clispec_score = validate_clispec(&spec).score;
+
+    let skill_path = ws_dir
+        .join("generated/skills")
+        .join(&target.cli_name)
+        .join("SKILL.md");
+    let (skill_words, skill_tokens) = match fs::read_to_string(&skill_path) {
+        Ok(content) => {
+            let lint = cli_anything_codegen::lint_skill(
+                &content,
+                Some(&spec),
+                &SkillBudget::default(),
+            );
+            (lint.body_words, lint.estimated_tokens)
+        }
+        Err(_) => (0, 0),
+    };
+
+    cli_anything_codegen::generate_dist_artifacts(
+        &target,
+        &spec,
+        skill_words,
+        skill_tokens,
+        clispec_score,
+        ws_dir,
+    )
 }
 
 #[cfg(test)]
@@ -450,5 +596,269 @@ mod tests {
         assert_eq!(diff.exchanges_compared, 4);
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn safefile_atomic_write_lockfile_and_checkpoints() {
+        let ws = temp_ws("safefile");
+
+        // Regular write + mode_600 check on Unix.
+        let secret_cfg = ws.join("creds.json");
+        atomic_write_checked(&secret_cfg, b"{\"ok\":true}\n", true).unwrap();
+        assert_eq!(fs::read_to_string(&secret_cfg).unwrap(), "{\"ok\":true}\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secret_cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Symlink refusal (TOCTOU guard).
+            let link_path = ws.join("link.json");
+            std::os::unix::fs::symlink(&secret_cfg, &link_path).unwrap();
+            let err = atomic_write_checked(&link_path, b"hack", false).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::PolicyDenied);
+        }
+
+        // WorkspaceLock acquires exclusively and drops cleanly.
+        {
+            let lock = acquire_workspace_lock(&ws).unwrap();
+            assert!(lock.lock_path().is_file());
+            let conflict = acquire_workspace_lock(&ws).unwrap_err();
+            assert_eq!(conflict.kind, ErrorKind::Conflict);
+        }
+        assert!(!ws.join(".cli-anything.lock").exists());
+        let lock2 = acquire_workspace_lock(&ws).unwrap();
+        drop(lock2);
+
+        // JSONL checkpoints round-trip & stay <= 1 MiB.
+        assert!(load_checkpoints(&ws).unwrap().is_empty());
+        append_checkpoint(
+            &ws,
+            &CheckpointEntry {
+                step: "synthesize".to_string(),
+                status: "ok".to_string(),
+                detail: "4 endpoints".to_string(),
+                timestamp_unix: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        append_checkpoint(
+            &ws,
+            &CheckpointEntry {
+                step: "generate".to_string(),
+                status: "ok".to_string(),
+                detail: "8 files".to_string(),
+                timestamp_unix: 1_700_000_010,
+            },
+        )
+        .unwrap();
+        let loaded = load_checkpoints(&ws).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].step, "synthesize");
+        assert_eq!(loaded[1].step, "generate");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn score_binary_probes_mock_cli_and_detects_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_ws("scorer");
+        let ws = dir.join("ws");
+        synthesize_workspace(&sample_har_path(), "acme-todo", &ws, PolicyMode::CleanRoom).unwrap();
+        let clispec_raw = fs::read_to_string(ws.join("specs/clispec.v0.3.json")).unwrap();
+        let clispec_file = dir.join("schema.json");
+        fs::write(&clispec_file, &clispec_raw).unwrap();
+
+        // Build a compliant mock binary script.
+        let good_bin = dir.join("mock-cli");
+        let good_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--help\" ]; then echo \"Usage: mock-cli [schema|completions]\"; exit 0; fi\n\
+             if [ \"$1\" = \"schema\" ]; then cat \"{}\"; exit 0; fi\n\
+             if [ \"$1\" = \"-o\" ] && [ \"$2\" = \"text\" ] && [ \"$3\" = \"schema\" ]; then echo \"schema text ok\"; exit 0; fi\n\
+             if [ \"$1\" = \"completions\" ] && [ \"$2\" = \"bash\" ]; then echo \"complete -W schema mock-cli\"; exit 0; fi\n\
+             if [ \"$1\" = \"-o\" ] && [ \"$2\" = \"json\" ] && [ \"$3\" = \"completions\" ]; then echo \"complete -W schema mock-cli\"; exit 0; fi\n\
+             if [ \"$1\" = \"-o\" ] && [ \"$2\" = \"json\" ]; then echo '{{\"error\":{{\"kind\":\"usage\",\"message\":\"unknown command\",\"exit_code\":2}}}}' >&2; exit 2; fi\n\
+             exit 2\n",
+            clispec_file.display()
+        );
+        fs::write(&good_bin, good_script).unwrap();
+        fs::set_permissions(&good_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let card = score_binary(&good_bin).unwrap();
+        assert!(card.passed, "expected compliant mock binary to pass: {:#?}", card);
+        assert_eq!(card.static_score, 100);
+        assert_eq!(card.runtime_score, 100);
+        assert_eq!(card.overall_score, 100);
+        assert!(card.probes.len() >= 4);
+
+        // Build a broken mock binary that emits ANSI escapes in `-o text` and bad error envelope.
+        let bad_bin = dir.join("bad-cli");
+        let bad_script = "#!/bin/sh\n\
+            if [ \"$1\" = \"--help\" ]; then echo \"no subcommands here\"; exit 0; fi\n\
+            if [ \"$1\" = \"-o\" ] && [ \"$2\" = \"text\" ]; then printf '\\033[31mred\\033[0m\\n'; exit 0; fi\n\
+            echo 'not json' >&2; exit 1\n";
+        fs::write(&bad_bin, bad_script).unwrap();
+        fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_card = score_binary(&bad_bin).unwrap();
+        assert!(!bad_card.passed);
+        assert_eq!(bad_card.runtime_score, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refine_rules_waive_setup_skill_eval_plugins_drift_dist_and_pcap() {
+        let dir = temp_ws("r5r6");
+        let ws = dir.join("ws");
+        synthesize_workspace(&sample_har_path(), "acme-todo", &ws, PolicyMode::CleanRoom).unwrap();
+
+        // 1. Rules add & list.
+        let added_rule = add_workspace_rule(&ws, "Always include X-Client-Version header").unwrap();
+        assert!(added_rule.id.starts_with("rule_"));
+        let rules = list_workspace_rules(&ws).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].text, "Always include X-Client-Version header");
+
+        // 2. Waive pending obligation.
+        let waived = waive_workspace_obligation(
+            &ws,
+            "unk_rate_limit",
+            "Verified 429 Retry-After offline in chaos suite",
+        )
+        .unwrap();
+        assert_eq!(waived.status, "waived");
+        assert!(workspace_obligations(&ws).unwrap().all_satisfied);
+
+        // 3. Refine workspace with new OpenAPI JSON adding `/v1/projects`.
+        let extra_openapi = dir.join("extra-openapi.json");
+        fs::write(
+            &extra_openapi,
+            r#"{
+              "openapi": "3.0.3",
+              "info": { "title": "Acme Extra", "version": "1.0.0" },
+              "servers": [{ "url": "https://api.acme-todos.example" }],
+              "paths": {
+                "/v1/projects": {
+                  "get": { "summary": "List projects" }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let refine_rep = refine_workspace(&ws, &extra_openapi, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(refine_rep.added_endpoints, vec!["projects list".to_string()]);
+        assert_eq!(refine_rep.rules_preserved, 1);
+        assert!(refine_rep.task_md_path.is_file());
+        assert!(!load_checkpoints(&ws).unwrap().is_empty());
+
+        // 4. Generate CLI + SKILL.md, then run offline skill eval.
+        let artifacts = generate_for_workspace(&ws).unwrap();
+        let eval = run_workspace_skill_eval(&ws).unwrap();
+        assert!(eval.passed, "skill eval failed: {:#?}", eval);
+        assert_eq!(eval.pass_rate_pct, 100);
+        assert!(eval.skill_words <= 200);
+        assert!(eval.skill_tokens <= 450);
+
+        // 5. Cross-agent skill setup (dry-run + real apply across all 6 clients).
+        let skill_dir = artifacts.skill_path.parent().unwrap();
+        let dest_root = dir.join("agent-home");
+        let dry = setup_agent_skill(skill_dir, &dest_root, &[], true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.actions.len(), 6);
+        assert!(dry.actions.iter().all(|a| !a.applied));
+        assert!(!dest_root.exists());
+
+        let applied = setup_agent_skill(skill_dir, &dest_root, &[], false).unwrap();
+        assert!(!applied.dry_run);
+        assert_eq!(applied.actions.len(), 6);
+        assert!(applied.actions.iter().all(|a| a.applied));
+        assert!(dest_root.join(".claude/skills/acme-todo/SKILL.md").is_file());
+        assert!(dest_root.join(".claude/skills/acme-todo/references/workflows.md").is_file());
+        assert!(dest_root.join(".agents/skills/acme-todo/SKILL.md").is_file());
+        assert!(dest_root.join(".gemini/skills/acme-todo/SKILL.md").is_file());
+        assert!(dest_root.join(".opencode/skills/acme-todo/SKILL.md").is_file());
+        assert!(dest_root.join(".cursor/rules/acme-todo.mdc").is_file());
+        assert!(dest_root.join("skills/acme-todo/SKILL.md").is_file());
+
+        // 6. Plugins registry + SHA-256 verification.
+        let wasm_file = ws.join("plugins/decoder.wasm");
+        atomic_write_checked(&wasm_file, b"\0asm\x01\0\0\0", false).unwrap();
+        let good_sha = cli_anything_evidence::sha256_hex(b"\0asm\x01\0\0\0");
+        let mut cfg_toml = fs::read_to_string(ws.join("cli-anything.toml")).unwrap();
+        cfg_toml.push_str(&format!(
+            "\n[[plugins.mcp]]\nid = \"helper-mcp\"\ncommand = \"npx helper-mcp\"\n\n\
+             [[plugins.wasm]]\nid = \"proto-dec\"\npath = \"plugins/decoder.wasm\"\nsha256 = \"{good_sha}\"\n\n\
+             [[plugins.wasm]]\nid = \"bad-sha\"\npath = \"plugins/decoder.wasm\"\nsha256 = \"0000\"\n"
+        ));
+        atomic_write_checked(&ws.join("cli-anything.toml"), cfg_toml.as_bytes(), false).unwrap();
+        let plugins_rep = list_workspace_plugins(&ws).unwrap();
+        assert_eq!(plugins_rep.api_version, "cli-anything:plugin@0.1.0");
+        assert_eq!(plugins_rep.plugins.len(), 3);
+        assert!(plugins_rep.plugins.iter().all(|p| p.consent));
+        assert!(plugins_rep.plugins.iter().find(|p| p.id == "proto-dec").unwrap().verified);
+        assert!(!plugins_rep.plugins.iter().find(|p| p.id == "bad-sha").unwrap().verified);
+
+        // 7. Workspace drift (matched + candidate divergence) & reports/drift-report.md.
+        let drift_ok = run_workspace_drift(&ws, None).unwrap();
+        assert!(!drift_ok.has_drift);
+        assert!(ws.join("reports/drift-report.md").is_file());
+
+        // 8. Workspace dist artifacts.
+        let dist = generate_workspace_dist(&ws).unwrap();
+        assert_eq!(dist.files_written.len(), 5);
+        assert!(ws.join("dist/release.yml").is_file());
+        assert!(ws.join("dist/sbom.cdx.json").is_file());
+        assert!(ws.join("dist/registry-entry.json").is_file());
+
+        // 9. PCAP import to workspace.
+        let pcap_bytes = cli_anything_wire::build_synthetic_pcap_for_http(
+            b"GET /v1/widgets HTTP/1.1\r\nHost: api.widgets.example\r\nAccept: application/json\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"items\":[{\"id\":\"w_1\"}]}",
+        );
+        let pcap_path = dir.join("widgets.pcap");
+        fs::write(&pcap_path, &pcap_bytes).unwrap();
+        let pcap_ws = dir.join("pcap-ws");
+        let pcap_res = import_pcap_to_workspace(&pcap_path, "widgets-cli", &pcap_ws).unwrap();
+        assert_eq!(pcap_res.cli_name, "widgets-cli");
+        assert_eq!(pcap_res.endpoints, 1);
+        assert_eq!(pcap_res.cassettes_written, 1);
+        assert_eq!(pcap_res.clispec_score, 100);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_shadow_compares_readonly_exchanges_across_two_servers() {
+        let dir = temp_ws("shadow");
+        let ws = dir.join("ws");
+        synthesize_workspace(&sample_har_path(), "acme-todo", &ws, PolicyMode::CleanRoom).unwrap();
+
+        let (_file, exchanges) = replay_verify::load_workspace_cassette(&ws).unwrap();
+        let readonly: Vec<_> = exchanges
+            .into_iter()
+            .filter(|e| e.request.method.eq_ignore_ascii_case("GET"))
+            .collect();
+        assert!(!readonly.is_empty());
+
+        let primary = cli_anything_wire::ReplayServer::new(readonly.clone())
+            .start()
+            .unwrap();
+        let candidate = cli_anything_wire::ReplayServer::new(readonly)
+            .start()
+            .unwrap();
+
+        let report =
+            run_workspace_shadow(&ws, &primary.base_url(), &candidate.base_url()).unwrap();
+        assert_eq!(report.total_compared, report.matched);
+        assert!(report.mismatches.is_empty());
+
+        primary.shutdown();
+        candidate.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

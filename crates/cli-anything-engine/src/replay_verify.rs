@@ -26,10 +26,10 @@ pub struct ReplayVerificationReport {
     pub diff: WireDiffReport,
 }
 
-/// Starts a local [`ReplayServer`] with the workspace's locked cassette, replays every
-/// recorded request verbatim over TCP to prove wire-level round-trip fidelity, and diffs
-/// expected vs actual exchanges.
-pub fn replay_workspace_cassettes(ws_dir: &Path) -> Result<ReplayVerificationReport, ToolError> {
+/// Loads and verifies the primary locked cassette from `<ws_dir>/cassettes/cases.json`.
+pub(crate) fn load_workspace_cassette(
+    ws_dir: &Path,
+) -> Result<(String, Vec<WireExchange>), ToolError> {
     let cassettes_dir = ws_dir.join("cassettes");
     let cases_path = cassettes_dir.join("cases.json");
     let cases_raw = fs::read_to_string(&cases_path).map_err(|e| {
@@ -57,22 +57,19 @@ pub fn replay_workspace_cassettes(ws_dir: &Path) -> Result<ReplayVerificationRep
 
     let cassette_path = cassettes_dir.join(&cassette_file);
     let exchanges = load_cassette_jsonl(&cassette_path)?;
+    Ok((cassette_file, exchanges))
+}
+
+/// Replays `exchanges` over loopback TCP against an ephemeral [`ReplayServer`], returning
+/// `(expected_http1, actual_exchanges)`.
+pub(crate) fn replay_exchanges_locally(
+    exchanges: &[WireExchange],
+) -> Result<(Vec<WireExchange>, Vec<WireExchange>), ToolError> {
     if exchanges.is_empty() {
-        return Ok(ReplayVerificationReport {
-            passed: true,
-            workspace_dir: ws_dir.to_path_buf(),
-            cassette_file,
-            exchanges_replayed: 0,
-            status_matches: 0,
-            diff: WireDiffReport {
-                matched: true,
-                exchanges_compared: 0,
-                findings: Vec::new(),
-            },
-        });
+        return Ok((Vec::new(), Vec::new()));
     }
 
-    let handle = ReplayServer::new(exchanges.clone()).start()?;
+    let handle = ReplayServer::new(exchanges.to_vec()).start()?;
     let base_url = handle.base_url();
     let host_port = base_url
         .strip_prefix("http://")
@@ -80,7 +77,7 @@ pub fn replay_workspace_cassettes(ws_dir: &Path) -> Result<ReplayVerificationRep
         .to_string();
 
     let mut responses = Vec::with_capacity(exchanges.len());
-    for ex in &exchanges {
+    for ex in exchanges {
         let resp = send_http1_request(&host_port, &ex.request)?;
         responses.push(resp);
     }
@@ -136,6 +133,31 @@ pub fn replay_workspace_cassettes(ws_dir: &Path) -> Result<ReplayVerificationRep
             ex
         })
         .collect();
+
+    Ok((expected_http1, actual_exchanges))
+}
+
+/// Starts a local [`ReplayServer`] with the workspace's locked cassette, replays every
+/// recorded request verbatim over TCP to prove wire-level round-trip fidelity, and diffs
+/// expected vs actual exchanges.
+pub fn replay_workspace_cassettes(ws_dir: &Path) -> Result<ReplayVerificationReport, ToolError> {
+    let (cassette_file, exchanges) = load_workspace_cassette(ws_dir)?;
+    if exchanges.is_empty() {
+        return Ok(ReplayVerificationReport {
+            passed: true,
+            workspace_dir: ws_dir.to_path_buf(),
+            cassette_file,
+            exchanges_replayed: 0,
+            status_matches: 0,
+            diff: WireDiffReport {
+                matched: true,
+                exchanges_compared: 0,
+                findings: Vec::new(),
+            },
+        });
+    }
+
+    let (expected_http1, actual_exchanges) = replay_exchanges_locally(&exchanges)?;
 
     let diff = diff_exchanges(
         &expected_http1,

@@ -3,6 +3,24 @@
 //! Layer 1: Multi-target inspection, target routing, Clean-Room vs Authorized-Deep policy
 //! enforcement, HAR/OpenAPI/JS route synthesis, and auth lifecycle inference.
 
+pub mod cdp;
+pub mod desktop;
+pub mod fuse;
+pub mod graphql;
+pub mod mobile;
+pub mod taint;
+
+pub use cdp::{HydrationExtraction, extract_web_hydration};
+pub use desktop::{
+    AsarReport, inspect_electron_asar_bytes, synthesize_from_dbus_xml, synthesize_from_sdef_xml,
+};
+pub use fuse::{FusionConflict, FusionResult, fuse_specs};
+pub use graphql::{parse_apq_manifest, synthesize_from_graphql_sdl};
+pub use mobile::{
+    AndroidApkReport, IosBundleReport, inspect_android_apk_bytes, inspect_ios_ipa_bytes,
+};
+pub use taint::{TaintEdge, analyze_dataflow_taint};
+
 use cli_anything_evidence::{
     Confidence, CoverageSummary, ErrorKind, EvidenceLedger, EvidenceRecord, ResidualUnknown,
     SourceKind, ToolError,
@@ -54,6 +72,10 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Ios, "ios-bundle")
     } else if lower.ends_with(".asar") {
         (TargetKind::Desktop, "electron-asar")
+    } else if lower.ends_with(".sdef") {
+        (TargetKind::Desktop, "sdef-xml")
+    } else if lower.ends_with(".xml") {
+        (TargetKind::Desktop, "dbus-xml")
     } else if lower.ends_with(".graphql") || lower.ends_with(".gql") {
         (TargetKind::Spec, "graphql-sdl")
     } else if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".ts") {
@@ -87,6 +109,102 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
     let path_str = path.to_string_lossy().into_owned();
     let (kind, format) = classify_input(&path_str);
     enforce_policy(format, policy)?;
+
+    // Binary formats must be read as raw bytes rather than UTF-8 text.
+    match format {
+        "android-apk" => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read target '{}': {e}", path.display()),
+                )
+            })?;
+            let report = inspect_android_apk_bytes(&path_str, &bytes, policy)?;
+            let origins = extract_origins_from_urls(&report.endpoints);
+            let mut unknowns = vec![ResidualUnknown {
+                id: "unk_apk_wire_capture".to_string(),
+                kind: "runtime_wire_capture".to_string(),
+                question: "Static APK inspection discovered candidate endpoints without live wire responses.".to_string(),
+                suggested_action: "Record an authorized HAR or proxy capture to verify auth and schemas (never bypass SSL pinning).".to_string(),
+                resolved: false,
+            }];
+            if report.has_network_security_config {
+                unknowns.push(ResidualUnknown {
+                    id: "unk_apk_pinning".to_string(),
+                    kind: "network_security_config".to_string(),
+                    question: "APK includes a network_security_config.xml; TLS pinning policies may apply.".to_string(),
+                    suggested_action: "Use an authorized debug build or official API credentials; do not bypass SSL pinning.".to_string(),
+                    resolved: false,
+                });
+            }
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: origins,
+                discovered_endpoints: report.endpoints.len(),
+                auth_detected: AuthFlow::None,
+                evidence_count: report.entries.len(),
+                residual_unknowns: unknowns,
+            });
+        }
+        "ios-bundle" => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read target '{}': {e}", path.display()),
+                )
+            })?;
+            let report = inspect_ios_ipa_bytes(&path_str, &bytes, policy)?;
+            let origins = extract_origins_from_urls(&report.endpoints);
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: origins,
+                discovered_endpoints: report.endpoints.len(),
+                auth_detected: AuthFlow::None,
+                evidence_count: report.entries.len(),
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_ipa_wire_capture".to_string(),
+                    kind: "runtime_wire_capture".to_string(),
+                    question: "Static IPA inspection discovered metadata and candidate endpoints without live wire responses.".to_string(),
+                    suggested_action: "Record an authorized HAR capture or supply an OpenAPI spec to verify schemas.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
+        "electron-asar" => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read target '{}': {e}", path.display()),
+                )
+            })?;
+            let report = inspect_electron_asar_bytes(&path_str, &bytes, policy)?;
+            let origins = extract_origins_from_urls(&report.api_routes);
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: origins,
+                discovered_endpoints: report.ipc_channels.len() + report.api_routes.len(),
+                auth_detected: AuthFlow::None,
+                evidence_count: report.files.len(),
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_asar_runtime".to_string(),
+                    kind: "desktop_ipc_schema".to_string(),
+                    question: "Static ASAR inspection discovered IPC channels and routes without runtime payload schemas.".to_string(),
+                    suggested_action: "Verify IPC payload contracts against an authorized Electron session.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
+        _ => {}
+    }
 
     let raw = std::fs::read_to_string(path).map_err(|e| {
         ToolError::new(
@@ -126,6 +244,54 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                 residual_unknowns: bundle.target.unknowns,
             })
         }
+        "graphql-sdl" => {
+            let bundle = synthesize_from_graphql_sdl(
+                "preview",
+                &path_str,
+                &raw,
+                "https://api.example.com/graphql",
+                policy,
+            )?;
+            Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: vec![bundle.target.base_url],
+                discovered_endpoints: bundle.target.endpoints.len(),
+                auth_detected: bundle.target.auth,
+                evidence_count: bundle.ledger.len(),
+                residual_unknowns: bundle.target.unknowns,
+            })
+        }
+        "dbus-xml" => {
+            let bundle = synthesize_from_dbus_xml("preview", &path_str, &raw, policy)?;
+            Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: vec![bundle.target.base_url],
+                discovered_endpoints: bundle.target.endpoints.len(),
+                auth_detected: bundle.target.auth,
+                evidence_count: bundle.ledger.len(),
+                residual_unknowns: bundle.target.unknowns,
+            })
+        }
+        "sdef-xml" => {
+            let bundle = synthesize_from_sdef_xml("preview", &path_str, &raw, policy)?;
+            Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: vec![bundle.target.base_url],
+                discovered_endpoints: bundle.target.endpoints.len(),
+                auth_detected: bundle.target.auth,
+                evidence_count: bundle.ledger.len(),
+                residual_unknowns: bundle.target.unknowns,
+            })
+        }
         "js-bundle" => {
             let routes = extract_js_routes(&raw);
             Ok(InspectionSummary {
@@ -148,10 +314,19 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
         }
         _ => Err(ToolError::new(
             ErrorKind::Usage,
-            format!("format '{format}' is planned in milestone R3; provide a HAR 1.2, OpenAPI JSON, or JS file"),
-        )
-        .with_hint("See docs/ROADMAP.md (R1-R3) for mobile/desktop binary provider milestones")),
+            format!("unsupported inspection format '{format}'; provide a HAR 1.2, OpenAPI JSON, GraphQL SDL, D-Bus XML, .sdef, JS, APK, IPA, or ASAR file"),
+        )),
     }
+}
+
+fn extract_origins_from_urls(urls: &[String]) -> Vec<String> {
+    let mut origins = BTreeSet::new();
+    for raw in urls {
+        if let Ok(u) = url::Url::parse(raw) {
+            origins.insert(u.origin().ascii_serialization());
+        }
+    }
+    origins.into_iter().collect()
 }
 
 /// Synthesizes a canonical [`TargetSpec`] + scrubbed cassettes + [`EvidenceLedger`] from a HAR 1.2 recording.
@@ -860,5 +1035,690 @@ mod tests {
         let js = r#"fetch("/api/v2/projects"); axios.post('/v1/tasks/{id}');"#;
         let routes = extract_js_routes(js);
         assert_eq!(routes, vec!["/api/v2/projects", "/v1/tasks/{id}"]);
+    }
+
+    #[test]
+    fn synthesizes_graphql_sdl_queries_mutations_subscriptions_and_relay_pagination() {
+        let sdl = r#"
+            # Schema comment
+            type PageInfo {
+                hasNextPage: Boolean!
+                endCursor: String
+            }
+            type Todo {
+                id: ID!
+                title: String!
+                done: Boolean!
+            }
+            type TodoEdge {
+                cursor: String!
+                node: Todo!
+            }
+            type TodoConnection {
+                edges: [TodoEdge!]!
+                pageInfo: PageInfo!
+            }
+            type Query {
+                "Fetch a single todo"
+                todo(id: ID!): Todo
+                todos(first: Int = 20, after: String): TodoConnection!
+            }
+            type Mutation {
+                createTodo(title: String!, priority: Int): Todo!
+                deleteTodo(id: ID!): Boolean!
+            }
+            type Subscription {
+                todoUpdated(projectId: ID!): Todo!
+            }
+        "#;
+
+        let bundle = synthesize_from_graphql_sdl(
+            "gql-todo",
+            "schema.graphql",
+            sdl,
+            "https://api.example.com/graphql",
+            PolicyMode::CleanRoom,
+        )
+        .unwrap();
+
+        assert_eq!(bundle.target.kind, TargetKind::Spec);
+        assert_eq!(bundle.target.base_url, "https://api.example.com");
+        assert_eq!(bundle.target.endpoints.len(), 5);
+
+        let todos_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "query todos")
+            .unwrap();
+        assert_eq!(todos_ep.effects, Effects::ReadOnly);
+        assert_eq!(todos_ep.output_kind, OutputKind::Data);
+        assert_eq!(todos_ep.cardinality, Some(Cardinality::Unbounded));
+        let pag = todos_ep.pagination.as_ref().unwrap();
+        assert_eq!(pag.style, PaginationStyle::Cursor);
+        assert_eq!(pag.cursor_field.as_deref(), Some("pageInfo.endCursor"));
+        assert_eq!(pag.cursor_arg.as_deref(), Some("--after"));
+        assert_eq!(pag.limit_arg.as_deref(), Some("--first"));
+
+        let create_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "mutation create-todo")
+            .unwrap();
+        assert_eq!(create_ep.effects, Effects::NonIdempotent);
+        assert!(!create_ep.destructive);
+        assert_eq!(create_ep.params.len(), 2);
+
+        let delete_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "mutation delete-todo")
+            .unwrap();
+        assert_eq!(delete_ep.effects, Effects::NonIdempotent);
+        assert!(delete_ep.destructive);
+
+        let sub_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "subscription todo-updated")
+            .unwrap();
+        assert_eq!(sub_ep.effects, Effects::ReadOnly);
+        assert_eq!(sub_ep.output_kind, OutputKind::Stream);
+    }
+
+    #[test]
+    fn parses_apollo_and_relay_apq_manifests() {
+        let sha1 = "a".repeat(64);
+        let sha2 = "b".repeat(64);
+
+        let apollo_json = format!(
+            r#"{{
+                "format": "apollo-persisted-query-manifest",
+                "version": 1,
+                "operations": [
+                    {{"id": "{sha1}", "name": "GetTodos", "body": "query GetTodos {{ todos {{ id }} }}"}},
+                    {{"id": "{sha2}", "name": "CreateTodo", "body": "mutation CreateTodo {{ createTodo {{ id }} }}"}}
+                ]
+            }}"#
+        );
+        let parsed_apollo = parse_apq_manifest(&apollo_json).unwrap();
+        assert_eq!(
+            parsed_apollo,
+            vec![
+                ("CreateTodo".to_string(), sha2.clone()),
+                ("GetTodos".to_string(), sha1.clone()),
+            ]
+        );
+
+        let relay_json = format!(
+            r#"{{
+                "{sha1}": "query ListProjects {{ projects {{ id }} }}",
+                "DeleteProject": "{sha2}"
+            }}"#
+        );
+        let parsed_relay = parse_apq_manifest(&relay_json).unwrap();
+        assert_eq!(
+            parsed_relay,
+            vec![
+                ("DeleteProject".to_string(), sha2),
+                ("ListProjects".to_string(), sha1),
+            ]
+        );
+    }
+
+    #[test]
+    fn analyzes_cross_exchange_dataflow_taint() {
+        use cli_anything_ir::{OrderedHeader, WireRequest, WireResponse};
+
+        let ex1 = WireExchange {
+            id: "ex_1".to_string(),
+            evidence_id: None,
+            captured_at: None,
+            request: WireRequest {
+                method: "POST".to_string(),
+                url: "https://app.example.com/api/login".to_string(),
+                protocol: Default::default(),
+                headers: Vec::new(),
+                content_encoding: Default::default(),
+                body: WireBody::Empty,
+            },
+            response: WireResponse {
+                status: 200,
+                protocol: Default::default(),
+                headers: vec![
+                    OrderedHeader::new("Set-Cookie", "sid=sess_998877; Path=/; HttpOnly"),
+                    OrderedHeader::new("Set-Cookie", "XSRF-TOKEN=csrf_abc123; Path=/"),
+                ],
+                content_encoding: Default::default(),
+                body: WireBody::Json {
+                    value: serde_json::json!({
+                        "access_token": "tok_live_xyz789",
+                        "id": "usr_42",
+                        "next_cursor": "cur_page_2",
+                        "buildId": "bld_2026_01"
+                    }),
+                    raw: None,
+                },
+                stream_frames: Vec::new(),
+            },
+            redactions: Vec::new(),
+            volatile_pointers: Vec::new(),
+        };
+
+        let ex2 = WireExchange {
+            id: "ex_2".to_string(),
+            evidence_id: None,
+            captured_at: None,
+            request: WireRequest {
+                method: "GET".to_string(),
+                url: "https://app.example.com/_next/data/bld_2026_01/users/usr_42?cursor=cur_page_2".to_string(),
+                protocol: Default::default(),
+                headers: vec![
+                    OrderedHeader::new("Cookie", "sid=sess_998877; XSRF-TOKEN=csrf_abc123"),
+                    OrderedHeader::new("X-XSRF-TOKEN", "csrf_abc123"),
+                    OrderedHeader::new("Authorization", "Bearer tok_live_xyz789"),
+                ],
+                content_encoding: Default::default(),
+                body: WireBody::Empty,
+            },
+            response: WireResponse {
+                status: 200,
+                protocol: Default::default(),
+                headers: Vec::new(),
+                content_encoding: Default::default(),
+                body: WireBody::Empty,
+                stream_frames: Vec::new(),
+            },
+            redactions: Vec::new(),
+            volatile_pointers: Vec::new(),
+        };
+
+        let edges = analyze_dataflow_taint(&[ex1, ex2]);
+        assert!(edges.iter().any(|e| {
+            e.source_exchange == "ex_1"
+                && e.source_location == "response.header.set-cookie:sid"
+                && e.sink_location == "request.header.cookie:sid"
+                && e.token_kind == "cookie"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.source_location == "response.header.set-cookie:XSRF-TOKEN"
+                && e.sink_location == "request.header.x-xsrf-token"
+                && e.token_kind == "csrf_token"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.source_location == "response.body.access_token"
+                && e.sink_location == "request.header.authorization"
+                && e.token_kind == "access_token"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.source_location == "response.body.next_cursor"
+                && e.sink_location == "request.query.cursor"
+                && e.token_kind == "cursor"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.source_location == "response.body.id"
+                && e.sink_location == "request.path"
+                && e.token_kind == "id"
+        }));
+        assert!(edges.iter().any(|e| {
+            e.source_location == "response.body.buildId"
+                && e.sink_location == "request.path"
+                && e.token_kind == "build_id"
+        }));
+    }
+
+    fn build_stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd_entries: Vec<(String, u32, u32)> = Vec::new();
+
+        for (name, data) in files {
+            let local_offset = out.len() as u32;
+            let size = data.len() as u32;
+            let name_bytes = name.as_bytes();
+
+            // Local file header (30 bytes + filename + data)
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method = STORED (0)
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused in static test)
+            out.extend_from_slice(&size.to_le_bytes()); // compressed size
+            out.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            cd_entries.push(((*name).to_string(), size, local_offset));
+        }
+
+        let cd_offset = out.len() as u32;
+        for (name, size, local_offset) in &cd_entries {
+            let name_bytes = name.as_bytes();
+            out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method = STORED
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            out.extend_from_slice(&local_offset.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+        }
+
+        let cd_size = (out.len() as u32) - cd_offset;
+        let count = cd_entries.len() as u16;
+        // End of Central Directory (22 bytes)
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // start disk
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out
+    }
+
+    fn build_synthetic_axml(strings: &[&str]) -> Vec<u8> {
+        // Build UTF-8 ResStringPool chunk
+        let mut pool_data = Vec::new();
+        let mut offsets = Vec::new();
+        for s in strings {
+            offsets.push(pool_data.len() as u32);
+            let char_len = s.encode_utf16().count() as u8;
+            let byte_len = s.len() as u8;
+            pool_data.push(char_len);
+            pool_data.push(byte_len);
+            pool_data.extend_from_slice(s.as_bytes());
+            pool_data.push(0); // NUL terminator
+        }
+        while pool_data.len() % 4 != 0 {
+            pool_data.push(0);
+        }
+
+        let strings_start = 28u32 + (offsets.len() as u32) * 4;
+        let pool_chunk_size = strings_start + (pool_data.len() as u32);
+
+        let mut pool_chunk = Vec::new();
+        pool_chunk.extend_from_slice(&0x0001u16.to_le_bytes()); // RES_STRING_POOL_TYPE
+        pool_chunk.extend_from_slice(&28u16.to_le_bytes()); // header size
+        pool_chunk.extend_from_slice(&pool_chunk_size.to_le_bytes());
+        pool_chunk.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        pool_chunk.extend_from_slice(&0u32.to_le_bytes()); // style count
+        pool_chunk.extend_from_slice(&0x0100u32.to_le_bytes()); // UTF-8 flag
+        pool_chunk.extend_from_slice(&strings_start.to_le_bytes());
+        pool_chunk.extend_from_slice(&0u32.to_le_bytes()); // styles start
+        for off in offsets {
+            pool_chunk.extend_from_slice(&off.to_le_bytes());
+        }
+        pool_chunk.extend_from_slice(&pool_data);
+
+        let total_size = 8u32 + (pool_chunk.len() as u32);
+        let mut axml = Vec::new();
+        axml.extend_from_slice(&0x0003u16.to_le_bytes()); // RES_XML_TYPE
+        axml.extend_from_slice(&0x0008u16.to_le_bytes()); // header size
+        axml.extend_from_slice(&total_size.to_le_bytes());
+        axml.extend_from_slice(&pool_chunk);
+        axml
+    }
+
+    #[test]
+    fn inspects_synthetic_android_apk_and_enforces_policy() {
+        let axml = build_synthetic_axml(&[
+            "com.example.todo",
+            "https://mobile.example.com/v1/sync",
+        ]);
+        let config_json = br#"{"baseUrl": "https://api.example.com/v2/items", "route": "/api/v2/tasks"}"#;
+        let proto = b"syntax = \"proto3\"; message Task { string id = 1; }";
+        let nsc = b"<network-security-config><base-config/></network-security-config>";
+
+        let apk = build_stored_zip(&[
+            ("AndroidManifest.xml", &axml),
+            ("assets/config.json", config_json),
+            ("res/xml/network_security_config.xml", nsc),
+            ("proto/tasks.proto", proto),
+        ]);
+
+        // Clean-Room must refuse APK inspection
+        let denied = inspect_android_apk_bytes("app.apk", &apk, PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(denied.kind, ErrorKind::PolicyDenied);
+
+        // Authorized-Deep succeeds
+        let report =
+            inspect_android_apk_bytes("app.apk", &apk, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.has_android_manifest);
+        assert!(report.has_network_security_config);
+        assert_eq!(report.proto_files, vec!["proto/tasks.proto"]);
+        assert!(report.endpoints.contains(&"https://mobile.example.com/v1/sync".to_string()));
+        assert!(report.endpoints.contains(&"https://api.example.com/v2/items".to_string()));
+        assert!(report.endpoints.contains(&"/api/v2/tasks".to_string()));
+    }
+
+    #[test]
+    fn inspects_synthetic_ios_ipa_and_info_plist() {
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.example.ios.todo</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>todoapp</string>
+                <string>todoapp-auth</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>api.example.com</key>
+            <dict>
+                <key>NSIncludesSubdomains</key>
+                <true/>
+            </dict>
+            <key>cdn.example.com</key>
+            <dict/>
+        </dict>
+    </dict>
+</dict>
+</plist>"#;
+        let endpoints_json = br#"{"api": "https://api.example.com/v1/notes"}"#;
+        let ipa = build_stored_zip(&[
+            ("Payload/Todo.app/Info.plist", plist),
+            ("Payload/Todo.app/config.json", endpoints_json),
+        ]);
+
+        let denied = inspect_ios_ipa_bytes("app.ipa", &ipa, PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(denied.kind, ErrorKind::PolicyDenied);
+
+        let report = inspect_ios_ipa_bytes("app.ipa", &ipa, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.bundle_id.as_deref(), Some("com.example.ios.todo"));
+        assert_eq!(report.url_schemes, vec!["todoapp", "todoapp-auth"]);
+        assert_eq!(report.ats_domains, vec!["api.example.com", "cdn.example.com"]);
+        assert!(report.endpoints.contains(&"https://api.example.com/v1/notes".to_string()));
+    }
+
+    fn build_synthetic_asar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut data_section = Vec::new();
+        let mut files_map = serde_json::Map::new();
+
+        for (name, content) in files {
+            let offset = data_section.len();
+            data_section.extend_from_slice(content);
+            files_map.insert(
+                (*name).to_string(),
+                serde_json::json!({
+                    "size": content.len(),
+                    "offset": offset.to_string(),
+                }),
+            );
+        }
+
+        let header_obj = serde_json::json!({ "files": files_map });
+        let json_bytes = serde_json::to_vec(&header_obj).unwrap();
+        let json_len = json_bytes.len() as u32;
+        let padded_json_len = (json_bytes.len() + 3) & !3;
+        let header_payload_size = 4u32 + (padded_json_len as u32);
+        let header_pickle_size = 4u32 + header_payload_size;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&4u32.to_le_bytes()); // pickle1 payload size
+        out.extend_from_slice(&header_pickle_size.to_le_bytes()); // pickle1 uint32 value
+        out.extend_from_slice(&header_payload_size.to_le_bytes()); // pickle2 payload size
+        out.extend_from_slice(&json_len.to_le_bytes()); // string byte length
+        out.extend_from_slice(&json_bytes);
+        while out.len() < 8 + (header_pickle_size as usize) {
+            out.push(0);
+        }
+        out.extend_from_slice(&data_section);
+        out
+    }
+
+    #[test]
+    fn inspects_real_binary_electron_asar_pickle() {
+        let main_js = br#"
+            ipcMain.handle('notes:list', async () => fetch('/api/v1/notes'));
+            ipcRenderer.invoke("notes:create", { title: "hi" });
+            const base = "https://desktop.example.com/v2/sync";
+        "#;
+        let asar = build_synthetic_asar(&[("main.js", main_js), ("package.json", b"{}")]);
+
+        let denied =
+            inspect_electron_asar_bytes("app.asar", &asar, PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(denied.kind, ErrorKind::PolicyDenied);
+
+        let report =
+            inspect_electron_asar_bytes("app.asar", &asar, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.files, vec!["main.js", "package.json"]);
+        assert_eq!(report.ipc_channels, vec!["notes:create", "notes:list"]);
+        assert!(report.api_routes.contains(&"/api/v1/notes".to_string()));
+        assert!(
+            report
+                .api_routes
+                .contains(&"https://desktop.example.com/v2/sync".to_string())
+        );
+    }
+
+    #[test]
+    fn synthesizes_dbus_introspection_xml() {
+        let xml = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+            "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+        <node name="/com/example/Todo">
+            <interface name="org.freedesktop.DBus.Introspectable">
+                <method name="Introspect">
+                    <arg name="xml" type="s" direction="out"/>
+                </method>
+            </interface>
+            <interface name="com.example.TodoService">
+                <method name="ListItems">
+                    <arg name="limit" type="u" direction="in"/>
+                    <arg name="items" type="as" direction="out"/>
+                </method>
+                <method name="DeleteItem">
+                    <arg name="id" type="s" direction="in"/>
+                </method>
+            </interface>
+        </node>"#;
+
+        let bundle =
+            synthesize_from_dbus_xml("todo-dbus", "todo.xml", xml, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(bundle.target.kind, TargetKind::Desktop);
+        assert_eq!(bundle.target.base_url, "dbus://session/com/example/Todo");
+        assert_eq!(bundle.target.endpoints.len(), 2);
+
+        let list_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "todo-service list-items")
+            .unwrap();
+        assert_eq!(list_ep.effects, Effects::ReadOnly);
+        assert_eq!(list_ep.params.len(), 1);
+        assert_eq!(list_ep.params[0].param_type, "integer");
+        assert_eq!(list_ep.output_fields.len(), 1);
+        assert_eq!(list_ep.output_fields[0].field_type, FieldType::Array);
+
+        let del_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "todo-service delete-item")
+            .unwrap();
+        assert!(del_ep.destructive);
+    }
+
+    #[test]
+    fn synthesizes_macos_sdef_xml() {
+        let sdef = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <dictionary title="Notes">
+            <suite name="Notes Suite" code="NOTE">
+                <command name="create note" code="NOTEcrte" description="Create a new note">
+                    <parameter name="title" code="titl" type="text" description="Note title"/>
+                    <parameter name="pinned" code="pind" type="boolean" optional="yes"/>
+                    <result type="text" description="New note ID"/>
+                </command>
+                <command name="delete note" code="NOTEdelt" description="Delete a note">
+                    <direct-parameter type="text" description="Note ID"/>
+                </command>
+            </suite>
+        </dictionary>"#;
+
+        let bundle =
+            synthesize_from_sdef_xml("notes-cli", "Notes.sdef", sdef, PolicyMode::CleanRoom)
+                .unwrap();
+        assert_eq!(bundle.target.kind, TargetKind::Desktop);
+        assert_eq!(bundle.target.endpoints.len(), 2);
+
+        let create_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "create-note")
+            .unwrap();
+        assert_eq!(create_ep.params.len(), 2);
+        assert!(create_ep.params[0].required);
+        assert!(!create_ep.params[1].required);
+        assert_eq!(create_ep.output_fields.len(), 1);
+
+        let del_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "delete-note")
+            .unwrap();
+        assert!(del_ep.destructive);
+        assert_eq!(del_ep.params[0].cli_flag, "--target");
+    }
+
+    #[test]
+    fn extracts_web_hydration_next_data_json_ld_and_routes() {
+        let html = r#"<!doctype html>
+        <html>
+          <head>
+            <script type="application/ld+json">
+              {"@context":"https://schema.org","@graph":[{"@type":"Organization"},{"@type":["Product","Thing"]}]}
+            </script>
+          </head>
+          <body>
+            <script id="__NEXT_DATA__" type="application/json">
+              {"buildId":"next_build_99","page":"/items","props":{"api":"/api/v1/items"}}
+            </script>
+            <script>fetch("/v2/orders"); fetch("/graphql");</script>
+          </body>
+        </html>"#;
+
+        let extracted = extract_web_hydration(html);
+        assert_eq!(extracted.next_build_id.as_deref(), Some("next_build_99"));
+        assert_eq!(
+            extracted.json_ld_types,
+            vec!["Organization", "Product", "Thing"]
+        );
+        assert!(extracted.api_routes.contains(&"/api/v1/items".to_string()));
+        assert!(extracted.api_routes.contains(&"/v2/orders".to_string()));
+        assert!(extracted.api_routes.contains(&"/graphql".to_string()));
+    }
+
+    #[test]
+    fn fuses_spec_and_wire_trusting_wire_on_conflicts_and_preserving_all_endpoints() {
+        let openapi = r#"{
+            "openapi": "3.0.3",
+            "info": {"title": "Todo API", "version": "1.0.0"},
+            "servers": [{"url": "https://spec.example.com"}],
+            "paths": {
+                "/v1/todos": {
+                    "get": {"summary": "List todos from spec"}
+                },
+                "/v1/admin/stats": {
+                    "get": {"summary": "Admin stats only in spec"}
+                }
+            }
+        }"#;
+        let spec_bundle =
+            synthesize_from_openapi("todo", "openapi.json", openapi, PolicyMode::CleanRoom)
+                .unwrap();
+
+        let har = include_str!("../../../fixtures/sample-todo.har");
+        let wire_bundle =
+            synthesize_from_har("todo", "sample-todo.har", har, PolicyMode::CleanRoom).unwrap();
+
+        let fused = fuse_specs(&spec_bundle.target, &wire_bundle.target);
+
+        // Wire base_url & auth win over spec
+        assert_eq!(fused.merged.base_url, wire_bundle.target.base_url);
+        assert!(matches!(fused.merged.auth, AuthFlow::BearerToken { .. }));
+
+        // Conflicts recorded (base_url, cardinality/pagination on /v1/todos)
+        assert!(fused.conflicts.iter().any(|c| c.field == "base_url"));
+        assert!(fused.conflicts.iter().any(|c| c.command_path == "todos list" && c.field == "cardinality"));
+
+        // Spec-only endpoint (/v1/admin/stats) AND wire-only endpoints are all preserved
+        assert!(
+            fused
+                .merged
+                .endpoints
+                .iter()
+                .any(|e| e.path_template == "/v1/admin/stats")
+        );
+        assert!(
+            fused
+                .merged
+                .endpoints
+                .iter()
+                .any(|e| e.path_template == "/v1/todos/{todo_id}")
+        );
+        // Overlapping /v1/todos endpoint took wire's Unbounded cardinality
+        let todos_list = fused
+            .merged
+            .endpoints
+            .iter()
+            .find(|e| e.method == "GET" && e.path_template == "/v1/todos")
+            .unwrap();
+        assert_eq!(todos_list.cardinality, Some(Cardinality::Unbounded));
+    }
+
+    #[test]
+    fn inspect_path_handles_binary_and_new_text_formats() {
+        let tmp_dir = std::env::temp_dir().join(format!("cli_anything_inspect_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Binary ASAR file
+        let asar_path = tmp_dir.join("sample.asar");
+        let asar_bytes = build_synthetic_asar(&[("app.js", b"ipcMain.handle('ping', () => {});")]);
+        std::fs::write(&asar_path, &asar_bytes).unwrap();
+        assert_eq!(
+            inspect_path(&asar_path, PolicyMode::CleanRoom).unwrap_err().kind,
+            ErrorKind::PolicyDenied
+        );
+        let asar_summary = inspect_path(&asar_path, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(asar_summary.format, "electron-asar");
+        assert_eq!(asar_summary.discovered_endpoints, 1);
+
+        // Text GraphQL SDL file
+        let gql_path = tmp_dir.join("schema.graphql");
+        std::fs::write(&gql_path, "type Query { health: String! }").unwrap();
+        let gql_summary = inspect_path(&gql_path, PolicyMode::CleanRoom).unwrap();
+        assert_eq!(gql_summary.format, "graphql-sdl");
+        assert_eq!(gql_summary.discovered_endpoints, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

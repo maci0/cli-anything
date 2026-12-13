@@ -28,8 +28,20 @@ pub fn own_clispec() -> CliSpecDocument {
             diff_command(),
             score_command(),
             skill_lint_command(),
+            skill_eval_command(),
             gate_command(),
+            drift_command(),
+            shadow_command(),
+            refine_command(),
+            setup_command(),
+            rules_add_command(),
+            rules_list_command(),
             obligations_command(),
+            obligations_check_command(),
+            obligations_waive_command(),
+            plugins_list_command(),
+            dist_command(),
+            capture_pcap_command(),
             selftest_command(),
             mcp_command(),
             completions_command(),
@@ -40,7 +52,7 @@ pub fn own_clispec() -> CliSpecDocument {
             code: 1,
             name: "check_failed_or_diff_found".to_string(),
             description:
-                "Non-error verification outcome: wire diff found, conformance/skill lint failed, gate/selftest failed, or pending obligations detected."
+                "Non-error verification outcome: wire diff, drift, shadow mismatch, conformance/skill check failure, gate/selftest failure, or pending obligations."
                     .to_string(),
         }],
     }
@@ -378,16 +390,24 @@ fn diff_command() -> CommandSpec {
 fn score_command() -> CommandSpec {
     data_cmd(
         "score",
-        "Validate and score a clispec v0.3 JSON document (0-100; exit 1 on failure)",
+        "Validate and score a clispec v0.3 JSON document or live CLI binary (0-100; exit 1 on failure)",
         Effects::ReadOnly,
         vec![
             arg(
-                "schema_json_path",
+                "target",
                 None,
                 "string",
                 true,
                 None,
-                "Path to clispec v0.3 JSON file (or '-' for stdin)",
+                "Path to clispec v0.3 JSON file (or '-' for stdin), or binary path with --binary",
+            ),
+            arg(
+                "--binary",
+                None,
+                "boolean",
+                false,
+                Some(serde_json::json!(false)),
+                "Run black-box runtime conformance probing against a compiled CLI binary",
             ),
             arg(
                 "--strict",
@@ -657,6 +677,451 @@ fn usage_spec_command() -> CommandSpec {
     }
 }
 
+fn skill_eval_command() -> CommandSpec {
+    data_cmd(
+        "skill-eval",
+        "Run offline deterministic skill evaluation suite against a workspace (exit 1 on failure)",
+        Effects::ReadOnly,
+        vec![arg(
+            "ws_dir",
+            None,
+            "string",
+            true,
+            None,
+            "Workspace directory to evaluate",
+        )],
+        vec![
+            scalar_field("passed", FieldType::Boolean),
+            scalar_field("pass_rate_pct", FieldType::Integer),
+            scalar_field("skill_words", FieldType::Integer),
+            scalar_field("skill_tokens", FieldType::Integer),
+            array_field(
+                "cases",
+                FieldType::Object,
+                Some(vec![
+                    scalar_field("name", FieldType::String),
+                    scalar_field("passed", FieldType::Boolean),
+                    scalar_field("detail", FieldType::String),
+                ]),
+            ),
+        ],
+        None,
+        &["usage", "not_found", "internal"],
+    )
+}
+
+fn drift_command() -> CommandSpec {
+    data_cmd(
+        "drift",
+        "Classify upstream vs generated-CLI wire drift for a workspace (exit 1 if drift detected)",
+        Effects::ReadOnly,
+        vec![
+            arg(
+                "ws_dir",
+                None,
+                "string",
+                true,
+                None,
+                "Workspace directory containing baseline cassettes",
+            ),
+            arg(
+                "--candidate",
+                None,
+                "string",
+                false,
+                None,
+                "Optional candidate .cassette.jsonl to compare against baseline",
+            ),
+        ],
+        vec![
+            scalar_field("has_drift", FieldType::Boolean),
+            array_field(
+                "entries",
+                FieldType::Object,
+                Some(vec![
+                    scalar_field("case_name", FieldType::String),
+                    scalar_field("kind", FieldType::String),
+                    scalar_field("details", FieldType::String),
+                ]),
+            ),
+        ],
+        None,
+        &["usage", "not_found", "network", "internal"],
+    )
+}
+
+fn shadow_command() -> CommandSpec {
+    data_cmd(
+        "shadow",
+        "Run read-only shadow comparison of workspace exchanges against primary and candidate URLs (exit 1 on mismatches)",
+        Effects::ReadOnly,
+        vec![
+            arg(
+                "ws_dir",
+                None,
+                "string",
+                true,
+                None,
+                "Workspace directory containing recorded exchanges",
+            ),
+            arg(
+                "--primary",
+                None,
+                "string",
+                true,
+                None,
+                "Primary base URL",
+            ),
+            arg(
+                "--candidate",
+                None,
+                "string",
+                true,
+                None,
+                "Candidate base URL",
+            ),
+        ],
+        vec![
+            scalar_field("total_compared", FieldType::Integer),
+            scalar_field("matched", FieldType::Integer),
+            array_field(
+                "mismatches",
+                FieldType::Object,
+                Some(vec![
+                    scalar_field("exchange_id", FieldType::String),
+                    scalar_field("method", FieldType::String),
+                    scalar_field("target", FieldType::String),
+                ]),
+            ),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "network", "internal"],
+    )
+}
+
+fn refine_command() -> CommandSpec {
+    data_cmd(
+        "refine",
+        "Incrementally fuse new capture/spec coverage into an existing workspace while preserving rules",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "ws_dir",
+                None,
+                "string",
+                true,
+                None,
+                "Existing workspace directory",
+            ),
+            arg(
+                "new_input",
+                None,
+                "string",
+                true,
+                None,
+                "Path to new HAR, OpenAPI, GraphQL, D-Bus, or SDEF input",
+            ),
+            arg(
+                "--policy",
+                None,
+                "string",
+                false,
+                Some(serde_json::json!("clean-room")),
+                "Inspection policy mode: clean-room or authorized-deep",
+            ),
+        ],
+        vec![
+            array_field("added_endpoints", FieldType::String, None),
+            array_field("conflicts", FieldType::Object, None),
+            scalar_field("rules_preserved", FieldType::Integer),
+            scalar_field("task_md_path", FieldType::String),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "conflict", "internal"],
+    )
+}
+
+fn setup_command() -> CommandSpec {
+    data_cmd(
+        "setup",
+        "Install an agent SKILL.md directory across coding-agent clients",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "skill_dir",
+                None,
+                "string",
+                true,
+                None,
+                "Directory containing SKILL.md and optional references/",
+            ),
+            arg(
+                "--dest",
+                None,
+                "string",
+                true,
+                None,
+                "Destination project or root directory",
+            ),
+            arg(
+                "--clients",
+                None,
+                "string",
+                false,
+                None,
+                "Comma-separated clients (claude-code,codex,gemini,opencode,cursor,npx-skills)",
+            ),
+            arg(
+                "--dry-run",
+                None,
+                "boolean",
+                false,
+                Some(serde_json::json!(false)),
+                "Preview planned installations without writing files",
+            ),
+        ],
+        vec![
+            scalar_field("skill_name", FieldType::String),
+            scalar_field("dry_run", FieldType::Boolean),
+            array_field(
+                "actions",
+                FieldType::Object,
+                Some(vec![
+                    scalar_field("client", FieldType::String),
+                    scalar_field("target_path", FieldType::String),
+                    scalar_field("applied", FieldType::Boolean),
+                ]),
+            ),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "internal"],
+    )
+}
+
+fn rules_add_command() -> CommandSpec {
+    data_cmd(
+        "rules add",
+        "Append a persistent rule to workspace rules.jsonl",
+        Effects::Idempotent,
+        vec![
+            arg("ws_dir", None, "string", true, None, "Workspace directory"),
+            arg(
+                "text",
+                None,
+                "string",
+                true,
+                None,
+                "Rule text to preserve across refinements",
+            ),
+        ],
+        vec![
+            scalar_field("id", FieldType::String),
+            scalar_field("text", FieldType::String),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "internal"],
+    )
+}
+
+fn rules_list_command() -> CommandSpec {
+    CommandSpec {
+        name: "rules list".to_string(),
+        description: "List persistent rules in workspace rules.jsonl".to_string(),
+        effects: Effects::ReadOnly,
+        output_kind: OutputKind::Data,
+        cardinality: Some(Cardinality::Bounded),
+        pagination: None,
+        fields_arg: None,
+        stream_format: None,
+        media_type: None,
+        confirmation_bypass_arg: None,
+        idempotency_key_arg: None,
+        requires_tty: false,
+        args: vec![arg(
+            "ws_dir",
+            None,
+            "string",
+            true,
+            None,
+            "Workspace directory",
+        )],
+        output_fields: vec![
+            scalar_field("id", FieldType::String),
+            scalar_field("text", FieldType::String),
+        ],
+        stdout_schema: None,
+        errors: vec![
+            "usage".to_string(),
+            "not_found".to_string(),
+            "internal".to_string(),
+        ],
+    }
+}
+
+fn obligations_check_command() -> CommandSpec {
+    data_cmd(
+        "obligations check",
+        "Check workspace obligations and exit 1 if any remain pending",
+        Effects::ReadOnly,
+        vec![arg(
+            "ws_dir",
+            None,
+            "string",
+            true,
+            None,
+            "Workspace directory containing obligations.toml",
+        )],
+        vec![
+            scalar_field("all_satisfied", FieldType::Boolean),
+            scalar_field("pending_count", FieldType::Integer),
+            array_field(
+                "items",
+                FieldType::Object,
+                Some(vec![
+                    scalar_field("id", FieldType::String),
+                    scalar_field("kind", FieldType::String),
+                    scalar_field("status", FieldType::String),
+                    scalar_field("detail", FieldType::String),
+                ]),
+            ),
+        ],
+        None,
+        &["usage", "not_found", "internal"],
+    )
+}
+
+fn obligations_waive_command() -> CommandSpec {
+    data_cmd(
+        "obligations waive",
+        "Record an explicit human waiver for a pending obligation",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "ws_dir",
+                None,
+                "string",
+                true,
+                None,
+                "Workspace directory containing obligations.toml",
+            ),
+            arg("id", None, "string", true, None, "Obligation identifier"),
+            arg(
+                "--reason",
+                None,
+                "string",
+                true,
+                None,
+                "Human justification for waiving this obligation",
+            ),
+        ],
+        vec![
+            scalar_field("id", FieldType::String),
+            scalar_field("kind", FieldType::String),
+            scalar_field("status", FieldType::String),
+            scalar_field("detail", FieldType::String),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "internal"],
+    )
+}
+
+fn plugins_list_command() -> CommandSpec {
+    data_cmd(
+        "plugins list",
+        "List configured MCP and WASM plugins in a workspace",
+        Effects::ReadOnly,
+        vec![arg(
+            "ws_dir",
+            None,
+            "string",
+            true,
+            None,
+            "Workspace directory",
+        )],
+        vec![
+            scalar_field("api_version", FieldType::String),
+            array_field(
+                "plugins",
+                FieldType::Object,
+                Some(vec![
+                    scalar_field("id", FieldType::String),
+                    scalar_field("kind", FieldType::String),
+                    scalar_field("target", FieldType::String),
+                    scalar_field("consent", FieldType::Boolean),
+                    scalar_field("verified", FieldType::Boolean),
+                ]),
+            ),
+        ],
+        None,
+        &["usage", "not_found", "internal"],
+    )
+}
+
+fn dist_command() -> CommandSpec {
+    data_cmd(
+        "dist",
+        "Emit release workflow, Homebrew/mise, CycloneDX SBOM, and registry artifacts for a workspace",
+        Effects::Idempotent,
+        vec![arg(
+            "ws_dir",
+            None,
+            "string",
+            true,
+            None,
+            "Workspace directory to package",
+        )],
+        vec![array_field("files_written", FieldType::String, None)],
+        None,
+        &["usage", "not_found", "policy_denied", "internal"],
+    )
+}
+
+fn capture_pcap_command() -> CommandSpec {
+    data_cmd(
+        "capture pcap",
+        "Import a PCAP/PCAPNG packet capture into a scrubbed workspace",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "pcap_path",
+                None,
+                "string",
+                true,
+                None,
+                "Path to .pcap or .pcapng file",
+            ),
+            arg(
+                "--name",
+                None,
+                "string",
+                true,
+                None,
+                "Generated CLI binary name",
+            ),
+            arg(
+                "--out",
+                None,
+                "string",
+                true,
+                None,
+                "Output workspace directory",
+            ),
+        ],
+        vec![
+            scalar_field("workspace_dir", FieldType::String),
+            scalar_field("cli_name", FieldType::String),
+            scalar_field("endpoints", FieldType::Integer),
+            scalar_field("cassettes_written", FieldType::Integer),
+            scalar_field("redactions", FieldType::Integer),
+            scalar_field("evidence_count", FieldType::Integer),
+            scalar_field("unknowns", FieldType::Integer),
+            scalar_field("clispec_score", FieldType::Integer),
+        ],
+        None,
+        &["usage", "not_found", "policy_denied", "conflict", "internal"],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn own_clispec_declares_all_fifteen_subcommands() {
+    fn own_clispec_declares_all_twenty_seven_subcommands() {
         let doc = own_clispec();
         let expected = [
             "schema",
@@ -685,8 +1150,20 @@ mod tests {
             "diff",
             "score",
             "skill-lint",
+            "skill-eval",
             "gate",
+            "drift",
+            "shadow",
+            "refine",
+            "setup",
+            "rules add",
+            "rules list",
             "obligations",
+            "obligations check",
+            "obligations waive",
+            "plugins list",
+            "dist",
+            "capture pcap",
             "selftest",
             "mcp",
             "completions",
@@ -707,6 +1184,9 @@ mod tests {
         let filtered = doc.filter_subtree("diff");
         assert_eq!(filtered.commands.len(), 1);
         assert_eq!(filtered.commands[0].name, "diff");
+
+        let rules_sub = doc.filter_subtree("rules");
+        assert_eq!(rules_sub.commands.len(), 2);
 
         let kdl = render_usage_kdl(&doc);
         assert!(kdl.contains("name \"cli-anything\""));

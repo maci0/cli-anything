@@ -1,19 +1,20 @@
+use crate::safefile::atomic_write_checked;
 use cli_anything_codegen::{GeneratedArtifacts, generate_workspace_artifacts};
 use cli_anything_evidence::{ErrorKind, ToolError, sha256_hex};
 use cli_anything_inspect::{
     SynthesisBundle, classify_input, enforce_policy, synthesize_from_har, synthesize_from_openapi,
 };
 use cli_anything_ir::{
-    AuthFlow, PolicyMode, TargetKind, TargetSpec, compile_target_to_clispec, validate_clispec,
+    AuthFlow, PolicyMode, TargetKind, TargetSpec, WireBody, WireExchange,
+    compile_target_to_clispec, validate_clispec,
 };
-use cli_anything_wire::{CassetteCaseMeta, CassetteLockfile, scan_for_unredacted_secrets};
+use cli_anything_wire::{
+    CassetteCaseMeta, CassetteLockfile, Redactor, parse_pcap_bytes, scan_for_unredacted_secrets,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted workspace metadata written to `<ws>/cli-anything.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,41 +67,10 @@ struct ObligationsFile {
     pub items: Vec<ObligationItem>,
 }
 
-/// Writes `bytes` atomically via a unique sibling temp file and rename so concurrent
+/// Writes `bytes` atomically via TOCTOU-checked sibling temp file and rename so concurrent
 /// readers never observe partially written workspace state.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| {
-        ToolError::new(
-            ErrorKind::Internal,
-            format!("failed to create directory '{}': {e}", parent.display()),
-        )
-    })?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact");
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    if let Err(e) = fs::write(&tmp_path, bytes) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ToolError::new(
-            ErrorKind::Internal,
-            format!("failed to write temporary file '{}': {e}", tmp_path.display()),
-        ));
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ToolError::new(
-            ErrorKind::Internal,
-            format!("failed to atomically replace '{}': {e}", path.display()),
-        ));
-    }
-
-    Ok(())
+    atomic_write_checked(path, bytes, false)
 }
 
 /// Validates that a CLI name is safe for crate/path generation (no traversal or spaces).
@@ -176,6 +146,194 @@ pub fn synthesize_workspace(
         }
     };
 
+    persist_workspace_bundle(
+        bundle,
+        cli_name,
+        out_dir,
+        policy,
+        source_name,
+        resolved_format,
+    )
+}
+
+/// Parses a classic PCAP or PCAPNG capture via [`cli_anything_wire::parse_pcap_bytes`],
+/// scrubs all secrets in memory, synthesizes a canonical `TargetSpec` + `clispec` v0.3,
+/// and persists a complete `.cli-anything` workspace.
+pub fn import_pcap_to_workspace(
+    pcap_path: &Path,
+    cli_name: &str,
+    out_dir: &Path,
+) -> Result<SynthesizeResult, ToolError> {
+    validate_cli_name(cli_name)?;
+
+    let bytes = fs::read(pcap_path).map_err(|e| {
+        ToolError::new(
+            ErrorKind::NotFound,
+            format!("cannot read PCAP input '{}': {e}", pcap_path.display()),
+        )
+    })?;
+
+    let source_name = pcap_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capture.pcap")
+        .to_string();
+
+    let mut exchanges = parse_pcap_bytes(&source_name, &bytes)?;
+    if exchanges.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("no HTTP exchanges extracted from PCAP '{source_name}'"),
+        ));
+    }
+
+    let mut redactor = Redactor::new();
+    for ex in &mut exchanges {
+        redactor.scrub_exchange(ex);
+    }
+
+    let synthetic_har = exchanges_to_har_json(&exchanges)?;
+    let mut bundle = synthesize_from_har(cli_name, &source_name, &synthetic_har, PolicyMode::CleanRoom)?;
+    bundle.scrubbed_exchanges = exchanges;
+
+    persist_workspace_bundle(
+        bundle,
+        cli_name,
+        out_dir,
+        PolicyMode::CleanRoom,
+        source_name,
+        "pcap",
+    )
+}
+
+fn exchanges_to_har_json(exchanges: &[WireExchange]) -> Result<String, ToolError> {
+    let mut entries = Vec::with_capacity(exchanges.len());
+    for ex in exchanges {
+        let req_headers: Vec<serde_json::Value> = ex
+            .request
+            .headers
+            .iter()
+            .map(|h| serde_json::json!({ "name": h.name, "value": h.value }))
+            .collect();
+        let resp_headers: Vec<serde_json::Value> = ex
+            .response
+            .headers
+            .iter()
+            .map(|h| serde_json::json!({ "name": h.name, "value": h.value }))
+            .collect();
+
+        let post_data = match &ex.request.body {
+            WireBody::Empty => serde_json::Value::Null,
+            WireBody::Json { value, raw } => {
+                let text = raw
+                    .clone()
+                    .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default());
+                serde_json::json!({ "mimeType": "application/json", "text": text })
+            }
+            WireBody::Text { media_type, text } => serde_json::json!({
+                "mimeType": media_type.as_deref().unwrap_or("text/plain"),
+                "text": text
+            }),
+            WireBody::FormUrlEncoded { fields, raw } => {
+                let text = raw.clone().unwrap_or_else(|| {
+                    fields
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join("&")
+                });
+                serde_json::json!({
+                    "mimeType": "application/x-www-form-urlencoded",
+                    "text": text
+                })
+            }
+            WireBody::Multipart { .. } | WireBody::Protobuf { .. } | WireBody::Binary { .. } => {
+                serde_json::Value::Null
+            }
+        };
+
+        let (resp_mime, resp_text) = match &ex.response.body {
+            WireBody::Empty => ("application/octet-stream".to_string(), String::new()),
+            WireBody::Json { value, raw } => (
+                "application/json".to_string(),
+                raw.clone()
+                    .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default()),
+            ),
+            WireBody::Text { media_type, text } => (
+                media_type
+                    .clone()
+                    .unwrap_or_else(|| "text/plain".to_string()),
+                text.clone(),
+            ),
+            WireBody::FormUrlEncoded { fields, raw } => (
+                "application/x-www-form-urlencoded".to_string(),
+                raw.clone().unwrap_or_else(|| {
+                    fields
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join("&")
+                }),
+            ),
+            WireBody::Multipart { .. } | WireBody::Protobuf { .. } | WireBody::Binary { .. } => {
+                ("application/octet-stream".to_string(), String::new())
+            }
+        };
+
+        let mut req_obj = serde_json::json!({
+            "method": ex.request.method,
+            "url": ex.request.url,
+            "httpVersion": "HTTP/1.1",
+            "headers": req_headers,
+            "queryString": [],
+            "cookies": []
+        });
+        if !post_data.is_null()
+            && let Some(map) = req_obj.as_object_mut()
+        {
+            map.insert("postData".to_string(), post_data);
+        }
+
+        entries.push(serde_json::json!({
+            "request": req_obj,
+            "response": {
+                "status": ex.response.status,
+                "statusText": "",
+                "httpVersion": "HTTP/1.1",
+                "headers": resp_headers,
+                "cookies": [],
+                "content": {
+                    "size": resp_text.len(),
+                    "mimeType": resp_mime,
+                    "text": resp_text
+                }
+            }
+        }));
+    }
+
+    serde_json::to_string(&serde_json::json!({
+        "log": {
+            "version": "1.2",
+            "creator": { "name": "cli-anything-pcap", "version": env!("CARGO_PKG_VERSION") },
+            "entries": entries
+        }
+    }))
+    .map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to serialize synthetic HAR for PCAP import: {e}"),
+        )
+    })
+}
+
+fn persist_workspace_bundle(
+    bundle: SynthesisBundle,
+    cli_name: &str,
+    out_dir: &Path,
+    policy: PolicyMode,
+    source_name: String,
+    resolved_format: &str,
+) -> Result<SynthesizeResult, ToolError> {
     // Serialize all artifacts in memory first and verify zero unredacted secrets BEFORE disk I/O.
     let mut cassette_jsonl = String::new();
     let mut total_redactions = 0usize;

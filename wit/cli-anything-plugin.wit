@@ -1,0 +1,80 @@
+package cli-anything:plugin@0.1.0;
+
+/// Decodes custom wire-level protocol frames into structured JSON payloads.
+interface protocol-decoder {
+    record decode-request {
+        media-type: string,
+        payload: list<u8>,
+        metadata-json: string,
+    }
+
+    record decode-result {
+        ok: bool,
+        decoded-json: string,
+        error-message: option<string>,
+    }
+
+    /// Returns the canonical decoder identifier (kebab-case).
+    decoder-id: func() -> string;
+
+    /// Returns media types or protocol identifiers supported by this decoder.
+    supported-media-types: func() -> list<string>;
+
+    /// Decodes a single raw frame into canonical JSON.
+    decode-frame: func(req: decode-request) -> decode-result;
+}
+
+/// Extracts candidate API endpoints and auth hints from a target artifact.
+interface target-extractor {
+    record extract-request {
+        source-name: string,
+        format: string,
+        policy-mode: string,
+        artifact-bytes: list<u8>,
+    }
+
+    record extract-result {
+        ok: bool,
+        target-ir-json: string,
+        evidence-jsonl: string,
+        error-message: option<string>,
+    }
+
+    /// Returns the canonical extractor identifier (kebab-case).
+    extractor-id: func() -> string;
+
+    /// Returns true if this extractor handles the given input format tag.
+    supports-format: func(format: string) -> bool;
+
+    /// Extracts a TargetSpec IR JSON document and evidence JSONL records.
+    extract-endpoints: func(req: extract-request) -> extract-result;
+}
+
+/// Runs an additional deterministic verification gate over workspace artifacts.
+interface gate-check {
+    record gate-request {
+        cli-name: string,
+        clispec-json: string,
+        skill-markdown: string,
+        target-ir-json: string,
+    }
+
+    record gate-result {
+        gate-name: string,
+        passed: bool,
+        score: u8,
+        findings: list<string>,
+    }
+
+    /// Returns the unique gate identifier (snake_case).
+    check-id: func() -> string;
+
+    /// Executes the deterministic verification check.
+    run-check: func(req: gate-request) -> gate-result;
+}
+
+world cli-anything-plugin {
+    export protocol-decoder;
+    export target-extractor;
+    export gate-check;
+}

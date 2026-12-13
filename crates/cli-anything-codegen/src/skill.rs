@@ -275,6 +275,12 @@ pub fn lint_skill(
     // SKL010: Relative markdown link hygiene (rejects empty, file://, absolute /, or ../ escapes).
     check_markdown_links(body, &mut findings);
 
+    // SKL011: Recipe safety (destructive commands require --yes/--dry-run; zero raw secret flags in argv).
+    check_recipe_safety(body, clispec, &mut findings);
+
+    // SKL012: Ultra-terse token economy (flag prose sentences exceeding 35 words).
+    check_sentence_verbosity(body, &mut findings);
+
     let passed = !findings.iter().any(|f| f.severity == Severity::Error);
     SkillLintReport {
         passed,
@@ -1215,4 +1221,250 @@ fn check_markdown_links(body: &str, findings: &mut Vec<SkillLintFinding>) {
             }
         }
     }
+}
+
+const SECRET_ARGV_FLAGS: &[&str] = &[
+    "--token",
+    "--password",
+    "--passwd",
+    "--secret",
+    "--api-key",
+    "--apikey",
+    "--client-secret",
+    "--access-token",
+    "--refresh-token",
+    "--private-key",
+];
+
+fn check_recipe_safety(
+    body: &str,
+    clispec: Option<&CliSpecDocument>,
+    findings: &mut Vec<SkillLintFinding>,
+) {
+    let destructive_cmds: BTreeSet<&str> = clispec
+        .map(|spec| {
+            spec.commands
+                .iter()
+                .filter(|c| c.confirmation_bypass_arg.is_some())
+                .map(|c| c.name.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut in_shell_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(lang) = trimmed.strip_prefix("```") {
+            if in_shell_fence {
+                in_shell_fence = false;
+            } else {
+                let lang = lang.trim().to_ascii_lowercase();
+                in_shell_fence =
+                    lang.is_empty() || matches!(lang.as_str(), "sh" | "bash" | "shell" | "zsh");
+            }
+            continue;
+        }
+        if !in_shell_fence || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        for segment in split_shell_segments(trimmed) {
+            let tokens = tokenize_shell_segment(&segment);
+            let mut idx = 0usize;
+            while idx < tokens.len() && is_env_assignment(&tokens[idx].0) {
+                idx += 1;
+            }
+            if idx >= tokens.len() {
+                continue;
+            }
+
+            let seg_tokens = &tokens[idx..];
+
+            // 1. Flag raw secret flags in argv (e.g. `--token <val>` or `--password=<val>`).
+            let mut ti = 1usize;
+            while ti < seg_tokens.len() {
+                let tok = &seg_tokens[ti].0;
+                if let Some((flag, val)) = tok.split_once('=') {
+                    let lower_flag = flag.to_ascii_lowercase();
+                    if SECRET_ARGV_FLAGS.contains(&lower_flag.as_str()) && !val.trim().is_empty() {
+                        findings.push(SkillLintFinding {
+                            code: "SKL011".to_string(),
+                            severity: Severity::Error,
+                            message: format!(
+                                "recipe passes raw secret via argv flag '{flag}'; use env var or '--token-stdin'"
+                            ),
+                        });
+                    }
+                } else {
+                    let lower_tok = tok.to_ascii_lowercase();
+                    if SECRET_ARGV_FLAGS.contains(&lower_tok.as_str())
+                        && seg_tokens
+                            .get(ti + 1)
+                            .is_some_and(|(next, _)| !next.is_empty() && !next.starts_with('-'))
+                    {
+                        findings.push(SkillLintFinding {
+                            code: "SKL011".to_string(),
+                            severity: Severity::Error,
+                            message: format!(
+                                "recipe passes raw secret via argv flag '{tok}'; use env var or '--token-stdin'"
+                            ),
+                        });
+                        ti += 1;
+                    }
+                }
+                ti += 1;
+            }
+
+            // 2. Flag destructive commands (`delete`/`destroy`/`revoke` or spec-marked) without `--yes` or `--dry-run`.
+            let mut cmd_tokens: Vec<&str> = Vec::new();
+            for (tok, was_quoted) in &seg_tokens[1..] {
+                if *was_quoted
+                    || tok.is_empty()
+                    || tok.starts_with('-')
+                    || tok.starts_with('<')
+                    || tok.starts_with('[')
+                    || tok.starts_with('.')
+                    || tok.starts_with('/')
+                    || tok.starts_with('$')
+                    || tok.contains('=')
+                    || tok.as_bytes()[0].is_ascii_digit()
+                {
+                    break;
+                }
+                cmd_tokens.push(tok.as_str());
+            }
+
+            let mut is_destructive = cmd_tokens.iter().any(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "delete" | "destroy" | "revoke"
+                )
+            });
+
+            if !is_destructive && !cmd_tokens.is_empty() && !destructive_cmds.is_empty() {
+                let max_prefix = cmd_tokens.len().min(4);
+                for len in (1..=max_prefix).rev() {
+                    let cand = cmd_tokens[..len].join(" ");
+                    if destructive_cmds.contains(cand.as_str()) {
+                        is_destructive = true;
+                        break;
+                    }
+                }
+            }
+
+            if is_destructive {
+                let has_guard = seg_tokens.iter().any(|(t, _)| {
+                    matches!(t.as_str(), "--yes" | "-y" | "--dry-run")
+                        || t.starts_with("--yes=")
+                        || t.starts_with("--dry-run=")
+                });
+                if !has_guard {
+                    let cmd_display = cmd_tokens.join(" ");
+                    findings.push(SkillLintFinding {
+                        code: "SKL011".to_string(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "destructive recipe command '{cmd_display}' must include '--yes' or '--dry-run'"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn check_sentence_verbosity(body: &str, findings: &mut Vec<SkillLintFinding>) {
+    let mut in_fence = false;
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    let flush_para = |cur: &mut String, out: &mut Vec<String>| {
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+        cur.clear();
+    };
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            flush_para(&mut current, &mut paragraphs);
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('|') {
+            flush_para(&mut current, &mut paragraphs);
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            flush_para(&mut current, &mut paragraphs);
+            current.push_str(rest.trim());
+            continue;
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(trimmed);
+    }
+    flush_para(&mut current, &mut paragraphs);
+
+    for para in paragraphs {
+        for sentence in split_prose_sentences(&para) {
+            let words = count_words(&sentence);
+            if words > 35 {
+                findings.push(SkillLintFinding {
+                    code: "SKL012".to_string(),
+                    severity: Severity::Warning,
+                    message: format!(
+                        "prose sentence has {words} words (> 35); tighten for ultra-terse token economy"
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn split_prose_sentences(para: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut cur = String::new();
+    let mut in_backticks = false;
+    let chars: Vec<char> = para.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '`' {
+            in_backticks = !in_backticks;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        if !in_backticks && matches!(c, '.' | '!' | '?') {
+            let next_is_boundary = match chars.get(i + 1) {
+                None => true,
+                Some(&next) => next.is_whitespace(),
+            };
+            if next_is_boundary {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    sentences.push(trimmed.to_string());
+                }
+                cur.clear();
+            }
+        }
+        i += 1;
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        sentences.push(trimmed.to_string());
+    }
+    sentences
 }

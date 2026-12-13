@@ -44,9 +44,30 @@ const ALL_TOOLS: &[ToolMeta] = &[
         requires_deep: false,
     },
     ToolMeta {
+        id: "drift",
+        family: "wire",
+        description: "Classify upstream vs generated-CLI wire drift and write reports/drift-report.md",
+        effects: Effects::Idempotent,
+        requires_deep: false,
+    },
+    ToolMeta {
+        id: "shadow",
+        family: "wire",
+        description: "Run strictly read-only shadow comparison over workspace cassette exchanges",
+        effects: Effects::ReadOnly,
+        requires_deep: false,
+    },
+    ToolMeta {
         id: "generate",
         family: "codegen",
         description: "Compile a workspace TargetSpec IR into a standalone Rust CLI, SKILL.md, usage.kdl, and OpenCLI spec",
+        effects: Effects::Idempotent,
+        requires_deep: false,
+    },
+    ToolMeta {
+        id: "dist",
+        family: "codegen",
+        description: "Generate hardened release workflow, Homebrew formula, mise.toml, CycloneDX SBOM, and registry entry",
         effects: Effects::Idempotent,
         requires_deep: false,
     },
@@ -65,9 +86,23 @@ const ALL_TOOLS: &[ToolMeta] = &[
         requires_deep: false,
     },
     ToolMeta {
+        id: "score_binary",
+        family: "verify",
+        description: "Run runtime black-box conformance probes against a compiled CLI binary in an isolated HOME",
+        effects: Effects::ReadOnly,
+        requires_deep: false,
+    },
+    ToolMeta {
         id: "skill_lint",
         family: "verify",
         description: "Enforce SKILL.md word/token budgets, frontmatter hygiene, and command accuracy",
+        effects: Effects::ReadOnly,
+        requires_deep: false,
+    },
+    ToolMeta {
+        id: "skill_eval",
+        family: "verify",
+        description: "Run offline deterministic skill evaluation suite against a generated workspace",
         effects: Effects::ReadOnly,
         requires_deep: false,
     },
@@ -92,10 +127,38 @@ const ALL_TOOLS: &[ToolMeta] = &[
         effects: Effects::ReadOnly,
         requires_deep: false,
     },
+    ToolMeta {
+        id: "refine",
+        family: "workspace",
+        description: "Fuse additional HAR/OpenAPI/GraphQL/D-Bus/SDEF input into an existing workspace while preserving rules",
+        effects: Effects::Idempotent,
+        requires_deep: false,
+    },
+    ToolMeta {
+        id: "rules",
+        family: "workspace",
+        description: "List or append persistent human guidance rules in workspace rules.jsonl",
+        effects: Effects::Idempotent,
+        requires_deep: false,
+    },
+    ToolMeta {
+        id: "setup",
+        family: "workspace",
+        description: "Install a generated agent SKILL.md and references into cross-agent client directories",
+        effects: Effects::Idempotent,
+        requires_deep: false,
+    },
+    ToolMeta {
+        id: "plugins",
+        family: "plugins",
+        description: "List and verify configured MCP/WASM plugins and SHA-256 checksums from cli-anything.toml",
+        effects: Effects::ReadOnly,
+        requires_deep: false,
+    },
 ];
 
-/// Returns the canonical slice of all registered engine tools across all six families:
-/// `inspect`, `capture`, `wire`, `codegen`, `verify`, and `workspace`.
+/// Returns the canonical slice of all registered engine tools across all seven families:
+/// `inspect`, `capture`, `wire`, `codegen`, `verify`, `workspace`, and `plugins`.
 pub fn all_tools() -> &'static [ToolMeta] {
     ALL_TOOLS
 }

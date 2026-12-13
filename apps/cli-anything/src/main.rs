@@ -155,10 +155,13 @@ enum Commands {
         no_strict_header_order: bool,
     },
 
-    /// Validate and score a clispec v0.3 JSON document (0-100; exit 1 on failure)
+    /// Validate and score a clispec v0.3 JSON document or live CLI binary (0-100; exit 1 on failure)
     Score {
-        /// Path to clispec v0.3 JSON file (or '-' for stdin)
-        schema_json_path: PathBuf,
+        /// Path to clispec v0.3 JSON file (or '-' for stdin), or path to CLI binary when --binary is set
+        target: PathBuf,
+        /// Probe a compiled CLI binary black-box at runtime in addition to static schema scoring
+        #[arg(long)]
+        binary: bool,
         /// Treat advisory lint warnings as failures (exit 1)
         #[arg(long)]
         strict: bool,
@@ -180,19 +183,100 @@ enum Commands {
         max_tokens: usize,
     },
 
+    /// Run offline deterministic skill evaluation suite against a workspace (exit 1 on failure)
+    #[command(name = "skill-eval")]
+    SkillEval {
+        /// Workspace directory to evaluate
+        ws_dir: PathBuf,
+    },
+
     /// Run all 5 deterministic verification gates against a synthesized workspace
     Gate {
         /// Workspace directory to verify
         ws_dir: PathBuf,
     },
 
-    /// Inspect pending verification obligations and residual unknowns for a workspace
-    Obligations {
-        /// Workspace directory containing obligations.toml
+    /// Classify upstream vs generated-CLI wire drift for a workspace (exit 1 if drift detected)
+    Drift {
+        /// Workspace directory containing baseline cassettes
         ws_dir: PathBuf,
+        /// Optional candidate .cassette.jsonl to compare against baseline
+        #[arg(long)]
+        candidate: Option<PathBuf>,
+    },
+
+    /// Run read-only shadow comparison of workspace exchanges against primary and candidate URLs (exit 1 on mismatches)
+    Shadow {
+        /// Workspace directory containing recorded exchanges
+        ws_dir: PathBuf,
+        /// Primary base URL
+        #[arg(long)]
+        primary: String,
+        /// Candidate base URL
+        #[arg(long)]
+        candidate: String,
+    },
+
+    /// Incrementally fuse new capture/spec coverage into an existing workspace while preserving rules
+    Refine {
+        /// Existing workspace directory
+        ws_dir: PathBuf,
+        /// Path to new HAR, OpenAPI, GraphQL, D-Bus, or SDEF input
+        new_input: PathBuf,
+        /// Authorization policy mode
+        #[arg(long, value_enum, default_value_t = PolicyArg::CleanRoom)]
+        policy: PolicyArg,
+    },
+
+    /// Install an agent SKILL.md directory across coding-agent clients (claude-code, codex, gemini, opencode, cursor, npx-skills)
+    Setup {
+        /// Directory containing SKILL.md (and optional references/)
+        skill_dir: PathBuf,
+        /// Destination project or root directory
+        #[arg(long)]
+        dest: PathBuf,
+        /// Comma-separated client targets (defaults to all supported clients)
+        #[arg(long, value_delimiter = ',')]
+        clients: Vec<String>,
+        /// Preview planned installations without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Manage persistent workspace synthesis and refinement rules
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
+
+    /// Inspect or waive verification obligations and residual unknowns for a workspace
+    #[command(args_conflicts_with_subcommands = true)]
+    Obligations {
+        #[command(subcommand)]
+        action: Option<ObligationsAction>,
+        /// Workspace directory containing obligations.toml
+        ws_dir: Option<PathBuf>,
         /// Exit with outcome code 1 if any obligations remain pending
         #[arg(long)]
         check: bool,
+    },
+
+    /// Inspect workspace MCP and WASM plugin declarations
+    Plugins {
+        #[command(subcommand)]
+        action: PluginsAction,
+    },
+
+    /// Emit distribution, release workflow, Homebrew/mise, CycloneDX SBOM, and registry artifacts for a workspace
+    Dist {
+        /// Workspace directory to package
+        ws_dir: PathBuf,
+    },
+
+    /// Capture or import wire traffic into a synthesized workspace
+    Capture {
+        #[command(subcommand)]
+        action: CaptureAction,
     },
 
     /// Plant deterministic wire, clispec, and skill mutations to prove verification gates catch them
@@ -215,6 +299,65 @@ enum Commands {
     /// Render companion jdx/usage KDL specification (opaque output unaffected by -o)
     #[command(name = "usage-spec")]
     UsageSpec,
+}
+
+#[derive(Debug, Subcommand)]
+enum RulesAction {
+    /// Append a persistent rule to workspace rules.jsonl
+    Add {
+        /// Workspace directory
+        ws_dir: PathBuf,
+        /// Rule text to preserve across refinements
+        text: String,
+    },
+    /// List persistent rules in workspace rules.jsonl
+    List {
+        /// Workspace directory
+        ws_dir: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ObligationsAction {
+    /// Check workspace obligations and exit 1 if any remain pending
+    Check {
+        /// Workspace directory containing obligations.toml
+        ws_dir: PathBuf,
+    },
+    /// Record an explicit human waiver for a pending obligation
+    Waive {
+        /// Workspace directory containing obligations.toml
+        ws_dir: PathBuf,
+        /// Obligation identifier to waive
+        id: String,
+        /// Human justification for the waiver
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginsAction {
+    /// List configured MCP and WASM plugins in a workspace
+    List {
+        /// Workspace directory
+        ws_dir: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CaptureAction {
+    /// Import a PCAP/PCAPNG packet capture into a scrubbed workspace
+    Pcap {
+        /// Path to .pcap or .pcapng file
+        pcap_path: PathBuf,
+        /// Generated CLI binary name
+        #[arg(long)]
+        name: String,
+        /// Output workspace directory
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -386,28 +529,43 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
         }
 
         Commands::Score {
-            schema_json_path,
+            target,
+            binary,
             strict,
         } => {
-            let report = if schema_json_path == Path::new("-") {
-                let mut buf = String::new();
-                io::stdin().read_to_string(&mut buf).map_err(|e| {
-                    ToolError::new(ErrorKind::Usage, format!("failed to read stdin: {e}"))
-                })?;
-                let doc: CliSpecDocument = serde_json::from_str(&buf).map_err(|e| {
-                    ToolError::new(ErrorKind::Usage, format!("invalid clispec JSON on stdin: {e}"))
-                })?;
-                validate_clispec(&doc)
+            if binary {
+                let card = cli_anything_engine::score_binary(&target)?;
+                let failed = !card.passed || (strict && card.static_report.warning_count > 0);
+                write_rendered(&mut stdout, &card, resolved, ansi)?;
+                Ok(if failed {
+                    ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+                } else {
+                    ExitCode::SUCCESS
+                })
             } else {
-                cli_anything_engine::score_clispec_file(&schema_json_path)?
-            };
-            let failed = !report.valid || (strict && report.warning_count > 0);
-            write_rendered(&mut stdout, &report, resolved, ansi)?;
-            Ok(if failed {
-                ExitCode::from(OUTCOME_FAILED_OR_DIFF)
-            } else {
-                ExitCode::SUCCESS
-            })
+                let report = if target == Path::new("-") {
+                    let mut buf = String::new();
+                    io::stdin().read_to_string(&mut buf).map_err(|e| {
+                        ToolError::new(ErrorKind::Usage, format!("failed to read stdin: {e}"))
+                    })?;
+                    let doc: CliSpecDocument = serde_json::from_str(&buf).map_err(|e| {
+                        ToolError::new(
+                            ErrorKind::Usage,
+                            format!("invalid clispec JSON on stdin: {e}"),
+                        )
+                    })?;
+                    validate_clispec(&doc)
+                } else {
+                    cli_anything_engine::score_clispec_file(&target)?
+                };
+                let failed = !report.valid || (strict && report.warning_count > 0);
+                write_rendered(&mut stdout, &report, resolved, ansi)?;
+                Ok(if failed {
+                    ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+                } else {
+                    ExitCode::SUCCESS
+                })
+            }
         }
 
         Commands::SkillLint {
@@ -455,6 +613,17 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
             Ok(exit)
         }
 
+        Commands::SkillEval { ws_dir } => {
+            let report = cli_anything_engine::run_workspace_skill_eval(&ws_dir)?;
+            let exit = if report.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+            };
+            write_rendered(&mut stdout, &report, resolved, ansi)?;
+            Ok(exit)
+        }
+
         Commands::Gate { ws_dir } => {
             let report = cli_anything_engine::run_workspace_gate(&ws_dir)?;
             let exit = if report.passed {
@@ -466,9 +635,9 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
             Ok(exit)
         }
 
-        Commands::Obligations { ws_dir, check } => {
-            let report = cli_anything_engine::workspace_obligations(&ws_dir)?;
-            let exit = if check && (!report.all_satisfied || report.pending_count > 0) {
+        Commands::Drift { ws_dir, candidate } => {
+            let report = cli_anything_engine::run_workspace_drift(&ws_dir, candidate.as_deref())?;
+            let exit = if report.has_drift {
                 ExitCode::from(OUTCOME_FAILED_OR_DIFF)
             } else {
                 ExitCode::SUCCESS
@@ -476,6 +645,149 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
             write_rendered(&mut stdout, &report, resolved, ansi)?;
             Ok(exit)
         }
+
+        Commands::Shadow {
+            ws_dir,
+            primary,
+            candidate,
+        } => {
+            let report = cli_anything_engine::run_workspace_shadow(&ws_dir, &primary, &candidate)?;
+            let exit = if report.mismatches.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+            };
+            write_rendered(&mut stdout, &report, resolved, ansi)?;
+            Ok(exit)
+        }
+
+        Commands::Refine {
+            ws_dir,
+            new_input,
+            policy,
+        } => {
+            enforce_not_read_only(cli.read_only, "refine")?;
+            let report = cli_anything_engine::refine_workspace(&ws_dir, &new_input, policy.into())?;
+            write_rendered(&mut stdout, &report, resolved, ansi)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Setup {
+            skill_dir,
+            dest,
+            clients,
+            dry_run,
+        } => {
+            if !dry_run {
+                enforce_not_read_only(cli.read_only, "setup")?;
+            }
+            let resolved_clients: Vec<String> = if clients.is_empty() {
+                vec![
+                    "claude-code".to_string(),
+                    "codex".to_string(),
+                    "gemini".to_string(),
+                    "opencode".to_string(),
+                    "cursor".to_string(),
+                    "npx-skills".to_string(),
+                ]
+            } else {
+                clients
+                    .into_iter()
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect()
+            };
+            let report = cli_anything_engine::setup_agent_skill(
+                &skill_dir,
+                &dest,
+                &resolved_clients,
+                dry_run,
+            )?;
+            write_rendered(&mut stdout, &report, resolved, ansi)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Rules { action } => match action {
+            RulesAction::Add { ws_dir, text } => {
+                enforce_not_read_only(cli.read_only, "rules add")?;
+                let entry = cli_anything_engine::add_workspace_rule(&ws_dir, &text)?;
+                write_rendered(&mut stdout, &entry, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RulesAction::List { ws_dir } => {
+                let entries = cli_anything_engine::list_workspace_rules(&ws_dir)?;
+                write_rendered(&mut stdout, &entries, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+
+        Commands::Obligations {
+            action,
+            ws_dir,
+            check,
+        } => match action {
+            Some(ObligationsAction::Check { ws_dir }) => {
+                let report = cli_anything_engine::workspace_obligations(&ws_dir)?;
+                let exit = if !report.all_satisfied || report.pending_count > 0 {
+                    ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+                } else {
+                    ExitCode::SUCCESS
+                };
+                write_rendered(&mut stdout, &report, resolved, ansi)?;
+                Ok(exit)
+            }
+            Some(ObligationsAction::Waive { ws_dir, id, reason }) => {
+                enforce_not_read_only(cli.read_only, "obligations waive")?;
+                let item = cli_anything_engine::waive_workspace_obligation(&ws_dir, &id, &reason)?;
+                write_rendered(&mut stdout, &item, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            None => {
+                let dir = ws_dir.ok_or_else(|| {
+                    ToolError::new(
+                        ErrorKind::Usage,
+                        "missing workspace directory (or use `obligations check <ws_dir>` / `obligations waive <ws_dir> <id> --reason <text>`)",
+                    )
+                    .with_hint("Run `cli-anything obligations --help` for usage")
+                })?;
+                let report = cli_anything_engine::workspace_obligations(&dir)?;
+                let exit = if check && (!report.all_satisfied || report.pending_count > 0) {
+                    ExitCode::from(OUTCOME_FAILED_OR_DIFF)
+                } else {
+                    ExitCode::SUCCESS
+                };
+                write_rendered(&mut stdout, &report, resolved, ansi)?;
+                Ok(exit)
+            }
+        },
+
+        Commands::Plugins { action } => match action {
+            PluginsAction::List { ws_dir } => {
+                let report = cli_anything_engine::list_workspace_plugins(&ws_dir)?;
+                write_rendered(&mut stdout, &report, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+
+        Commands::Dist { ws_dir } => {
+            enforce_not_read_only(cli.read_only, "dist")?;
+            let artifacts = cli_anything_engine::generate_workspace_dist(&ws_dir)?;
+            write_rendered(&mut stdout, &artifacts, resolved, ansi)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Capture { action } => match action {
+            CaptureAction::Pcap {
+                pcap_path,
+                name,
+                out,
+            } => {
+                enforce_not_read_only(cli.read_only, "capture pcap")?;
+                let result = cli_anything_engine::import_pcap_to_workspace(&pcap_path, &name, &out)?;
+                write_rendered(&mut stdout, &result, resolved, ansi)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
 
         Commands::Selftest => {
             let report = cli_anything_engine::run_full_selftest();

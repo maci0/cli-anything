@@ -1,12 +1,13 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 //! Layer 2: Deterministic Rust CLI compiler (`clig` + `clispec` v0.3), companion spec emitter
-//! (`usage.kdl`, `opencli.json`), minimal-token Agent `SKILL.md` compiler, and `SKL001`–`SKL010`
-//! budget/accuracy linter.
+//! (`usage.kdl`, `opencli.json`), minimal-token Agent `SKILL.md` compiler, `SKL001`–`SKL012`
+//! budget/accuracy linter, and distribution/release/SBOM emitters.
 //!
 //! Pure deterministic Rust — zero LLM calls, zero `unsafe` code.
 
 mod codegen;
+mod dist;
 mod skill;
 
 use cli_anything_evidence::{ErrorKind, ToolError};
@@ -16,6 +17,7 @@ use cli_anything_ir::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub use dist::{DistArtifacts, generate_dist_artifacts};
 pub use skill::{
     SkillBudget, SkillLintFinding, SkillLintReport, lint_skill, render_minimal_skill,
     render_workflows_reference,
@@ -41,7 +43,7 @@ pub fn generate_workspace_artifacts(
 ) -> Result<GeneratedArtifacts, ToolError> {
     validate_cli_name(&target.cli_name)?;
 
-    let spec = compile_target_to_clispec(target);
+    let spec = codegen::enrich_clispec(target, &compile_target_to_clispec(target));
     let clispec_json = serde_json::to_string_pretty(&spec).map_err(|e| {
         ToolError::new(
             ErrorKind::Internal,
@@ -100,7 +102,7 @@ pub fn generate_workspace_artifacts(
     })
 }
 
-fn validate_cli_name(name: &str) -> Result<(), ToolError> {
+pub(crate) fn validate_cli_name(name: &str) -> Result<(), ToolError> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed != name
@@ -117,7 +119,7 @@ fn validate_cli_name(name: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn write_artifact(
+pub(crate) fn write_artifact(
     path: &Path,
     content: &str,
     out_root: &Path,
@@ -973,6 +975,402 @@ mod tests {
         assert_eq!(reqs[0].headers[pos_auth].1, "Bearer live_tok_123");
         assert_eq!(reqs[1].line, "DELETE /v1/todos/todo_101 HTTP/1.1");
 
+        // 10. Verify generated Cargo.toml has NO unused `serde` dependency (only clap + serde_json).
+        let gen_cargo = std::fs::read_to_string(artifacts.cli_dir.join("Cargo.toml")).unwrap();
+        assert!(!gen_cargo.contains("\nserde ="), "unexpected unused serde dep in Cargo.toml");
+        assert!(gen_cargo.contains("clap ="));
+        assert!(gen_cargo.contains("serde_json ="));
+
+        // 11. Verify `schema` declares `mcp-serve`, `--max-bytes`, `auth login`, `auth logout`, `auth profiles`.
+        let full_schema_out = Command::new(&bin).args(["schema"]).output().unwrap();
+        assert!(full_schema_out.status.success());
+        let full_schema: serde_json::Value = serde_json::from_slice(&full_schema_out.stdout).unwrap();
+        let all_cmds = full_schema["commands"].as_array().unwrap();
+        assert!(all_cmds.iter().any(|c| c["name"] == "mcp-serve"));
+        assert!(all_cmds.iter().any(|c| c["name"] == "auth login"));
+        assert!(all_cmds.iter().any(|c| c["name"] == "auth logout"));
+        assert!(all_cmds.iter().any(|c| c["name"] == "auth profiles"));
+        let global_args = full_schema["global_args"].as_array().unwrap();
+        assert!(global_args.iter().any(|g| g["name"] == "--max-bytes"));
+
+        // 12. Verify `--max-bytes` spills large JSON to temp file and prints compact JSON summary.
+        let spill_out = Command::new(&bin)
+            .args(["schema", "--max-bytes", "120"])
+            .output()
+            .unwrap();
+        assert!(spill_out.status.success());
+        let spill_val: serde_json::Value = serde_json::from_slice(&spill_out.stdout).unwrap();
+        assert_eq!(spill_val["spilled"], true);
+        assert!(spill_val["total_bytes"].as_u64().unwrap() > 120);
+        assert_eq!(spill_val["hint"], "Narrow with --fields or --limit");
+        let spill_path = PathBuf::from(spill_val["path"].as_str().unwrap());
+        assert!(spill_path.exists(), "spilled file must exist at {}", spill_path.display());
+        let spilled_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&spill_path).unwrap()).unwrap();
+        assert_eq!(spilled_doc["clispec"], "0.3");
+        let _ = std::fs::remove_file(&spill_path);
+
+        // 13. Verify `auth login --token-stdin`, `auth profiles`, `auth status`, `auth logout` + chmod 600.
+        let xdg_cfg = out_dir.join("xdg_config");
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        let mut login_child = Command::new(&bin)
+            .args(["auth", "login", "--token-stdin", "--profile", "work", "-o", "json"])
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env_remove("ACME_TODOS_TOKEN")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        login_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"secret_profile_tok_999\n")
+            .unwrap();
+        let login_out = login_child.wait_with_output().unwrap();
+        assert!(
+            login_out.status.success(),
+            "auth login failed: {}",
+            String::from_utf8_lossy(&login_out.stderr)
+        );
+        let login_txt = String::from_utf8_lossy(&login_out.stdout);
+        assert!(!login_txt.contains("secret_profile_tok_999"));
+        let login_val: serde_json::Value = serde_json::from_str(&login_txt).unwrap();
+        assert_eq!(login_val["authenticated"], true);
+        assert_eq!(login_val["profile"], "work");
+        assert_eq!(login_val["stored"], true);
+
+        let auth_file = xdg_cfg.join("acme-todos").join("auth.json");
+        assert!(auth_file.exists());
+        assert!(!xdg_cfg.join("acme-todos").join(".auth.lock").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&auth_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "auth.json must be chmod 600, got {mode:o}");
+        }
+
+        let profiles_out = Command::new(&bin)
+            .args(["auth", "profiles", "-o", "json"])
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env_remove("ACME_TODOS_TOKEN")
+            .output()
+            .unwrap();
+        assert!(profiles_out.status.success());
+        let profiles_txt = String::from_utf8_lossy(&profiles_out.stdout);
+        assert!(!profiles_txt.contains("secret_profile_tok_999"));
+        let profiles_val: serde_json::Value = serde_json::from_str(&profiles_txt).unwrap();
+        assert_eq!(profiles_val["active_profile"], "work");
+        assert_eq!(profiles_val["profiles"], serde_json::json!(["work"]));
+
+        let status_cfg = Command::new(&bin)
+            .args(["auth", "status", "-o", "json"])
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env_remove("ACME_TODOS_TOKEN")
+            .output()
+            .unwrap();
+        assert!(status_cfg.status.success());
+        let status_cfg_val: serde_json::Value = serde_json::from_slice(&status_cfg.stdout).unwrap();
+        assert_eq!(status_cfg_val["authenticated"], true);
+        assert_eq!(status_cfg_val["profile"], "work");
+        assert_eq!(status_cfg_val["source"], "config");
+
+        let logout_out = Command::new(&bin)
+            .args(["auth", "logout", "--profile", "work", "-o", "json"])
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env_remove("ACME_TODOS_TOKEN")
+            .output()
+            .unwrap();
+        assert!(logout_out.status.success());
+        let logout_val: serde_json::Value = serde_json::from_slice(&logout_out.stdout).unwrap();
+        assert_eq!(logout_val["logged_out"], true);
+
+        let status_after = Command::new(&bin)
+            .args(["auth", "status", "-o", "json"])
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env_remove("ACME_TODOS_TOKEN")
+            .output()
+            .unwrap();
+        assert!(status_after.status.success());
+        let status_after_val: serde_json::Value =
+            serde_json::from_slice(&status_after.stdout).unwrap();
+        assert_eq!(status_after_val["authenticated"], false);
+
+        // 14. Verify deterministic test hooks (`ACME_TODOS_TEST_CLOCK` + `ACME_TODOS_TEST_RNG_SEED`).
+        let run_det_dry = || {
+            let out = Command::new(&bin)
+                .args([
+                    "todos",
+                    "create",
+                    "--title",
+                    "Deterministic",
+                    "--priority",
+                    "2",
+                    "--dry-run",
+                    "-o",
+                    "json",
+                ])
+                .env("ACME_TODOS_TEST_CLOCK", "1700000000")
+                .env("ACME_TODOS_TEST_RNG_SEED", "42")
+                .env_remove("ACME_TODOS_TOKEN")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        };
+        let det_a = run_det_dry();
+        let det_b = run_det_dry();
+        assert_eq!(det_a["headers"], det_b["headers"]);
+        let det_hdrs = det_a["headers"].as_array().unwrap();
+        assert!(
+            det_hdrs
+                .iter()
+                .any(|h| h["name"] == "X-Request-Id"
+                    && h["value"].as_str().unwrap().starts_with("req_1700000000_")),
+            "expected deterministic X-Request-Id: {det_hdrs:?}"
+        );
+        assert!(
+            det_hdrs
+                .iter()
+                .any(|h| h["name"] == "Idempotency-Key"
+                    && h["value"].as_str().unwrap().starts_with("idem_1700000000_")),
+            "expected deterministic Idempotency-Key: {det_hdrs:?}"
+        );
+
+        // 15. Verify cross-process shared rate-limit cooldown (`XDG_CACHE_HOME/<cli>/rate-limit.json`).
+        let xdg_cache = out_dir.join("xdg_cache");
+        std::fs::create_dir_all(&xdg_cache).unwrap();
+        let rl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rl_addr = rl_listener.local_addr().unwrap();
+        let rl_server = std::thread::spawn(move || {
+            let (mut stream, _) = rl_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let body = r#"{"error":"slow down"}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        let rl_base = format!("http://{rl_addr}");
+        let rl_first = Command::new(&bin)
+            .args(["todos", "list", "-o", "json"])
+            .env("ACME_TODOS_BASE_URL", &rl_base)
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .env("ACME_TODOS_TEST_CLOCK", "1700000000")
+            .output()
+            .unwrap();
+        rl_server.join().unwrap();
+        assert_eq!(rl_first.status.code(), Some(8));
+        assert!(xdg_cache.join("acme-todos").join("rate-limit.json").exists());
+
+        // Second invocation during cooldown fails fast with exit 8 and retry_after_secs == 30 (no server!).
+        let rl_second = Command::new(&bin)
+            .args(["todos", "list", "-o", "json"])
+            .env("ACME_TODOS_BASE_URL", &rl_base)
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .env("ACME_TODOS_TEST_CLOCK", "1700000015")
+            .output()
+            .unwrap();
+        assert_eq!(rl_second.status.code(), Some(8));
+        let rl_err_line = String::from_utf8_lossy(&rl_second.stderr)
+            .lines()
+            .last()
+            .unwrap()
+            .to_string();
+        let rl_err_json: serde_json::Value = serde_json::from_str(&rl_err_line).unwrap();
+        assert_eq!(rl_err_json["error"]["kind"], "rate_limit");
+        assert_eq!(rl_err_json["error"]["details"]["retry_after_secs"], 30);
+
+        // 16. Verify embedded `mcp-serve --families doctor,todos` JSON-RPC 2.0 over stdio.
+        let mut mcp_child = Command::new(&bin)
+            .args(["mcp-serve", "--families", "doctor,todos"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = mcp_child.stdin.as_mut().unwrap();
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+            )
+            .unwrap();
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+            )
+            .unwrap();
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+            )
+            .unwrap();
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"doctor","arguments":{{}}}}}}"#
+            )
+            .unwrap();
+        }
+        let mcp_out = mcp_child.wait_with_output().unwrap();
+        assert!(
+            mcp_out.status.success(),
+            "mcp-serve failed: {}",
+            String::from_utf8_lossy(&mcp_out.stderr)
+        );
+        let mcp_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(mcp_lines.len(), 3, "expected 3 responses (notification skipped)");
+        assert_eq!(mcp_lines[0]["id"], 1);
+        assert_eq!(mcp_lines[0]["result"]["serverInfo"]["name"], "acme-todos");
+
+        assert_eq!(mcp_lines[1]["id"], 2);
+        let tools = mcp_lines[1]["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "doctor"));
+        assert!(tools.iter().any(|t| t["name"] == "todos_list"));
+        assert!(!tools.iter().any(|t| t["name"] == "mcp-serve"));
+        assert!(!tools.iter().any(|t| t["name"] == "completions"));
+
+        assert_eq!(mcp_lines[2]["id"], 3);
+        assert_eq!(mcp_lines[2]["result"]["isError"], false);
+        let doc_text = mcp_lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+        let doc_inner: serde_json::Value = serde_json::from_str(doc_text).unwrap();
+        assert_eq!(doc_inner["ok"], true);
+
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn lint_skill_enforces_skl011_and_skl012() {
+        let target = sample_todo_target();
+        let spec = codegen::enrich_clispec(&target, &compile_target_to_clispec(&target));
+        let budget = SkillBudget::default();
+
+        // SKL011: Destructive command without --yes or --dry-run
+        let skl011_del = "---\nname: acme-todos\ndescription: Concise desc.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos todos delete --todo-id item_1\n```\n";
+        let r_del = lint_skill(skl011_del, Some(&spec), &budget);
+        assert!(!r_del.passed);
+        assert!(
+            r_del
+                .findings
+                .iter()
+                .any(|f| f.code == "SKL011" && f.severity == Severity::Error),
+            "expected SKL011 error for unguarded delete: {:?}",
+            r_del.findings
+        );
+
+        // SKL011: Raw secret flags in argv (--token and --password=)
+        let skl011_sec = "---\nname: acme-todos\ndescription: Concise desc.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos todos list --token my_secret_val\nacme-todos todos list --password=hunter2\n```\n";
+        let r_sec = lint_skill(skl011_sec, Some(&spec), &budget);
+        assert!(!r_sec.passed);
+        assert_eq!(
+            r_sec
+                .findings
+                .iter()
+                .filter(|f| f.code == "SKL011" && f.severity == Severity::Error)
+                .count(),
+            2,
+            "expected 2 SKL011 findings for raw secret flags: {:?}",
+            r_sec.findings
+        );
+
+        // SKL011 safe case: destructive with --yes and login with --token-stdin pass cleanly
+        let skl011_ok = "---\nname: acme-todos\ndescription: Concise desc.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos auth login --token-stdin\nacme-todos todos delete --todo-id item_1 --yes\n```\n";
+        let r_ok = lint_skill(skl011_ok, Some(&spec), &budget);
+        assert!(r_ok.passed, "unexpected findings: {:?}", r_ok.findings);
+        assert!(!r_ok.findings.iter().any(|f| f.code == "SKL011"));
+
+        // SKL012: Overly verbose prose sentence (> 35 words) emits Warning (not Error)
+        let long_sentence = "This overly verbose prose sentence intentionally contains far more than thirty five distinct words so that the ultra terse token economy linter reliably detects bloated documentation paragraphs and emits a warning encouraging authors to tighten every sentence immediately.";
+        let skl012 = format!(
+            "---\nname: acme-todos\ndescription: Concise desc.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n{long_sentence}\n"
+        );
+        let r12 = lint_skill(&skl012, Some(&spec), &budget);
+        assert!(r12.passed, "SKL012 should be a warning, not an error: {:?}", r12.findings);
+        assert!(
+            r12.findings
+                .iter()
+                .any(|f| f.code == "SKL012" && f.severity == Severity::Warning),
+            "expected SKL012 warning: {:?}",
+            r12.findings
+        );
+    }
+
+    #[test]
+    fn generate_dist_artifacts_emits_deterministic_release_formula_mise_sbom_and_registry() {
+        let target = sample_todo_target();
+        let spec = codegen::enrich_clispec(&target, &compile_target_to_clispec(&target));
+        let dir_a = temp_out_dir("dist_a");
+        let dir_b = temp_out_dir("dist_b");
+
+        let dist_a = generate_dist_artifacts(&target, &spec, 140, 210, 100, &dir_a).unwrap();
+        let dist_b = generate_dist_artifacts(&target, &spec, 140, 210, 100, &dir_b).unwrap();
+
+        assert_eq!(dist_a.files_written.len(), 5);
+        assert_eq!(dist_a, dist_b);
+
+        for rel in &dist_a.files_written {
+            let a = std::fs::read(dir_a.join(rel)).unwrap();
+            let b = std::fs::read(dir_b.join(rel)).unwrap();
+            assert_eq!(a, b, "non-deterministic dist artifact: {rel}");
+        }
+
+        // Verify hardened release.yml
+        let release_yml = std::fs::read_to_string(dir_a.join("dist/release.yml")).unwrap();
+        assert!(release_yml.contains("permissions:\n  contents: read"));
+        assert!(release_yml.contains("actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"));
+        assert!(release_yml.contains("checksums.txt"));
+        assert!(release_yml.contains("sha256sum -c"));
+
+        // Verify Homebrew formula
+        let formula = std::fs::read_to_string(dir_a.join("dist/acme-todos.rb")).unwrap();
+        assert!(formula.contains("class AcmeTodos < Formula"));
+        assert!(formula.contains("depends_on \"rust\" => :build"));
+        assert!(formula.contains("acme-todos schema"));
+
+        // Verify mise.toml
+        let mise = std::fs::read_to_string(dir_a.join("dist/mise.toml")).unwrap();
+        assert!(mise.contains("[tools]"));
+        assert!(mise.contains("[tasks.build]"));
+        assert!(mise.contains("acme-todos"));
+
+        // Verify CycloneDX 1.5 SBOM
+        let sbom_raw = std::fs::read_to_string(dir_a.join("dist/sbom.cdx.json")).unwrap();
+        let sbom: serde_json::Value = serde_json::from_str(&sbom_raw).unwrap();
+        assert_eq!(sbom["bomFormat"], "CycloneDX");
+        assert_eq!(sbom["specVersion"], "1.5");
+        assert_eq!(sbom["metadata"]["component"]["name"], "acme-todos");
+        let components = sbom["components"].as_array().unwrap();
+        assert!(components.iter().any(|c| c["name"] == "clap"));
+        assert!(components.iter().any(|c| c["name"] == "serde_json"));
+        assert!(!components.iter().any(|c| c["name"] == "serde"));
+
+        // Verify CLI-Hub / clime.sh registry-entry.json
+        let reg_raw = std::fs::read_to_string(dir_a.join("dist/registry-entry.json")).unwrap();
+        let reg: serde_json::Value = serde_json::from_str(&reg_raw).unwrap();
+        assert_eq!(reg["name"], "acme-todos");
+        assert_eq!(reg["clispec_version"], "0.3");
+        assert_eq!(reg["clispec_score"], 100);
+        assert_eq!(reg["skill_words"], 140);
+        assert_eq!(reg["skill_tokens"], 210);
+        assert_eq!(reg["commands_count"], spec.commands.len());
+        assert_eq!(reg["auth_kind"], "bearer_token");
+        assert_eq!(reg["target_kind"], "web");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

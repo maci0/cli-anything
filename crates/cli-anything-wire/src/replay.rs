@@ -226,24 +226,40 @@ fn read_raw_http1_request(stream: &mut TcpStream) -> Option<WireRequest> {
 }
 
 fn write_recorded_response(stream: &mut TcpStream, ex: &WireExchange) {
-    let body_bytes = match &ex.response.body {
-        WireBody::Empty => Vec::new(),
-        WireBody::Json { value, raw } => raw
-            .clone()
-            .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default())
-            .into_bytes(),
-        WireBody::Text { text, .. } => text.as_bytes().to_vec(),
-        _ => Vec::new(),
+    let is_sse = !ex.response.stream_frames.is_empty();
+    let body_bytes = if is_sse {
+        crate::stream::render_sse_frames(&ex.response.stream_frames).into_bytes()
+    } else {
+        match &ex.response.body {
+            WireBody::Empty => Vec::new(),
+            WireBody::Json { value, raw } => raw
+                .clone()
+                .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default())
+                .into_bytes(),
+            WireBody::Text { text, .. } => text.as_bytes().to_vec(),
+            _ => Vec::new(),
+        }
     };
     let mut head = format!("HTTP/1.1 {} OK\r\n", ex.response.status);
     let mut has_len = false;
+    let mut has_ct = false;
     for h in &ex.response.headers {
         if h.name.eq_ignore_ascii_case("content-length") {
             has_len = true;
             head.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        } else if h.name.eq_ignore_ascii_case("content-type") {
+            has_ct = true;
+            if is_sse {
+                head.push_str("Content-Type: text/event-stream\r\n");
+            } else {
+                head.push_str(&format!("{}: {}\r\n", h.name, h.value));
+            }
         } else if !h.name.eq_ignore_ascii_case("transfer-encoding") {
             head.push_str(&format!("{}: {}\r\n", h.name, h.value));
         }
+    }
+    if is_sse && !has_ct {
+        head.push_str("Content-Type: text/event-stream\r\n");
     }
     if !has_len {
         head.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
@@ -287,6 +303,7 @@ fn write_not_found(stream: &mut TcpStream, req: &WireRequest) {
 mod tests {
     use super::*;
     use crate::har::{HarImportOptions, parse_har_1_2};
+    use cli_anything_ir::{ContentEncoding, StreamFrame, WireResponse};
 
     #[test]
     fn replay_server_serves_and_records_exact_wire_request() {
@@ -309,5 +326,61 @@ mod tests {
         assert_eq!(recorded[0].method, "GET");
         assert_eq!(recorded[0].url, "/v1/todos?limit=10&cursor=cur_001");
         assert_eq!(recorded[0].headers[2].name, "X-Client-Version");
+    }
+
+    #[test]
+    fn replay_server_streams_sse_frames_when_present() {
+        let sse_exchange = WireExchange {
+            id: "ex_sse_1".to_string(),
+            evidence_id: None,
+            captured_at: None,
+            request: WireRequest {
+                method: "GET".to_string(),
+                url: "http://example.com/v1/events".to_string(),
+                protocol: TransportProtocol::Http11,
+                headers: vec![OrderedHeader::new("Accept", "text/event-stream")],
+                content_encoding: ContentEncoding::Identity,
+                body: WireBody::Empty,
+            },
+            response: WireResponse {
+                status: 200,
+                protocol: TransportProtocol::Sse,
+                headers: Vec::new(),
+                content_encoding: ContentEncoding::Identity,
+                body: WireBody::Empty,
+                stream_frames: vec![
+                    StreamFrame {
+                        direction: "server_to_client".to_string(),
+                        frame_type: "token".to_string(),
+                        payload: "hello".to_string(),
+                        offset_ms: 0,
+                    },
+                    StreamFrame {
+                        direction: "server_to_client".to_string(),
+                        frame_type: "message".to_string(),
+                        payload: "[DONE]".to_string(),
+                        offset_ms: 0,
+                    },
+                ],
+            },
+            redactions: Vec::new(),
+            volatile_pointers: Vec::new(),
+        };
+
+        let handle = ReplayServer::new(vec![sse_exchange]).start().unwrap();
+        let addr = handle.base_url().replace("http://", "");
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+
+        assert!(resp.contains("Content-Type: text/event-stream"));
+        assert!(resp.contains("event: token\ndata: hello\n\n"));
+        assert!(resp.contains("data: [DONE]\n\n"));
+
+        handle.shutdown();
     }
 }

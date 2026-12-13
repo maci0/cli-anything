@@ -260,6 +260,10 @@ fn looks_like_jwt(s: &str) -> bool {
 }
 
 /// Scans arbitrary text (cassette, source, or diff) for unredacted secret patterns.
+///
+/// Hardened against G-04 control-character / ANSI escape token-join evasion by scanning both
+/// the raw content and a sanitized copy with ANSI CSI sequences (`\x1b\[[0-9;]*[A-Za-z]`) and
+/// ASCII control characters (`\x00..\x1f`, `\x7f`) stripped.
 pub fn scan_for_unredacted_secrets(content: &str) -> Vec<String> {
     let patterns: &[(&str, &str)] = &[
         ("jwt", r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
@@ -268,15 +272,30 @@ pub fn scan_for_unredacted_secrets(content: &str) -> Vec<String> {
         ("stripe_live_key", r"sk_live_[A-Za-z0-9]{16,}"),
         ("private_key_pem", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     ];
+    let stripped = strip_ansi_and_control_chars(content);
     let mut hits = Vec::new();
     for &(label, pat) in patterns {
         if let Ok(re) = Regex::new(pat)
-            && re.is_match(content)
+            && (re.is_match(content) || re.is_match(&stripped))
         {
             hits.push(format!("detected unredacted {label} material"));
         }
     }
     hits
+}
+
+fn strip_ansi_and_control_chars(input: &str) -> String {
+    let no_csi = match Regex::new(r"\x1b\[[0-9;]*[A-Za-z]") {
+        Ok(re) => re.replace_all(input, "").into_owned(),
+        Err(_) => input.to_string(),
+    };
+    no_csi
+        .chars()
+        .filter(|&c| {
+            let cp = c as u32;
+            !(cp <= 0x1f || cp == 0x7f)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -298,5 +317,20 @@ mod tests {
         assert_eq!(h0, h1, "same secret must map to same placeholder across exchanges");
         let json = serde_json::to_string(&exchanges).unwrap();
         assert!(scan_for_unredacted_secrets(&json).is_empty());
+    }
+
+    #[test]
+    fn scanner_catches_control_char_and_ansi_token_join_evasion() {
+        let split_jwt = "eyJhbGciOi\x07JIUzI1NiJ9.eyJzdWI\x00iOiIxMjM0NTY3ODkwIn0.sig12345";
+        let jwt_hits = scan_for_unredacted_secrets(split_jwt);
+        assert!(jwt_hits.iter().any(|h| h.contains("jwt")));
+
+        let ansi_aws = "AKIA\x1b[31mIOSFODNN7\x1b[0mEXAMPLE";
+        let aws_hits = scan_for_unredacted_secrets(ansi_aws);
+        assert!(aws_hits.iter().any(|h| h.contains("aws_access_key")));
+
+        let bell_stripe = "sk_live_\x07abcdef1234567890\x7fxyz";
+        let stripe_hits = scan_for_unredacted_secrets(bell_stripe);
+        assert!(stripe_hits.iter().any(|h| h.contains("stripe_live_key")));
     }
 }

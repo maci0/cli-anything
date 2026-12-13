@@ -1,7 +1,8 @@
 use crate::skill::env_var_prefix;
 use cli_anything_ir::{
-    AuthFlow, Cardinality, CliSpecDocument, Effects, EndpointSpec, OutputKind, PaginationStyle,
-    ParamLocation, TargetSpec,
+    ArgSpec, AuthFlow, Cardinality, CliSpecDocument, CommandSpec, Effects, EndpointSpec, FieldType,
+    GlobalArg, OutputField, OutputKind, PaginationStyle, ParamLocation, TargetSpec,
+    clispec::FieldItems,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,9 +12,213 @@ const RESERVED_GLOBAL_FLAGS: &[&str] = &[
     "quiet",
     "no-input",
     "read-only",
+    "max-bytes",
     "help",
     "version",
 ];
+
+/// Enriches a [`CliSpecDocument`] with codegen-provided built-in flags (`--max-bytes`),
+/// embedded MCP stdio command (`mcp-serve`), and auth lifecycle commands (`auth login`,
+/// `auth logout`, `auth profiles`) while keeping 100/100 `clispec` v0.3 conformance.
+pub(crate) fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> CliSpecDocument {
+    let mut spec = base.clone();
+
+    if !spec.global_args.iter().any(|g| g.name == "--max-bytes") {
+        spec.global_args.push(GlobalArg {
+            name: "--max-bytes".to_string(),
+            short: None,
+            arg_type: "integer".to_string(),
+            enum_values: Vec::new(),
+            default: Some(serde_json::json!(65536)),
+            description: "Maximum bytes for structured JSON output before spilling to a temp file"
+                .to_string(),
+        });
+    }
+
+    if !spec.commands.iter().any(|c| c.name == "mcp-serve") {
+        spec.commands.push(CommandSpec {
+            name: "mcp-serve".to_string(),
+            description: "Run embedded MCP JSON-RPC 2.0 server over stdio".to_string(),
+            effects: Effects::ReadOnly,
+            output_kind: OutputKind::Stream,
+            cardinality: None,
+            pagination: None,
+            fields_arg: None,
+            stream_format: Some("jsonrpc".to_string()),
+            media_type: None,
+            confirmation_bypass_arg: None,
+            idempotency_key_arg: None,
+            requires_tty: false,
+            args: vec![ArgSpec {
+                name: "--families".to_string(),
+                short: None,
+                arg_type: "string".to_string(),
+                required: false,
+                default: None,
+                description: Some(
+                    "Optional comma-separated command families to expose via MCP".to_string(),
+                ),
+            }],
+            output_fields: Vec::new(),
+            stdout_schema: None,
+            errors: vec!["usage".to_string(), "internal".to_string()],
+        });
+    }
+
+    if !matches!(target.auth, AuthFlow::None) {
+        if !spec.commands.iter().any(|c| c.name == "auth login") {
+            spec.commands.push(CommandSpec {
+                name: "auth login".to_string(),
+                description: "Store credentials securely via --token-stdin or env var".to_string(),
+                effects: Effects::Idempotent,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                fields_arg: None,
+                stream_format: None,
+                media_type: None,
+                confirmation_bypass_arg: None,
+                idempotency_key_arg: None,
+                requires_tty: false,
+                args: vec![
+                    ArgSpec {
+                        name: "--token-stdin".to_string(),
+                        short: None,
+                        arg_type: "boolean".to_string(),
+                        required: false,
+                        default: Some(serde_json::json!(false)),
+                        description: Some(
+                            "Read credential token from stdin (never pass secrets in argv)"
+                                .to_string(),
+                        ),
+                    },
+                    ArgSpec {
+                        name: "--profile".to_string(),
+                        short: None,
+                        arg_type: "string".to_string(),
+                        required: false,
+                        default: Some(serde_json::json!("default")),
+                        description: Some("Profile name to save credentials under".to_string()),
+                    },
+                ],
+                output_fields: vec![
+                    OutputField {
+                        name: "authenticated".to_string(),
+                        field_type: FieldType::Boolean,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: None,
+                        fields: None,
+                    },
+                    OutputField {
+                        name: "profile".to_string(),
+                        field_type: FieldType::String,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: None,
+                        fields: None,
+                    },
+                    OutputField {
+                        name: "auth_kind".to_string(),
+                        field_type: FieldType::String,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: None,
+                        fields: None,
+                    },
+                ],
+                stdout_schema: None,
+                errors: vec!["usage".to_string(), "internal".to_string()],
+            });
+        }
+        if !spec.commands.iter().any(|c| c.name == "auth logout") {
+            spec.commands.push(CommandSpec {
+                name: "auth logout".to_string(),
+                description: "Remove stored credentials for a profile".to_string(),
+                effects: Effects::Idempotent,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                fields_arg: None,
+                stream_format: None,
+                media_type: None,
+                confirmation_bypass_arg: None,
+                idempotency_key_arg: None,
+                requires_tty: false,
+                args: vec![ArgSpec {
+                    name: "--profile".to_string(),
+                    short: None,
+                    arg_type: "string".to_string(),
+                    required: false,
+                    default: Some(serde_json::json!("default")),
+                    description: Some("Profile name to remove".to_string()),
+                }],
+                output_fields: vec![
+                    OutputField {
+                        name: "logged_out".to_string(),
+                        field_type: FieldType::Boolean,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: None,
+                        fields: None,
+                    },
+                    OutputField {
+                        name: "profile".to_string(),
+                        field_type: FieldType::String,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: None,
+                        fields: None,
+                    },
+                ],
+                stdout_schema: None,
+                errors: vec!["internal".to_string()],
+            });
+        }
+        if !spec.commands.iter().any(|c| c.name == "auth profiles") {
+            spec.commands.push(CommandSpec {
+                name: "auth profiles".to_string(),
+                description: "List stored authentication profiles".to_string(),
+                effects: Effects::ReadOnly,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                fields_arg: None,
+                stream_format: None,
+                media_type: None,
+                confirmation_bypass_arg: None,
+                idempotency_key_arg: None,
+                requires_tty: false,
+                args: Vec::new(),
+                output_fields: vec![
+                    OutputField {
+                        name: "active_profile".to_string(),
+                        field_type: FieldType::String,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: None,
+                        fields: None,
+                    },
+                    OutputField {
+                        name: "profiles".to_string(),
+                        field_type: FieldType::Array,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: Some(Box::new(FieldItems {
+                            field_type: FieldType::String,
+                            fields: None,
+                        })),
+                        fields: None,
+                    },
+                ],
+                stdout_schema: None,
+                errors: vec!["internal".to_string()],
+            });
+        }
+    }
+
+    spec
+}
 
 /// Sanitizes a CLI name into a valid Cargo package & binary name.
 pub(crate) fn sanitize_crate_name(raw: &str) -> String {
@@ -63,7 +268,6 @@ description = "{desc}"
 
 [dependencies]
 clap = {{ version = "4", features = ["derive"] }}
-serde = {{ version = "1", features = ["derive"] }}
 serde_json = {{ version = "1", features = ["preserve_order", "float_roundtrip"] }}
 
 [lints.rust]
@@ -139,7 +343,8 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let env_prefix = env_var_prefix(cli_name);
     let has_auth = !matches!(target.auth, AuthFlow::None);
 
-    let spec_json = serde_json::to_string_pretty(spec).unwrap_or_else(|_| "{}".to_string());
+    let enriched_spec = enrich_clispec(target, spec);
+    let spec_json = serde_json::to_string_pretty(&enriched_spec).unwrap_or_else(|_| "{}".to_string());
     let raw_spec_lit = raw_rust_string_literal(&spec_json);
 
     // Build command trie for discovered endpoints (skipping built-in collisions).
@@ -156,11 +361,13 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         if !seen_paths.insert(canonical) {
             continue;
         }
-        if matches!(tokens[0], "schema" | "doctor" | "completions") {
+        if matches!(tokens[0], "schema" | "doctor" | "completions" | "mcp-serve") {
             continue;
         }
         if has_auth && tokens[0] == "auth" {
-            if tokens.len() >= 2 && tokens[1] != "status" {
+            if tokens.len() >= 2
+                && !matches!(tokens[1], "status" | "login" | "logout" | "profiles")
+            {
                 insert_trie(&mut auth_extra, &tokens[1..], ep);
             }
             continue;
@@ -173,6 +380,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         "schema".to_string(),
         "doctor".to_string(),
         "completions".to_string(),
+        "mcp-serve".to_string(),
     ];
     if has_auth {
         completion_cmds.push("auth".to_string());
@@ -196,9 +404,26 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         let mut auth_variants = String::new();
         let mut auth_arms = String::new();
         auth_variants.push_str(
-            "    /// Check active profile authentication state\n    #[command(name = \"status\")]\n    Status,\n",
+            "    /// Check active profile authentication state\n    #[command(name = \"status\")]\n    Status {\n        /// Profile name to inspect\n        #[arg(long = \"profile\")]\n        profile: Option<String>,\n    },\n",
         );
-        auth_arms.push_str("        AuthCommands::Status => handle_auth_status(),\n");
+        auth_arms.push_str("        AuthCommands::Status { profile } => handle_auth_status(profile.as_deref()),\n");
+
+        auth_variants.push_str(
+            "    /// Store credentials securely via --token-stdin or environment variable\n    #[command(name = \"login\")]\n    Login {\n        /// Read credential token from stdin (never pass secrets in argv)\n        #[arg(long = \"token-stdin\")]\n        token_stdin: bool,\n        /// Profile name to save credentials under\n        #[arg(long = \"profile\", default_value = \"default\")]\n        profile: String,\n    },\n",
+        );
+        auth_arms.push_str(
+            "        AuthCommands::Login { token_stdin, profile } => handle_auth_login(token_stdin, &profile),\n",
+        );
+
+        auth_variants.push_str(
+            "    /// Remove stored credentials for a profile\n    #[command(name = \"logout\")]\n    Logout {\n        /// Profile name to remove\n        #[arg(long = \"profile\", default_value = \"default\")]\n        profile: String,\n    },\n",
+        );
+        auth_arms.push_str("        AuthCommands::Logout { profile } => handle_auth_logout(&profile),\n");
+
+        auth_variants.push_str(
+            "    /// List stored authentication profiles\n    #[command(name = \"profiles\")]\n    Profiles,\n",
+        );
+        auth_arms.push_str("        AuthCommands::Profiles => handle_auth_profiles(),\n");
 
         emit_trie_level(
             "AuthCommands",
@@ -210,7 +435,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
             &mut auth_variants,
             &mut auth_arms,
             &env_prefix,
-            &["Status"],
+            &["Status", "Login", "Logout", "Profiles"],
         );
 
         extra_enums.push_str(&format!(
@@ -231,11 +456,11 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         &mut root_variants,
         &mut root_match_arms,
         &env_prefix,
-        &["Schema", "Doctor", "Completions", "Auth"],
+        &["Schema", "Doctor", "Completions", "McpServe", "Auth"],
     );
 
     let auth_variant_decl = if has_auth {
-        "    /// Inspect authentication readiness\n    #[command(name = \"auth\")]\n    Auth {\n        #[command(subcommand)]\n        command: AuthCommands,\n    },\n"
+        "    /// Manage authentication profiles and inspect readiness\n    #[command(name = \"auth\")]\n    Auth {\n        #[command(subcommand)]\n        command: AuthCommands,\n    },\n"
     } else {
         ""
     };
@@ -247,6 +472,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
 
     let auth_check_body = render_auth_check_fn(&target.auth, &env_prefix);
     let auth_apply_body = render_auth_apply_fn(&target.auth, &env_prefix);
+    let primary_auth_env = primary_auth_env_var(&target.auth, &env_prefix);
     let completion_slice = completion_cmds
         .iter()
         .map(|s| rust_str_lit(s))
@@ -259,6 +485,9 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let base_url_lit = rust_str_lit(&target.base_url);
     let base_url_env_lit = rust_str_lit(&format!("{env_prefix}_BASE_URL"));
     let read_only_env_lit = rust_str_lit(&format!("{env_prefix}_READ_ONLY"));
+    let test_clock_env_lit = rust_str_lit(&format!("{env_prefix}_TEST_CLOCK"));
+    let test_rng_seed_env_lit = rust_str_lit(&format!("{env_prefix}_TEST_RNG_SEED"));
+    let primary_auth_env_lit = rust_str_lit(&primary_auth_env);
     let after_help_lit = rust_str_lit(&format!(
         "Run `{cli_name} schema` for machine-readable clispec v0.3 contract (offline, zero auth)."
     ));
@@ -268,13 +497,17 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
 
 use clap::{{Parser, Subcommand}};
 use serde_json::{{Value, json}};
-use std::io::IsTerminal;
+use std::io::{{IsTerminal, Read}};
 
 const CLI_NAME: &str = {cli_name_lit};
 const CLI_VERSION: &str = {version_lit};
 const DEFAULT_BASE_URL: &str = {base_url_lit};
 const BASE_URL_ENV: &str = {base_url_env_lit};
 const READ_ONLY_ENV: &str = {read_only_env_lit};
+const TEST_CLOCK_ENV: &str = {test_clock_env_lit};
+const TEST_RNG_SEED_ENV: &str = {test_rng_seed_env_lit};
+#[allow(dead_code)]
+const PRIMARY_AUTH_ENV: &str = {primary_auth_env_lit};
 const COMPLETION_COMMANDS: &[&str] = &[{completion_slice}];
 const EMBEDDED_CLISPEC: &str = {raw_spec_lit};
 
@@ -306,6 +539,10 @@ struct Cli {{
     #[arg(long = "read-only", global = true)]
     read_only: bool,
 
+    /// Maximum bytes for structured JSON output before spilling to a temp file
+    #[arg(long = "max-bytes", default_value_t = 65536, global = true)]
+    max_bytes: usize,
+
     #[command(subcommand)]
     command: Commands,
 }}
@@ -316,6 +553,7 @@ struct GlobalOpts {{
     quiet: bool,
     no_input: bool,
     read_only: bool,
+    max_bytes: usize,
 }}
 
 #[derive(Debug, Subcommand)]
@@ -334,6 +572,13 @@ enum Commands {{
     Completions {{
         /// Target shell (bash, zsh, fish, powershell, elvish)
         shell: String,
+    }},
+    /// Run embedded MCP JSON-RPC 2.0 server over stdio
+    #[command(name = "mcp-serve")]
+    McpServe {{
+        /// Optional comma-separated command families to expose
+        #[arg(long = "families")]
+        families: Option<String>,
     }},
 {auth_variant_decl}{root_variants}}}
 
@@ -368,6 +613,7 @@ fn main() {{
         quiet: cli.quiet,
         no_input: cli.no_input,
         read_only: cli.read_only || runtime::is_truthy_env(READ_ONLY_ENV),
+        max_bytes: cli.max_bytes,
     }};
     let global = &global_opts;
 
@@ -375,11 +621,12 @@ fn main() {{
         Commands::Schema {{ subpath }} => handle_schema(&subpath, global),
         Commands::Doctor => handle_doctor(global),
         Commands::Completions {{ shell }} => handle_completions(&shell),
+        Commands::McpServe {{ families }} => handle_mcp_serve(families.as_deref(), global),
 {auth_dispatch_arm}{root_match_arms}    }};
 
     match result {{
         Ok(runtime::CommandOutput::Data(val)) => {{
-            if let Err(err) = runtime::emit_value(&val, global.format) {{
+            if let Err(err) = runtime::emit_value(&val, global.format, global.max_bytes) {{
                 runtime::emit_error(&err, global.format);
                 std::process::exit(err.exit_code());
             }}
@@ -389,7 +636,7 @@ fn main() {{
                 runtime::ResolvedFormat::Text => runtime::ResolvedFormat::Json,
                 other => other,
             }};
-            if let Err(err) = runtime::emit_value(&val, effective) {{
+            if let Err(err) = runtime::emit_value(&val, effective, global.max_bytes) {{
                 runtime::emit_error(&err, global.format);
                 std::process::exit(err.exit_code());
             }}
@@ -403,6 +650,7 @@ fn main() {{
         Ok(runtime::CommandOutput::Stream(text)) => {{
             print!("{{text}}");
         }}
+        Ok(runtime::CommandOutput::Done) => {{}}
         Err(err) => {{
             let _ = global.quiet;
             runtime::emit_error(&err, global.format);
@@ -452,18 +700,108 @@ fn handle_doctor(global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime:
 }}
 
 #[allow(dead_code)]
-fn handle_auth_status() -> Result<runtime::CommandOutput, runtime::CliError> {{
-    let (auth_kind, authenticated) = check_auth_state();
+fn handle_auth_status(profile: Option<&str>) -> Result<runtime::CommandOutput, runtime::CliError> {{
+    let (auth_kind, env_ok) = check_auth_env_state();
+    let (active_profile, _) = runtime::auth_store_list(CLI_NAME);
+    let target_profile = profile
+        .map(str::to_string)
+        .unwrap_or_else(|| active_profile.clone());
+    let stored_ok = runtime::auth_store_get_token(CLI_NAME, Some(&target_profile)).is_some();
+    let authenticated = env_ok || stored_ok;
+    let source = if env_ok {{
+        "env"
+    }} else if stored_ok {{
+        "config"
+    }} else {{
+        "none"
+    }};
     Ok(runtime::CommandOutput::Data(json!({{
         "authenticated": authenticated,
-        "profile": "default",
+        "profile": target_profile,
         "auth_kind": auth_kind,
+        "source": source,
+    }})))
+}}
+
+#[allow(dead_code)]
+fn handle_auth_login(token_stdin: bool, profile: &str) -> Result<runtime::CommandOutput, runtime::CliError> {{
+    let (auth_kind, _) = check_auth_env_state();
+    let token = if token_stdin {{
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| {{
+            runtime::CliError::new(runtime::ErrorKind::Internal, format!("failed reading token from stdin: {{e}}"))
+        }})?;
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {{
+            return Err(runtime::CliError::new(
+                runtime::ErrorKind::Usage,
+                "no token received on stdin",
+            )
+            .with_hint(format!(
+                "Pipe token via stdin: printf '%s' \"$TOKEN\" | {{CLI_NAME}} auth login --token-stdin"
+            )));
+        }}
+        trimmed
+    }} else if !PRIMARY_AUTH_ENV.is_empty()
+        && let Ok(env_val) = std::env::var(PRIMARY_AUTH_ENV)
+        && !env_val.trim().is_empty()
+    {{
+        env_val.trim().to_string()
+    }} else {{
+        return Err(runtime::CliError::new(
+            runtime::ErrorKind::Usage,
+            "credentials must be supplied via --token-stdin or environment variable (never argv)",
+        )
+        .with_hint(format!(
+            "Run `printf '%s' \"$TOKEN\" | {{CLI_NAME}} auth login --token-stdin` or set {{PRIMARY_AUTH_ENV}}"
+        )));
+    }};
+
+    runtime::auth_store_save(CLI_NAME, profile, &token, auth_kind)?;
+    Ok(runtime::CommandOutput::Data(json!({{
+        "authenticated": true,
+        "profile": profile,
+        "auth_kind": auth_kind,
+        "stored": true,
+    }})))
+}}
+
+#[allow(dead_code)]
+fn handle_auth_logout(profile: &str) -> Result<runtime::CommandOutput, runtime::CliError> {{
+    runtime::auth_store_remove(CLI_NAME, profile)?;
+    Ok(runtime::CommandOutput::Data(json!({{
+        "logged_out": true,
+        "profile": profile,
+    }})))
+}}
+
+#[allow(dead_code)]
+fn handle_auth_profiles() -> Result<runtime::CommandOutput, runtime::CliError> {{
+    let (active_profile, profiles) = runtime::auth_store_list(CLI_NAME);
+    Ok(runtime::CommandOutput::Data(json!({{
+        "active_profile": active_profile,
+        "profiles": profiles,
     }})))
 }}
 
 fn handle_completions(shell: &str) -> Result<runtime::CommandOutput, runtime::CliError> {{
     let script = runtime::render_completions(CLI_NAME, COMPLETION_COMMANDS, shell)?;
     Ok(runtime::CommandOutput::Opaque(script.into_bytes()))
+}}
+
+fn handle_mcp_serve(
+    families: Option<&str>,
+    global: &GlobalOpts,
+) -> Result<runtime::CommandOutput, runtime::CliError> {{
+    runtime::run_mcp_server(
+        CLI_NAME,
+        CLI_VERSION,
+        EMBEDDED_CLISPEC,
+        families,
+        global.read_only,
+        global.max_bytes,
+    )?;
+    Ok(runtime::CommandOutput::Done)
 }}
 
 {auth_check_body}
@@ -479,9 +817,13 @@ const GENERATED_RUNTIME_RS: &str = r####"#[allow(dead_code)]
 mod runtime {
     use clap::ValueEnum;
     use serde_json::{Map, Value, json};
+    use std::fs::{self, OpenOptions};
     use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
     pub enum OutputFormat {
@@ -507,6 +849,7 @@ mod runtime {
         RawJson(Value),
         Opaque(Vec<u8>),
         Stream(String),
+        Done,
     }
 
     pub fn resolve_format(output: OutputFormat, json_flag: bool) -> ResolvedFormat {
@@ -708,13 +1051,33 @@ mod runtime {
         Ok(())
     }
 
-    pub fn emit_value(val: &Value, fmt: ResolvedFormat) -> Result<(), CliError> {
+    pub fn emit_value(val: &Value, fmt: ResolvedFormat, max_bytes: usize) -> Result<(), CliError> {
         match fmt {
             ResolvedFormat::Json => {
                 let s = serde_json::to_string_pretty(val).map_err(|e| {
                     CliError::new(ErrorKind::Internal, format!("json encode failed: {e}"))
                 })?;
-                println!("{s}");
+                if max_bytes > 0 && s.len() > max_bytes {
+                    let spill_path = std::env::temp_dir().join(format!(
+                        "{}-spill-{}-{:016x}.json",
+                        super::CLI_NAME,
+                        std::process::id(),
+                        next_deterministic_u64()
+                    ));
+                    write_atomic_secure(&spill_path, s.as_bytes())?;
+                    let summary = json!({
+                        "spilled": true,
+                        "path": spill_path.to_string_lossy(),
+                        "total_bytes": s.len(),
+                        "hint": "Narrow with --fields or --limit",
+                    });
+                    let compact = serde_json::to_string(&summary).map_err(|e| {
+                        CliError::new(ErrorKind::Internal, format!("json encode failed: {e}"))
+                    })?;
+                    println!("{compact}");
+                } else {
+                    println!("{s}");
+                }
             }
             ResolvedFormat::Ndjson => {
                 if let Some(arr) = val.as_array() {
@@ -1129,6 +1492,7 @@ mod runtime {
         req: &WireRequestSpec,
         non_idempotent_without_key: bool,
     ) -> Result<HttpResponse, CliError> {
+        check_rate_limit_cooldown(super::CLI_NAME)?;
         let (host_header, connect_addr, base_prefix) = parse_http_base_url(&req.base_url)?;
         let target = if base_prefix.is_empty() || base_prefix == "/" {
             req.path_and_query.clone()
@@ -1400,15 +1764,693 @@ mod runtime {
             kind,
             format!("HTTP {} from server: {}", resp.status, snippet.trim()),
         );
-        if resp.status == 429
-            && let Some((_, ra)) = resp
+        if resp.status == 429 {
+            let ra_opt = resp
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-        {
-            err = err.with_details(json!({"retry_after": ra}));
+                .map(|(_, v)| v.trim().to_string());
+            let retry_after_secs = ra_opt
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(60);
+            record_rate_limit_cooldown(super::CLI_NAME, retry_after_secs);
+            let mut details = Map::new();
+            if let Some(ra) = ra_opt {
+                details.insert("retry_after".to_string(), Value::String(ra));
+            }
+            details.insert(
+                "retry_after_secs".to_string(),
+                Value::Number(retry_after_secs.into()),
+            );
+            err = err.with_details(Value::Object(details));
         }
         Some(err)
+    }
+
+    static RNG_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub fn now_epoch_secs() -> u64 {
+        if let Ok(val) = std::env::var(super::TEST_CLOCK_ENV)
+            && let Ok(parsed) = val.trim().parse::<u64>()
+        {
+            return parsed;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn next_deterministic_u64() -> u64 {
+        let seq = RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seed = if let Ok(val) = std::env::var(super::TEST_RNG_SEED_ENV)
+            && let Ok(parsed) = val.trim().parse::<u64>()
+        {
+            parsed.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        } else {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            nanos ^ (u64::from(std::process::id()) << 32) ^ seq
+        };
+        splitmix64(seed)
+    }
+
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    pub fn deterministic_id(prefix: &str) -> String {
+        let ts = now_epoch_secs();
+        let rnd = next_deterministic_u64();
+        format!("{prefix}_{ts}_{rnd:016x}")
+    }
+
+    fn xdg_config_dir(cli_name: &str) -> PathBuf {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg.trim()).join(cli_name);
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home.trim()).join(".config").join(cli_name);
+        }
+        std::env::temp_dir().join(format!("{cli_name}-config"))
+    }
+
+    fn xdg_cache_dir(cli_name: &str) -> PathBuf {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg.trim()).join(cli_name);
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home.trim()).join(".cache").join(cli_name);
+        }
+        std::env::temp_dir().join(format!("{cli_name}-cache"))
+    }
+
+    fn set_file_mode_600(path: &Path) -> Result<(), CliError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                CliError::new(
+                    ErrorKind::Internal,
+                    format!("failed to chmod 600 '{}': {e}", path.display()),
+                )
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+        Ok(())
+    }
+
+    pub fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                CliError::new(
+                    ErrorKind::Internal,
+                    format!("failed to create directory '{}': {e}", parent.display()),
+                )
+            })?;
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "tmp".to_string());
+        let tmp_path = parent.join(format!(
+            ".{file_name}.tmp.{}.{:016x}",
+            std::process::id(),
+            next_deterministic_u64()
+        ));
+        {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    CliError::new(
+                        ErrorKind::Internal,
+                        format!("failed to create temp file '{}': {e}", tmp_path.display()),
+                    )
+                })?;
+            f.write_all(bytes).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                CliError::new(
+                    ErrorKind::Internal,
+                    format!("failed to write temp file '{}': {e}", tmp_path.display()),
+                )
+            })?;
+            let _ = f.sync_all();
+        }
+        set_file_mode_600(&tmp_path)?;
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            CliError::new(
+                ErrorKind::Internal,
+                format!("failed to atomically rename '{}': {e}", path.display()),
+            )
+        })?;
+        Ok(())
+    }
+
+    struct AuthLock {
+        path: PathBuf,
+    }
+
+    impl AuthLock {
+        fn acquire(dir: &Path) -> Result<Self, CliError> {
+            fs::create_dir_all(dir).map_err(|e| {
+                CliError::new(
+                    ErrorKind::Internal,
+                    format!("failed to create auth dir '{}': {e}", dir.display()),
+                )
+            })?;
+            let lock_path = dir.join(".auth.lock");
+            for attempt in 0..50u32 {
+                match OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&lock_path)
+                {
+                    Ok(mut f) => {
+                        let _ = writeln!(f, "{}", std::process::id());
+                        let _ = set_file_mode_600(&lock_path);
+                        return Ok(Self { path: lock_path });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if let Ok(meta) = fs::metadata(&lock_path)
+                            && let Ok(modified) = meta.modified()
+                            && modified.elapsed().is_ok_and(|d| d > Duration::from_secs(30))
+                        {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                        if attempt < 49 {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(CliError::new(
+                            ErrorKind::Internal,
+                            format!("failed acquiring auth lock '{}': {e}", lock_path.display()),
+                        ));
+                    }
+                }
+            }
+            Err(CliError::new(
+                ErrorKind::Conflict,
+                format!("timed out waiting for auth lock '{}'", lock_path.display()),
+            ))
+        }
+    }
+
+    impl Drop for AuthLock {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    fn read_auth_doc(path: &Path) -> Value {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({"active_profile": "default", "profiles": {}}))
+    }
+
+    pub fn auth_store_save(
+        cli_name: &str,
+        profile: &str,
+        token: &str,
+        auth_kind: &str,
+    ) -> Result<(), CliError> {
+        let dir = xdg_config_dir(cli_name);
+        let _lock = AuthLock::acquire(&dir)?;
+        let auth_path = dir.join("auth.json");
+        let mut doc = read_auth_doc(&auth_path);
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                "active_profile".to_string(),
+                Value::String(profile.to_string()),
+            );
+            let profiles = obj
+                .entry("profiles".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !profiles.is_object() {
+                *profiles = Value::Object(Map::new());
+            }
+            if let Some(pmap) = profiles.as_object_mut() {
+                pmap.insert(
+                    profile.to_string(),
+                    json!({
+                        "token": token,
+                        "auth_kind": auth_kind,
+                    }),
+                );
+            }
+        }
+        let encoded = serde_json::to_vec_pretty(&doc).map_err(|e| {
+            CliError::new(ErrorKind::Internal, format!("failed to encode auth store: {e}"))
+        })?;
+        write_atomic_secure(&auth_path, &encoded)
+    }
+
+    pub fn auth_store_remove(cli_name: &str, profile: &str) -> Result<(), CliError> {
+        let dir = xdg_config_dir(cli_name);
+        let _lock = AuthLock::acquire(&dir)?;
+        let auth_path = dir.join("auth.json");
+        if !auth_path.exists() {
+            return Ok(());
+        }
+        let mut doc = read_auth_doc(&auth_path);
+        if let Some(obj) = doc.as_object_mut() {
+            let mut next_active = "default".to_string();
+            if let Some(pmap) = obj.get_mut("profiles").and_then(Value::as_object_mut) {
+                pmap.remove(profile);
+                if let Some(first) = pmap.keys().next() {
+                    next_active = first.clone();
+                }
+            }
+            let current_active = obj
+                .get("active_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            if current_active == profile {
+                obj.insert("active_profile".to_string(), Value::String(next_active));
+            }
+        }
+        let encoded = serde_json::to_vec_pretty(&doc).map_err(|e| {
+            CliError::new(ErrorKind::Internal, format!("failed to encode auth store: {e}"))
+        })?;
+        write_atomic_secure(&auth_path, &encoded)
+    }
+
+    pub fn auth_store_list(cli_name: &str) -> (String, Vec<String>) {
+        let auth_path = xdg_config_dir(cli_name).join("auth.json");
+        let doc = read_auth_doc(&auth_path);
+        let active = doc
+            .get("active_profile")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
+        let mut profiles: Vec<String> = doc
+            .get("profiles")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        profiles.sort();
+        (active, profiles)
+    }
+
+    pub fn auth_store_get_token(cli_name: &str, profile: Option<&str>) -> Option<String> {
+        let auth_path = xdg_config_dir(cli_name).join("auth.json");
+        let doc = read_auth_doc(&auth_path);
+        let active = profile.unwrap_or_else(|| {
+            doc.get("active_profile")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+        });
+        doc.get("profiles")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(active))
+            .and_then(|p| p.get("token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    fn rate_limit_path(cli_name: &str) -> PathBuf {
+        xdg_cache_dir(cli_name).join("rate-limit.json")
+    }
+
+    pub fn check_rate_limit_cooldown(cli_name: &str) -> Result<(), CliError> {
+        let path = rate_limit_path(cli_name);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Ok(());
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(());
+        };
+        let Some(until) = val.get("cooldown_until").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        let now = now_epoch_secs();
+        if until > now {
+            let remaining = until - now;
+            return Err(CliError::new(
+                ErrorKind::RateLimit,
+                format!("Rate-limit cooldown active for '{cli_name}'; retry after {remaining}s"),
+            )
+            .with_hint("Wait for retry_after_secs before retrying")
+            .with_details(json!({
+                "retry_after_secs": remaining,
+                "cooldown_until": until,
+            })));
+        }
+        Ok(())
+    }
+
+    pub fn record_rate_limit_cooldown(cli_name: &str, retry_after_secs: u64) {
+        let now = now_epoch_secs();
+        let until = now.saturating_add(retry_after_secs);
+        let payload = json!({
+            "cooldown_until": until,
+            "retry_after_secs": retry_after_secs,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let path = rate_limit_path(cli_name);
+            let _ = write_atomic_secure(&path, &bytes);
+        }
+    }
+
+    pub fn run_mcp_server(
+        cli_name: &str,
+        cli_version: &str,
+        embedded_spec: &str,
+        families_csv: Option<&str>,
+        read_only: bool,
+        max_bytes: usize,
+    ) -> Result<(), CliError> {
+        let spec: Value = serde_json::from_str(embedded_spec).map_err(|e| {
+            CliError::new(ErrorKind::Internal, format!("invalid embedded schema: {e}"))
+        })?;
+        let allowed_families: Option<Vec<String>> = families_csv.map(|csv| {
+            csv.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout().lock();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).map_err(|e| {
+                CliError::new(ErrorKind::Internal, format!("mcp stdin read failed: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let req: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32700, "message": format!("Parse error: {e}")},
+                    });
+                    write_jsonrpc_line(&mut stdout, &resp)?;
+                    continue;
+                }
+            };
+
+            let id = req.get("id").cloned();
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            if id.is_none() {
+                // JSON-RPC notification (e.g. notifications/initialized): no response.
+                continue;
+            }
+            let id_val = id.unwrap_or(Value::Null);
+
+            let resp = match method {
+                "initialize" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": cli_name,
+                            "version": cli_version,
+                        }
+                    }
+                }),
+                "tools/list" => {
+                    let tools = build_mcp_tools(&spec, allowed_families.as_deref());
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": { "tools": tools }
+                    })
+                }
+                "tools/call" => {
+                    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                    handle_mcp_tools_call(
+                        &id_val,
+                        &params,
+                        &spec,
+                        allowed_families.as_deref(),
+                        read_only,
+                        max_bytes,
+                    )
+                }
+                other => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": {"code": -32601, "message": format!("Method not found: {other}")},
+                }),
+            };
+            write_jsonrpc_line(&mut stdout, &resp)?;
+        }
+        Ok(())
+    }
+
+    fn write_jsonrpc_line<W: Write>(out: &mut W, val: &Value) -> Result<(), CliError> {
+        let encoded = serde_json::to_string(val).map_err(|e| {
+            CliError::new(ErrorKind::Internal, format!("jsonrpc encode failed: {e}"))
+        })?;
+        writeln!(out, "{encoded}").map_err(|e| {
+            CliError::new(ErrorKind::Internal, format!("mcp stdout write failed: {e}"))
+        })?;
+        out.flush().map_err(|e| {
+            CliError::new(ErrorKind::Internal, format!("mcp stdout flush failed: {e}"))
+        })
+    }
+
+    fn mcp_tool_name(cmd_name: &str) -> String {
+        cmd_name.replace(' ', "_")
+    }
+
+    fn command_allowed_by_families(cmd_name: &str, families: Option<&[String]>) -> bool {
+        if cmd_name == "mcp-serve" {
+            return false;
+        }
+        let Some(fams) = families else {
+            return true;
+        };
+        if fams.is_empty() {
+            return true;
+        }
+        let first = cmd_name.split_whitespace().next().unwrap_or("");
+        fams.iter().any(|f| f == first || f == cmd_name)
+    }
+
+    fn build_mcp_tools(spec: &Value, families: Option<&[String]>) -> Vec<Value> {
+        let Some(cmds) = spec.get("commands").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut tools = Vec::new();
+        for cmd in cmds {
+            let Some(name) = cmd.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if !command_allowed_by_families(name, families) {
+                continue;
+            }
+            let desc = cmd
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(name);
+            let mut props = Map::new();
+            let mut req_fields = Vec::new();
+            if let Some(args) = cmd.get("args").and_then(Value::as_array) {
+                for arg in args {
+                    let Some(raw_name) = arg.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let key = raw_name.trim_start_matches('-').to_string();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let arg_type = arg
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("string");
+                    let json_type = match arg_type {
+                        "integer" => "integer",
+                        "number" => "number",
+                        "boolean" => "boolean",
+                        "string[]" => "array",
+                        _ => "string",
+                    };
+                    let mut prop = Map::new();
+                    prop.insert("type".to_string(), Value::String(json_type.to_string()));
+                    if let Some(d) = arg.get("description").and_then(Value::as_str) {
+                        prop.insert("description".to_string(), Value::String(d.to_string()));
+                    }
+                    props.insert(key.clone(), Value::Object(prop));
+                    if arg.get("required").and_then(Value::as_bool).unwrap_or(false) {
+                        req_fields.push(Value::String(key));
+                    }
+                }
+            }
+            let mut schema = Map::new();
+            schema.insert("type".to_string(), Value::String("object".to_string()));
+            schema.insert("properties".to_string(), Value::Object(props));
+            if !req_fields.is_empty() {
+                schema.insert("required".to_string(), Value::Array(req_fields));
+            }
+            tools.push(json!({
+                "name": mcp_tool_name(name),
+                "description": desc,
+                "inputSchema": Value::Object(schema),
+            }));
+        }
+        tools
+    }
+
+    fn handle_mcp_tools_call(
+        id_val: &Value,
+        params: &Value,
+        spec: &Value,
+        families: Option<&[String]>,
+        read_only: bool,
+        max_bytes: usize,
+    ) -> Value {
+        let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {"code": -32602, "message": "Missing params.name"},
+            });
+        };
+        let Some(cmds) = spec.get("commands").and_then(Value::as_array) else {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {"code": -32603, "message": "Embedded schema missing commands"},
+            });
+        };
+        let matched = cmds.iter().find(|c| {
+            c.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| {
+                    command_allowed_by_families(n, families)
+                        && (n == tool_name || mcp_tool_name(n) == tool_name)
+                })
+        });
+        let Some(cmd) = matched else {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {"code": -32602, "message": format!("Unknown or disallowed tool '{tool_name}'")},
+            });
+        };
+        let cmd_name = cmd.get("name").and_then(Value::as_str).unwrap_or("");
+        let mut argv: Vec<String> = cmd_name.split_whitespace().map(str::to_string).collect();
+        argv.push("-o".to_string());
+        argv.push("json".to_string());
+        argv.push("--no-input".to_string());
+        if read_only {
+            argv.push("--read-only".to_string());
+        }
+        if max_bytes != 65536 {
+            argv.push("--max-bytes".to_string());
+            argv.push(max_bytes.to_string());
+        }
+
+        let arguments = params.get("arguments").and_then(Value::as_object);
+        if let (Some(args_meta), Some(arg_map)) = (cmd.get("args").and_then(Value::as_array), arguments) {
+            for meta in args_meta {
+                let Some(raw_name) = meta.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let key = raw_name.trim_start_matches('-');
+                let Some(val) = arg_map.get(key).or_else(|| arg_map.get(raw_name)) else {
+                    continue;
+                };
+                if raw_name.starts_with('-') {
+                    let arg_type = meta.get("type").and_then(Value::as_str).unwrap_or("string");
+                    if arg_type == "boolean" {
+                        if val.as_bool().unwrap_or(false) {
+                            argv.push(raw_name.to_string());
+                        }
+                    } else if !val.is_null() {
+                        argv.push(raw_name.to_string());
+                        argv.push(scalar_text(val));
+                    }
+                } else if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        argv.push(scalar_text(item));
+                    }
+                } else if !val.is_null() {
+                    argv.push(scalar_text(val));
+                }
+            }
+        }
+
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": {"code": -32603, "message": format!("failed resolving current_exe: {e}")},
+                });
+            }
+        };
+
+        match Command::new(exe).args(&argv).output() {
+            Ok(out) => {
+                let is_error = !out.status.success();
+                let text = if is_error {
+                    let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if err_txt.is_empty() {
+                        String::from_utf8_lossy(&out.stdout).trim().to_string()
+                    } else {
+                        err_txt
+                    }
+                } else {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": is_error,
+                    }
+                })
+            }
+            Err(e) => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {"code": -32603, "message": format!("failed executing tool '{tool_name}': {e}")},
+            }),
+        }
     }
 
     pub fn render_completions(cli_name: &str, cmds: &[&str], shell: &str) -> Result<String, CliError> {
@@ -1910,19 +2952,30 @@ fn emit_endpoint_struct_and_handler(
         }
     }
 
-    // Wire --idempotency-key header
+    // Wire --idempotency-key header (auto-generating deterministic key when idempotency_header is configured)
     let idem_header_name = ep
         .idempotency_header
         .as_deref()
         .unwrap_or("Idempotency-Key");
     let idem_header_lit = rust_str_lit(idem_header_name);
     if let Some(f) = &idem_field {
-        body.push_str(&format!(
-            "    let has_idem_key = args.{f}.is_some();\n    if let Some(ref key) = args.{f} {{\n        headers.push(({idem_header_lit}.to_string(), key.clone()));\n    }}\n"
-        ));
+        if ep.idempotency_header.is_some() {
+            body.push_str(&format!(
+                "    let has_idem_key = args.{f}.is_some();\n    if let Some(ref key) = args.{f} {{\n        headers.push(({idem_header_lit}.to_string(), key.clone()));\n    }} else {{\n        headers.push(({idem_header_lit}.to_string(), runtime::deterministic_id(\"idem\")));\n    }}\n"
+            ));
+        } else {
+            body.push_str(&format!(
+                "    let has_idem_key = args.{f}.is_some();\n    if let Some(ref key) = args.{f} {{\n        headers.push(({idem_header_lit}.to_string(), key.clone()));\n    }}\n"
+            ));
+        }
     } else {
         body.push_str("    let has_idem_key = false;\n");
     }
+
+    // Attach deterministic X-Request-Id header when not already provided
+    body.push_str(
+        "    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"x-request-id\")) {\n        headers.push((\"X-Request-Id\".to_string(), runtime::deterministic_id(\"req\")));\n    }\n",
+    );
 
     body.push_str(
         "    if !cookies.is_empty() {\n        headers.push((\"Cookie\".to_string(), cookies.join(\"; \")));\n    }\n",
@@ -1999,44 +3052,63 @@ fn emit_endpoint_struct_and_handler(
     handler_fns.push_str(&body);
 }
 
-fn render_auth_check_fn(auth: &AuthFlow, env_prefix: &str) -> String {
+fn primary_auth_env_var(auth: &AuthFlow, env_prefix: &str) -> String {
     match auth {
+        AuthFlow::None => String::new(),
+        AuthFlow::BearerToken { env_var, .. } | AuthFlow::ApiKey { env_var, .. } => env_var.clone(),
+        AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => {
+            format!("{env_prefix}_TOKEN")
+        }
+        AuthFlow::BrowserSession { .. } => format!("{env_prefix}_COOKIE"),
+        AuthFlow::MutualTls { cert_env_var, .. } => cert_env_var.clone(),
+        AuthFlow::HmacSigning { .. } => format!("{env_prefix}_API_SECRET"),
+    }
+}
+
+fn render_auth_check_fn(auth: &AuthFlow, env_prefix: &str) -> String {
+    let env_fn = match auth {
         AuthFlow::None => {
-            "fn check_auth_state() -> (&'static str, bool) {\n    (\"none\", true)\n}\n".to_string()
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {\n    (\"none\", true)\n}\n".to_string()
         }
         AuthFlow::BearerToken { env_var, .. } => format!(
-            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"bearer_token\", ok)\n}}\n",
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"bearer_token\", ok)\n}}\n",
             rust_str_lit(env_var)
         ),
         AuthFlow::ApiKey { env_var, .. } => format!(
-            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"api_key\", ok)\n}}\n",
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"api_key\", ok)\n}}\n",
             rust_str_lit(env_var)
         ),
         AuthFlow::OAuth2Pkce { .. } => format!(
-            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"oauth2_pkce\", ok)\n}}\n",
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"oauth2_pkce\", ok)\n}}\n",
             rust_str_lit(&format!("{env_prefix}_TOKEN"))
         ),
         AuthFlow::OAuth2DeviceCode { .. } => format!(
-            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"oauth2_device_code\", ok)\n}}\n",
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"oauth2_device_code\", ok)\n}}\n",
             rust_str_lit(&format!("{env_prefix}_TOKEN"))
         ),
         AuthFlow::BrowserSession { .. } => format!(
-            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"browser_session\", ok)\n}}\n",
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"browser_session\", ok)\n}}\n",
             rust_str_lit(&format!("{env_prefix}_COOKIE"))
         ),
         AuthFlow::MutualTls {
             cert_env_var,
             key_env_var,
         } => format!(
-            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())\n        && std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"mutual_tls\", ok)\n}}\n",
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())\n        && std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"mutual_tls\", ok)\n}}\n",
             rust_str_lit(cert_env_var),
             rust_str_lit(key_env_var)
         ),
         AuthFlow::HmacSigning { .. } => format!(
-            "fn check_auth_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"hmac_signing\", ok)\n}}\n",
+            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"hmac_signing\", ok)\n}}\n",
             rust_str_lit(&format!("{env_prefix}_API_SECRET"))
         ),
-    }
+    };
+    let combined = if matches!(auth, AuthFlow::None) {
+        "fn check_auth_state() -> (&'static str, bool) {\n    (\"none\", true)\n}\n"
+    } else {
+        "fn check_auth_state() -> (&'static str, bool) {\n    let (kind, env_ok) = check_auth_env_state();\n    let stored_ok = runtime::auth_store_get_token(CLI_NAME, None).is_some();\n    (kind, env_ok || stored_ok)\n}\n"
+    };
+    format!("{env_fn}{combined}")
 }
 
 fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
@@ -2044,11 +3116,11 @@ fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
     let body = match auth {
         AuthFlow::None | AuthFlow::MutualTls { .. } | AuthFlow::HmacSigning { .. } => String::new(),
         AuthFlow::BearerToken { env_var, .. } => format!(
-            "    if let Ok(tok) = std::env::var({}) && !tok.trim().is_empty() {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{}}\", tok.trim())));\n    }}\n",
+            "    let tok = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(tok) = tok {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{tok}}\")));\n    }}\n",
             rust_str_lit(env_var)
         ),
         AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => format!(
-            "    if let Ok(tok) = std::env::var({}) && !tok.trim().is_empty() {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{}}\", tok.trim())));\n    }}\n",
+            "    let tok = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(tok) = tok {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{tok}}\")));\n    }}\n",
             rust_str_lit(&format!("{env_prefix}_TOKEN"))
         ),
         AuthFlow::ApiKey {
@@ -2058,15 +3130,18 @@ fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
         } => {
             let env_lit = rust_str_lit(env_var);
             let name_lit = rust_str_lit(name);
+            let fetch = format!(
+                "    let key = std::env::var({env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n"
+            );
             match placement {
                 ParamLocation::Header => format!(
-                    "    if let Ok(key) = std::env::var({env_lit}) && !key.trim().is_empty() {{\n        headers.push(({name_lit}.to_string(), key.trim().to_string()));\n    }}\n"
+                    "{fetch}    if let Some(key) = key {{\n        headers.push(({name_lit}.to_string(), key));\n    }}\n"
                 ),
                 ParamLocation::Query => format!(
-                    "    if let Ok(key) = std::env::var({env_lit}) && !key.trim().is_empty() {{\n        query.push(({name_lit}.to_string(), key.trim().to_string()));\n    }}\n"
+                    "{fetch}    if let Some(key) = key {{\n        query.push(({name_lit}.to_string(), key));\n    }}\n"
                 ),
                 ParamLocation::Cookie => format!(
-                    "    if let Ok(key) = std::env::var({env_lit}) && !key.trim().is_empty() {{\n        cookies.push(format!(\"{{}}={{}}\", {name_lit}, key.trim()));\n    }}\n"
+                    "{fetch}    if let Some(key) = key {{\n        cookies.push(format!(\"{{}}={{}}\", {name_lit}, key));\n    }}\n"
                 ),
                 ParamLocation::Path | ParamLocation::Body => String::new(),
             }
@@ -2074,7 +3149,7 @@ fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
         AuthFlow::BrowserSession { csrf_header, .. } => {
             let cookie_env = rust_str_lit(&format!("{env_prefix}_COOKIE"));
             let mut s = format!(
-                "    if let Ok(cookie) = std::env::var({cookie_env}) && !cookie.trim().is_empty() {{\n        cookies.push(cookie.trim().to_string());\n    }}\n"
+                "    let cookie = std::env::var({cookie_env}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(cookie) = cookie {{\n        cookies.push(cookie);\n    }}\n"
             );
             if let Some(csrf) = csrf_header {
                 let csrf_env = rust_str_lit(&format!("{env_prefix}_CSRF_TOKEN"));

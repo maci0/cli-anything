@@ -5,10 +5,12 @@
 //! and `cli-anything-evidence` context-budget protection.
 
 use cli_anything_engine::{
-    all_tools, diff_cassette_files, doctor_report, find_tool, generate_for_workspace,
-    inspect_target, lint_skill_file, replay_workspace_cassettes, run_full_selftest,
-    run_workspace_gate, score_clispec_file, synthesize_workspace, tools_for_families,
-    workspace_obligations,
+    add_workspace_rule, all_tools, diff_cassette_files, doctor_report, find_tool,
+    generate_for_workspace, generate_workspace_dist, inspect_target, lint_skill_file,
+    list_workspace_plugins, list_workspace_rules, refine_workspace, replay_workspace_cassettes,
+    run_full_selftest, run_workspace_drift, run_workspace_gate, run_workspace_shadow,
+    run_workspace_skill_eval, score_binary, score_clispec_file, setup_agent_skill,
+    synthesize_workspace, tools_for_families, workspace_obligations,
 };
 use cli_anything_evidence::{
     BudgetedResult, Confidence, DEFAULT_RESULT_BUDGET_BYTES, DeliveryDetail, ErrorKind,
@@ -293,6 +295,79 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
                 strict_header_order,
             )?)
         }
+        "drift" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            let candidate = optional_str(args, &["candidate_cassette", "candidate"]).map(Path::new);
+            serialize_result(run_workspace_drift(Path::new(ws_dir), candidate)?)
+        }
+        "shadow" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            let primary_url = required_str(args, &["primary_url", "primary"])?;
+            let candidate_url = required_str(args, &["candidate_url", "candidate"])?;
+            serialize_result(run_workspace_shadow(
+                Path::new(ws_dir),
+                primary_url,
+                candidate_url,
+            )?)
+        }
+        "dist" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            serialize_result(generate_workspace_dist(Path::new(ws_dir))?)
+        }
+        "score_binary" => {
+            let binary_path = required_str(args, &["binary_path", "binary", "path"])?;
+            serialize_result(score_binary(Path::new(binary_path))?)
+        }
+        "skill_eval" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            serialize_result(run_workspace_skill_eval(Path::new(ws_dir))?)
+        }
+        "refine" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace"])?;
+            let new_input = required_str(args, &["new_input", "input", "path"])?;
+            let policy = parse_policy(args.get("policy").and_then(Value::as_str))?;
+            serialize_result(refine_workspace(
+                Path::new(ws_dir),
+                Path::new(new_input),
+                policy,
+            )?)
+        }
+        "rules" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            if let Some(text) = optional_str(args, &["add", "text", "rule"]) {
+                serialize_result(add_workspace_rule(Path::new(ws_dir), text)?)
+            } else {
+                serialize_result(list_workspace_rules(Path::new(ws_dir))?)
+            }
+        }
+        "setup" => {
+            let skill_dir = required_str(args, &["skill_dir", "skill", "path"])?;
+            let dest_root = required_str(args, &["dest_root", "dest"])?;
+            let clients: Vec<String> = args
+                .get("clients")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dry_run = args
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            serialize_result(setup_agent_skill(
+                Path::new(skill_dir),
+                Path::new(dest_root),
+                &clients,
+                dry_run,
+            )?)
+        }
+        "plugins" => {
+            let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
+            serialize_result(list_workspace_plugins(Path::new(ws_dir))?)
+        }
         _ => Err(ToolError::new(
             ErrorKind::Usage,
             format!("unsupported tool '{name}'"),
@@ -445,18 +520,27 @@ fn tool_input_schema(id: &str) -> Value {
                 "policy": { "type": "string", "enum": ["clean-room", "authorized-deep"], "default": "clean-room" }
             }
         }),
-        "generate" | "gate" | "obligations" | "replay" => json!({
-            "type": "object",
-            "required": ["ws_dir"],
-            "properties": {
-                "ws_dir": { "type": "string", "description": "Path to .cli-anything workspace directory" }
-            }
-        }),
+        "generate" | "gate" | "obligations" | "replay" | "dist" | "skill_eval" | "plugins" => {
+            json!({
+                "type": "object",
+                "required": ["ws_dir"],
+                "properties": {
+                    "ws_dir": { "type": "string", "description": "Path to .cli-anything workspace directory" }
+                }
+            })
+        }
         "score" => json!({
             "type": "object",
             "required": ["path"],
             "properties": {
                 "path": { "type": "string", "description": "Path to clispec v0.3 JSON file" }
+            }
+        }),
+        "score_binary" => json!({
+            "type": "object",
+            "required": ["binary_path"],
+            "properties": {
+                "binary_path": { "type": "string", "description": "Path to compiled CLI binary to probe" }
             }
         }),
         "skill_lint" => json!({
@@ -477,6 +561,54 @@ fn tool_input_schema(id: &str) -> Value {
                 "actual": { "type": "string", "description": "Actual .cassette.jsonl path" },
                 "normalize_key_order": { "type": "boolean", "default": false },
                 "strict_header_order": { "type": "boolean", "default": true }
+            }
+        }),
+        "drift" => json!({
+            "type": "object",
+            "required": ["ws_dir"],
+            "properties": {
+                "ws_dir": { "type": "string", "description": "Path to .cli-anything workspace directory" },
+                "candidate_cassette": { "type": "string", "description": "Optional candidate .cassette.jsonl path" }
+            }
+        }),
+        "shadow" => json!({
+            "type": "object",
+            "required": ["ws_dir", "primary_url", "candidate_url"],
+            "properties": {
+                "ws_dir": { "type": "string", "description": "Path to .cli-anything workspace directory" },
+                "primary_url": { "type": "string", "description": "Primary server base URL" },
+                "candidate_url": { "type": "string", "description": "Candidate server base URL" }
+            }
+        }),
+        "refine" => json!({
+            "type": "object",
+            "required": ["ws_dir", "new_input"],
+            "properties": {
+                "ws_dir": { "type": "string", "description": "Path to existing .cli-anything workspace directory" },
+                "new_input": { "type": "string", "description": "Path to HAR, OpenAPI JSON, GraphQL SDL, D-Bus XML, or SDEF XML input" },
+                "policy": { "type": "string", "enum": ["clean-room", "authorized-deep"], "default": "clean-room" }
+            }
+        }),
+        "rules" => json!({
+            "type": "object",
+            "required": ["ws_dir"],
+            "properties": {
+                "ws_dir": { "type": "string", "description": "Path to .cli-anything workspace directory" },
+                "add": { "type": "string", "description": "Optional rule text to append to rules.jsonl" }
+            }
+        }),
+        "setup" => json!({
+            "type": "object",
+            "required": ["skill_dir", "dest_root"],
+            "properties": {
+                "skill_dir": { "type": "string", "description": "Directory containing SKILL.md" },
+                "dest_root": { "type": "string", "description": "Destination root directory for client skill installation" },
+                "clients": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Target clients (claude-code, codex, gemini, opencode, cursor, npx-skills)"
+                },
+                "dry_run": { "type": "boolean", "default": false }
             }
         }),
         _ => json!({
@@ -567,7 +699,7 @@ mod tests {
         let scoped_resp: Value =
             serde_json::from_str(&handle_jsonrpc_line(list_req, Some(&scope)).unwrap()).unwrap();
         let scoped_arr = scoped_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(scoped_arr.len(), 4);
+        assert_eq!(scoped_arr.len(), 6);
         assert!(
             scoped_arr
                 .iter()
@@ -830,6 +962,123 @@ mod tests {
         assert_eq!(
             sum_resp["result"]["structuredContent"]["delivery"],
             "summarized"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_r4_r6_tools_dispatch_cleanly() {
+        let dir = temp_dir("r4r6_mcp");
+        let ws = dir.join("ws");
+        synthesize_workspace(&sample_har_path(), "acme-todo", &ws, PolicyMode::CleanRoom).unwrap();
+        let artifacts = generate_for_workspace(&ws).unwrap();
+
+        // 1. rules (add + list)
+        let add_rule_req = json!({
+            "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+            "params": {
+                "name": "rules",
+                "arguments": { "ws_dir": ws.to_string_lossy(), "add": "Keep X-Client-Version" }
+            }
+        });
+        let add_rule_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&add_rule_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(add_rule_resp["result"]["isError"], false);
+
+        let list_rules_req = json!({
+            "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+            "params": { "name": "rules", "arguments": { "ws_dir": ws.to_string_lossy() } }
+        });
+        let list_rules_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&list_rules_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(list_rules_resp["result"]["isError"], false);
+        assert_eq!(
+            list_rules_resp["result"]["structuredContent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. drift
+        let drift_req = json!({
+            "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+            "params": { "name": "drift", "arguments": { "ws_dir": ws.to_string_lossy() } }
+        });
+        let drift_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&drift_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(drift_resp["result"]["isError"], false);
+        assert_eq!(drift_resp["result"]["structuredContent"]["has_drift"], false);
+
+        // 3. skill_eval
+        let eval_req = json!({
+            "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+            "params": { "name": "skill_eval", "arguments": { "ws_dir": ws.to_string_lossy() } }
+        });
+        let eval_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&eval_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(eval_resp["result"]["isError"], false);
+        assert_eq!(eval_resp["result"]["structuredContent"]["passed"], true);
+
+        // 4. dist
+        let dist_req = json!({
+            "jsonrpc": "2.0", "id": 34, "method": "tools/call",
+            "params": { "name": "dist", "arguments": { "ws_dir": ws.to_string_lossy() } }
+        });
+        let dist_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&dist_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(dist_resp["result"]["isError"], false);
+        assert_eq!(
+            dist_resp["result"]["structuredContent"]["files_written"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+
+        // 5. plugins
+        let plugins_req = json!({
+            "jsonrpc": "2.0", "id": 35, "method": "tools/call",
+            "params": { "name": "plugins", "arguments": { "ws_dir": ws.to_string_lossy() } }
+        });
+        let plugins_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&plugins_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(plugins_resp["result"]["isError"], false);
+        assert_eq!(
+            plugins_resp["result"]["structuredContent"]["api_version"],
+            "cli-anything:plugin@0.1.0"
+        );
+
+        // 6. setup (dry_run)
+        let setup_req = json!({
+            "jsonrpc": "2.0", "id": 36, "method": "tools/call",
+            "params": {
+                "name": "setup",
+                "arguments": {
+                    "skill_dir": artifacts.skill_path.parent().unwrap().to_string_lossy(),
+                    "dest_root": dir.join("dest").to_string_lossy(),
+                    "clients": ["claude-code", "cursor"],
+                    "dry_run": true
+                }
+            }
+        });
+        let setup_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&setup_req.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(setup_resp["result"]["isError"], false);
+        assert_eq!(
+            setup_resp["result"]["structuredContent"]["actions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
         );
 
         let _ = fs::remove_dir_all(&dir);

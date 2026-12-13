@@ -76,10 +76,13 @@ const LAYER_TABLE: &[LayerSpec] = &[
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 
 /// Explicit synthetic test fixtures that intentionally embed dummy tokens to test
-/// secret scrubbing and mutation selftests.
+/// secret scrubbing, SigV4 test vectors, and mutation selftests.
 const SECRET_SCAN_ALLOWLIST: &[&str] = &[
     "fixtures/sample-todo.har",
+    "crates/cli-anything-wire/src/pcap.rs",
+    "crates/cli-anything-wire/src/proxy.rs",
     "crates/cli-anything-wire/src/selftest.rs",
+    "crates/cli-anything-wire/src/signing.rs",
 ];
 
 fn main() -> ExitCode {
@@ -99,6 +102,7 @@ fn main() -> ExitCode {
         "layers" => run_layers(&root),
         "secrets" => run_secrets(&root),
         "schemas" => run_schemas(&root),
+        "sbom" => run_sbom(&root),
         "ci" => run_ci(&root),
         other => {
             eprintln!("xtask: unknown command '{other}'");
@@ -126,7 +130,8 @@ fn print_usage() {
     println!("    layers    Enforce strict downward crate layering (L0a < L0b < L1a < L1b < L2 < L3 < L4 < L5)");
     println!("    secrets   Scan workspace files for unredacted JWTs, API keys, and PEM private keys");
     println!("    schemas   Validate cli-anything's own clispec v0.3 schema and SKILL.md");
-    println!("    ci        Run layers -> secrets -> clippy -> test -> schemas -> selftest");
+    println!("    sbom      Emit zero-dependency CycloneDX 1.5 SBOM to target/sbom.cdx.json");
+    println!("    ci        Run layers -> secrets -> clippy -> test -> schemas -> selftest -> score --binary");
 }
 
 fn repo_root() -> PathBuf {
@@ -635,6 +640,198 @@ fn run_schemas(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn run_sbom(root: &Path) -> Result<(), String> {
+    println!("==> [xtask sbom] Generating CycloneDX 1.5 SBOM (zero external deps)");
+    let lock_path = root.join("Cargo.lock");
+    let packages = if lock_path.is_file() {
+        let content = fs::read_to_string(&lock_path)
+            .map_err(|e| format!("failed to read '{}': {e}", lock_path.display()))?;
+        parse_cargo_lock_packages(&content)
+    } else {
+        collect_workspace_manifest_packages(root)?
+    };
+
+    let sbom = render_cyclonedx_1_5_sbom("cli-anything", env!("CARGO_PKG_VERSION"), &packages);
+    let target_dir = target_dir_path(root);
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("failed to create '{}': {e}", target_dir.display()))?;
+    let out_path = target_dir.join("sbom.cdx.json");
+    fs::write(&out_path, sbom.as_bytes())
+        .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+
+    println!(
+        "sbom: OK ({} components written to {})",
+        packages.len(),
+        rel_display(root, &out_path)
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SbomPackage {
+    name: String,
+    version: String,
+    checksum: Option<String>,
+}
+
+fn parse_cargo_lock_packages(content: &str) -> Vec<SbomPackage> {
+    let mut packages = Vec::new();
+    let mut in_pkg = false;
+    let mut name = String::new();
+    let mut version = String::new();
+    let mut checksum: Option<String> = None;
+
+    let flush = |packages: &mut Vec<SbomPackage>,
+                 name: &mut String,
+                 version: &mut String,
+                 checksum: &mut Option<String>| {
+        if !name.is_empty() && !version.is_empty() {
+            packages.push(SbomPackage {
+                name: std::mem::take(name),
+                version: std::mem::take(version),
+                checksum: checksum.take(),
+            });
+        } else {
+            name.clear();
+            version.clear();
+            *checksum = None;
+        }
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            if in_pkg {
+                flush(&mut packages, &mut name, &mut version, &mut checksum);
+            }
+            in_pkg = true;
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if line.starts_with('[') {
+            flush(&mut packages, &mut name, &mut version, &mut checksum);
+            in_pkg = false;
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "name" => name = unquote_toml_string(v),
+                "version" => version = unquote_toml_string(v),
+                "checksum" => {
+                    let s = unquote_toml_string(v);
+                    if !s.is_empty() {
+                        checksum = Some(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if in_pkg {
+        flush(&mut packages, &mut name, &mut version, &mut checksum);
+    }
+
+    packages.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
+    packages.dedup();
+    packages
+}
+
+fn collect_workspace_manifest_packages(root: &Path) -> Result<Vec<SbomPackage>, String> {
+    let mut packages = Vec::new();
+    for dir_name in ["crates", "apps"] {
+        let dir = root.join(dir_name);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read '{}': {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("failed to inspect dir entry: {e}"))?;
+            let manifest = entry.path().join("Cargo.toml");
+            if manifest.is_file() {
+                let content = fs::read_to_string(&manifest)
+                    .map_err(|e| format!("failed to read '{}': {e}", manifest.display()))?;
+                let parsed = parse_manifest(&content, &manifest)?;
+                packages.push(SbomPackage {
+                    name: parsed.name,
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    checksum: None,
+                });
+            }
+        }
+    }
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(packages)
+}
+
+fn render_cyclonedx_1_5_sbom(root_name: &str, root_version: &str, packages: &[SbomPackage]) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"bomFormat\": \"CycloneDX\",\n");
+    out.push_str("  \"specVersion\": \"1.5\",\n");
+    out.push_str("  \"version\": 1,\n");
+    out.push_str("  \"metadata\": {\n");
+    out.push_str("    \"component\": {\n");
+    out.push_str("      \"type\": \"application\",\n");
+    out.push_str(&format!("      \"name\": {},\n", json_escape(root_name)));
+    out.push_str(&format!("      \"version\": {},\n", json_escape(root_version)));
+    out.push_str(&format!(
+        "      \"purl\": {}\n",
+        json_escape(&format!("pkg:cargo/{root_name}@{root_version}"))
+    ));
+    out.push_str("    }\n");
+    out.push_str("  },\n");
+    out.push_str("  \"components\": [\n");
+    for (idx, pkg) in packages.iter().enumerate() {
+        let comma = if idx + 1 == packages.len() { "" } else { "," };
+        out.push_str("    {\n");
+        out.push_str("      \"type\": \"library\",\n");
+        out.push_str(&format!("      \"name\": {},\n", json_escape(&pkg.name)));
+        out.push_str(&format!("      \"version\": {},\n", json_escape(&pkg.version)));
+        if let Some(sha) = &pkg.checksum {
+            out.push_str(&format!(
+                "      \"purl\": {},\n",
+                json_escape(&format!("pkg:cargo/{}@{}", pkg.name, pkg.version))
+            ));
+            out.push_str("      \"hashes\": [\n");
+            out.push_str(&format!(
+                "        {{\"alg\": \"SHA-256\", \"content\": {}}}\n",
+                json_escape(sha)
+            ));
+            out.push_str("      ]\n");
+        } else {
+            out.push_str(&format!(
+                "      \"purl\": {}\n",
+                json_escape(&format!("pkg:cargo/{}@{}", pkg.name, pkg.version))
+            ));
+        }
+        out.push_str(&format!("    }}{comma}\n"));
+    }
+    out.push_str("  ]\n");
+    out.push_str("}\n");
+    out
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn run_ci(root: &Path) -> Result<(), String> {
     println!("==> [xtask ci] Running full workspace verification pipeline");
     run_layers(root)?;
@@ -661,9 +858,18 @@ fn run_ci(root: &Path) -> Result<(), String> {
 
     run_schemas(root)?;
 
-    println!("==> [xtask ci] Running cli-anything selftest");
     let bin = cli_binary_path(root);
+    println!("==> [xtask ci] Running cli-anything selftest");
     run_command_checked(&bin, &["selftest"], root, "cli-anything selftest")?;
+
+    println!("==> [xtask ci] Running cli-anything score --binary");
+    let bin_str = bin.to_string_lossy().into_owned();
+    run_command_checked(
+        &bin,
+        &["score", "--binary", &bin_str, "--strict"],
+        root,
+        "cli-anything score --binary",
+    )?;
 
     println!("ci: ALL CHECKS PASSED");
     Ok(())
@@ -675,10 +881,14 @@ fn cargo_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cargo"))
 }
 
-fn cli_binary_path(root: &Path) -> PathBuf {
-    let target_dir = env::var_os("CARGO_TARGET_DIR")
+fn target_dir_path(root: &Path) -> PathBuf {
+    env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target"));
+        .unwrap_or_else(|| root.join("target"))
+}
+
+fn cli_binary_path(root: &Path) -> PathBuf {
+    let target_dir = target_dir_path(root);
     let exe_name = if cfg!(windows) {
         "cli-anything.exe"
     } else {
@@ -790,5 +1000,30 @@ cli-anything = { path = "../../apps/cli-anything" }
         let regex_line = r#"("private_key_pem", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),"#;
         assert!(scan_line_for_secrets(regex_line).is_empty());
         assert!(scan_line_for_secrets("Authorization: Bearer <REDACTED:BEARER:1>").is_empty());
+    }
+
+    #[test]
+    fn cyclonedx_sbom_parser_and_renderer_emit_valid_structure() {
+        let lock = r#"
+[[package]]
+name = "serde"
+version = "1.0.200"
+checksum = "abc123"
+
+[[package]]
+name = "cli-anything-ir"
+version = "0.1.0"
+"#;
+        let pkgs = parse_cargo_lock_packages(lock);
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].name, "cli-anything-ir");
+        assert_eq!(pkgs[1].name, "serde");
+        assert_eq!(pkgs[1].checksum.as_deref(), Some("abc123"));
+
+        let json = render_cyclonedx_1_5_sbom("cli-anything", "0.1.0", &pkgs);
+        assert!(json.contains("\"bomFormat\": \"CycloneDX\""));
+        assert!(json.contains("\"specVersion\": \"1.5\""));
+        assert!(json.contains("\"purl\": \"pkg:cargo/serde@1.0.200\""));
+        assert!(json.contains("\"alg\": \"SHA-256\""));
     }
 }

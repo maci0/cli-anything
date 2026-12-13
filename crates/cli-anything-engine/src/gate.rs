@@ -202,11 +202,18 @@ fn gate_wire_fidelity(
 
             // Detect unbacked / hallucinated commands present in clispec but not in compiled TargetSpec.
             let expected_spec = compile_target_to_clispec(target);
-            let expected_names: BTreeSet<&str> = expected_spec
+            let mut expected_names: BTreeSet<&str> = expected_spec
                 .commands
                 .iter()
                 .map(|c| c.name.as_str())
                 .collect();
+            // Standard codegen-enriched built-in commands emitted by cli-anything-codegen.
+            expected_names.insert("mcp-serve");
+            if !matches!(target.auth, cli_anything_ir::AuthFlow::None) {
+                expected_names.insert("auth login");
+                expected_names.insert("auth logout");
+                expected_names.insert("auth profiles");
+            }
             for cmd in &clispec.commands {
                 if !expected_names.contains(cmd.name.as_str()) {
                     findings.push(format!(
