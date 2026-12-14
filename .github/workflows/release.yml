@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate CHANGELOG.md entry for release tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG_NAME#v}"
+          if ! grep -qE "^## \[${VERSION}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md; then
+            echo "ERROR: CHANGELOG.md is missing a dated release heading '## [${VERSION}] - YYYY-MM-DD'" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run supply-chain and docs governance checks
+        run: |
+          cargo xtask deps
+          cargo xtask docs-check
+          cargo xtask secrets
+
+      - name: Build release binary
+        run: cargo build --release -p cli-anything --locked
+
+      - name: Generate CycloneDX 1.5 SBOM
+        run: cargo xtask sbom
+
+      - name: Package release artifacts and SHA-256 checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          cp target/release/cli-anything dist-release/cli-anything-linux-x86_64
+          cp target/sbom.cdx.json dist-release/sbom.cdx.json
+          (cd dist-release && sha256sum cli-anything-linux-x86_64 sbom.cdx.json > checksums.txt)
+          cat dist-release/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG_NAME}" \
+            dist-release/cli-anything-linux-x86_64 \
+            dist-release/sbom.cdx.json \
+            dist-release/checksums.txt \
+            --title "${TAG_NAME}" \
+            --generate-notes

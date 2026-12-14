@@ -352,6 +352,16 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
     }
 
     let global_arg_names: BTreeSet<&str> = doc.global_args.iter().map(|g| g.name.as_str()).collect();
+    for garg in &doc.global_args {
+        if let Some(def) = &garg.default {
+            validate_arg_default(
+                &format!("$.global_args[{}].default", garg.name),
+                &garg.arg_type,
+                def,
+                &mut findings,
+            );
+        }
+    }
     let mut error_kinds = BTreeSet::new();
     let mut error_codes: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
 
@@ -619,6 +629,17 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
             }
         }
 
+        for arg in &cmd.args {
+            if let Some(def) = &arg.default {
+                validate_arg_default(
+                    &format!("{cpath}.args[{}].default", arg.name),
+                    &arg.arg_type,
+                    def,
+                    &mut findings,
+                );
+            }
+        }
+
         for field in &cmd.output_fields {
             validate_output_field(&cpath, field, &mut findings);
         }
@@ -752,6 +773,114 @@ fn validate_output_field(cpath: &str, field: &OutputField, findings: &mut Vec<Co
     }
 }
 
+/// Minimum IEEE-754 double-precision safe integer (`-(2^53)`).
+pub const IEEE754_SAFE_INT_MIN: i64 = -(1_i64 << 53);
+
+/// Maximum IEEE-754 double-precision safe integer (`2^53`).
+pub const IEEE754_SAFE_INT_MAX: i64 = 1_i64 << 53;
+
+/// Returns `true` if `s` matches parser-valid non-negative duration syntax `^\d+(ms|s|m|h|d)$`.
+pub fn is_valid_duration_syntax(s: &str) -> bool {
+    let digits = if let Some(d) = s.strip_suffix("ms") {
+        d
+    } else if let Some(d) = s
+        .strip_suffix('s')
+        .or_else(|| s.strip_suffix('m'))
+        .or_else(|| s.strip_suffix('h'))
+        .or_else(|| s.strip_suffix('d'))
+    {
+        d
+    } else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_non_finite_float_string(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    )
+}
+
+fn validate_arg_default(
+    path: &str,
+    arg_type: &str,
+    default: &serde_json::Value,
+    findings: &mut Vec<ConformanceFinding>,
+) {
+    let ty = arg_type.trim().to_ascii_lowercase();
+
+    // 1. Float/number non-finite check (NaN / ±Inf).
+    match default {
+        serde_json::Value::Number(n) => {
+            if let Some(f) = n.as_f64()
+                && !f.is_finite()
+            {
+                findings.push(ConformanceFinding {
+                    code: "SPEC039".to_string(),
+                    severity: Severity::Error,
+                    path: path.to_string(),
+                    message: format!("non-finite float default '{n}' (NaN/Inf) is forbidden"),
+                });
+            }
+            // 2. IEEE-754 safe integer range check [-(2^53), 2^53].
+            if let Some(i) = n.as_i64() {
+                if !(IEEE754_SAFE_INT_MIN..=IEEE754_SAFE_INT_MAX).contains(&i) {
+                    findings.push(ConformanceFinding {
+                        code: "SPEC040".to_string(),
+                        severity: Severity::Error,
+                        path: path.to_string(),
+                        message: format!(
+                            "integer default {i} is outside IEEE-754 safe integer range [{IEEE754_SAFE_INT_MIN}, {IEEE754_SAFE_INT_MAX}]"
+                        ),
+                    });
+                }
+            } else if let Some(u) = n.as_u64()
+                && u > IEEE754_SAFE_INT_MAX as u64
+            {
+                findings.push(ConformanceFinding {
+                    code: "SPEC040".to_string(),
+                    severity: Severity::Error,
+                    path: path.to_string(),
+                    message: format!(
+                        "integer default {u} exceeds IEEE-754 safe integer maximum {IEEE754_SAFE_INT_MAX}"
+                    ),
+                });
+            }
+        }
+        serde_json::Value::String(s)
+            if matches!(ty.as_str(), "number" | "float" | "double" | "f32" | "f64")
+                && is_non_finite_float_string(s) =>
+        {
+            findings.push(ConformanceFinding {
+                code: "SPEC039".to_string(),
+                severity: Severity::Error,
+                path: path.to_string(),
+                message: format!("non-finite float default '{s}' (NaN/Inf) is forbidden"),
+            });
+        }
+        _ => {}
+    }
+
+    // 3. Duration-typed default syntax check: ^\d+(ms|s|m|h|d)$
+    if ty == "duration" {
+        let valid = default
+            .as_str()
+            .is_some_and(is_valid_duration_syntax);
+        if !valid {
+            findings.push(ConformanceFinding {
+                code: "SPEC041".to_string(),
+                severity: Severity::Error,
+                path: path.to_string(),
+                message: format!(
+                    "duration default '{default}' must be a non-negative duration string matching ^\\d+(ms|s|m|h|d)$"
+                ),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,5 +1003,127 @@ mod tests {
         assert_eq!(filtered.commands.len(), 1);
         assert_eq!(filtered.commands[0].name, "items list");
         assert_eq!(filtered.errors.len(), doc.errors.len());
+    }
+
+    #[test]
+    fn rejects_unsafe_ieee754_integer_defaults() {
+        let mut doc = minimal_valid_doc();
+        // Boundary safe integers pass
+        doc.commands[1].args.push(ArgSpec {
+            name: "--max-safe".to_string(),
+            short: None,
+            arg_type: "integer".to_string(),
+            required: false,
+            default: Some(serde_json::json!(IEEE754_SAFE_INT_MAX)),
+            description: Some("Max safe int".to_string()),
+        });
+        doc.commands[1].args.push(ArgSpec {
+            name: "--min-safe".to_string(),
+            short: None,
+            arg_type: "integer".to_string(),
+            required: false,
+            default: Some(serde_json::json!(IEEE754_SAFE_INT_MIN)),
+            description: Some("Min safe int".to_string()),
+        });
+        assert!(validate_clispec(&doc).valid);
+
+        // Above 2^53 is rejected
+        doc.commands[1].args.push(ArgSpec {
+            name: "--unsafe-hi".to_string(),
+            short: None,
+            arg_type: "integer".to_string(),
+            required: false,
+            default: Some(serde_json::json!(IEEE754_SAFE_INT_MAX + 1)),
+            description: Some("Unsafe high int".to_string()),
+        });
+        // Below -(2^53) is rejected
+        doc.commands[1].args.push(ArgSpec {
+            name: "--unsafe-lo".to_string(),
+            short: None,
+            arg_type: "integer".to_string(),
+            required: false,
+            default: Some(serde_json::json!(IEEE754_SAFE_INT_MIN - 1)),
+            description: Some("Unsafe low int".to_string()),
+        });
+        let report = validate_clispec(&doc);
+        assert!(!report.valid);
+        assert_eq!(
+            report.findings.iter().filter(|f| f.code == "SPEC040").count(),
+            2,
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_float_defaults() {
+        let mut doc = minimal_valid_doc();
+        for (name, val) in [
+            ("--nan", "NaN"),
+            ("--pos-inf", "Infinity"),
+            ("--neg-inf", "-Inf"),
+        ] {
+            doc.commands[1].args.push(ArgSpec {
+                name: name.to_string(),
+                short: None,
+                arg_type: "number".to_string(),
+                required: false,
+                default: Some(serde_json::Value::String(val.to_string())),
+                description: Some("Bad float".to_string()),
+            });
+        }
+        let report = validate_clispec(&doc);
+        assert!(!report.valid);
+        assert_eq!(
+            report.findings.iter().filter(|f| f.code == "SPEC039").count(),
+            3,
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn validates_duration_defaults() {
+        let mut doc = minimal_valid_doc();
+        for (idx, valid_dur) in ["500ms", "30s", "5m", "2h", "7d", "0s"].iter().enumerate() {
+            doc.commands[1].args.push(ArgSpec {
+                name: format!("--ok-dur-{idx}"),
+                short: None,
+                arg_type: "duration".to_string(),
+                required: false,
+                default: Some(serde_json::json!(valid_dur)),
+                description: Some("Valid duration".to_string()),
+            });
+        }
+        assert!(validate_clispec(&doc).valid);
+
+        for (idx, bad_dur) in [
+            serde_json::json!("-5s"),
+            serde_json::json!("10w"),
+            serde_json::json!("30"),
+            serde_json::json!("1.5s"),
+            serde_json::json!("ms"),
+            serde_json::json!(30),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            doc.commands[1].args.push(ArgSpec {
+                name: format!("--bad-dur-{idx}"),
+                short: None,
+                arg_type: "duration".to_string(),
+                required: false,
+                default: Some(bad_dur),
+                description: Some("Invalid duration".to_string()),
+            });
+        }
+        let report = validate_clispec(&doc);
+        assert!(!report.valid);
+        assert_eq!(
+            report.findings.iter().filter(|f| f.code == "SPEC041").count(),
+            6,
+            "findings: {:?}",
+            report.findings
+        );
     }
 }

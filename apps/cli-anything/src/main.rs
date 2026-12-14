@@ -20,8 +20,16 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Declared non-error outcome exit code (code 1 = check failed or diff found).
 const OUTCOME_FAILED_OR_DIFF: u8 = 1;
+
+/// Temporary failure exit code (`EX_TEMPFAIL`, sysexits.h) for lock contention.
+const EX_TEMPFAIL: u8 = 75;
+
+/// Guards against emitting duplicate or conflicting diagnostics after a broken pipe (`EPIPE`).
+static BROKEN_PIPE_SEEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -317,6 +325,9 @@ enum Commands {
     /// Render companion jdx/usage KDL specification (opaque output unaffected by -o)
     #[command(name = "usage-spec")]
     UsageSpec,
+
+    /// Print version and build mode metadata (text or JSON)
+    Version,
 }
 
 #[derive(Debug, Subcommand)]
@@ -453,32 +464,45 @@ enum CaptureAction {
 
 fn main() -> ExitCode {
     let is_tty = io::stdout().is_terminal();
+    let raw_argv: Vec<String> = std::env::args().skip(1).collect();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(err) => return handle_clap_error(err, is_tty),
+        Err(err) => return handle_clap_error(err, &raw_argv, is_tty),
     };
 
     let resolved = resolve_format(cli.output, cli.json, is_tty);
-    let ansi = color_enabled(is_tty);
+    let ui = ui_capabilities(is_tty, cli.no_input);
+    let ansi = ui.color_enabled && color_enabled(is_tty);
+    let _ = (ui.tui_enabled, ui.motion_enabled);
 
     match dispatch(cli, resolved, ansi) {
         Ok(code) => code,
         Err(err) => {
-            let formatted = format_error_for_stderr(&err, resolved);
-            let _ = writeln!(io::stderr(), "{formatted}");
-            ExitCode::from(err.exit_code().clamp(1, 125) as u8)
+            if is_broken_pipe_tool_error(&err) {
+                let _ = mark_broken_pipe_once();
+                return ExitCode::SUCCESS;
+            }
+            if !BROKEN_PIPE_SEEN.load(Ordering::Acquire) {
+                let formatted = format_error_for_stderr(&err, resolved);
+                let _ = writeln!(io::stderr(), "{formatted}");
+            }
+            ExitCode::from(exit_code_for_error(&err))
         }
     }
 }
 
-fn handle_clap_error(err: clap::Error, is_tty: bool) -> ExitCode {
+fn handle_clap_error(err: clap::Error, raw_argv: &[String], is_tty: bool) -> ExitCode {
     match err.kind() {
         ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion => {
             let _ = err.print();
             ExitCode::SUCCESS
         }
         _ => {
-            let fmt = infer_format_from_raw_args(is_tty);
+            let fmt = if json_requested(raw_argv) {
+                ResolvedFormat::Json
+            } else {
+                infer_format_from_raw_args(raw_argv, is_tty)
+            };
             let msg = err
                 .to_string()
                 .lines()
@@ -495,25 +519,74 @@ fn handle_clap_error(err: clap::Error, is_tty: bool) -> ExitCode {
     }
 }
 
+/// Pre-parse JSON intent scanner over raw `argv` (stopping at `--`).
+///
+/// Recognizes `--json`, `--json=true`, `--json=false`, `-o json`, `-ojson`,
+/// `--output json`, `--output=json`, `--format json`, and `--format=json`
+/// with last-flag-wins semantics so clap parse failures still emit a single-line
+/// JSON error envelope on `stderr`.
+fn json_requested(raw_argv: &[String]) -> bool {
+    let mut requested = false;
+    let mut idx = 0usize;
+    while idx < raw_argv.len() {
+        let a = raw_argv[idx].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--json" || a.eq_ignore_ascii_case("--json=true") {
+            requested = true;
+        } else if a.eq_ignore_ascii_case("--json=false") {
+            requested = false;
+        } else if a == "-o" || a == "--output" || a == "--format" {
+            if let Some(val) = raw_argv.get(idx + 1) {
+                requested = val.eq_ignore_ascii_case("json");
+                idx += 1;
+            }
+        } else if let Some(val) = a.strip_prefix("-o")
+            && !val.is_empty()
+        {
+            requested = val.eq_ignore_ascii_case("json");
+        } else if let Some(val) = a
+            .strip_prefix("--output=")
+            .or_else(|| a.strip_prefix("--format="))
+        {
+            requested = val.eq_ignore_ascii_case("json");
+        }
+        idx += 1;
+    }
+    requested
+}
+
 /// Best-effort format detection when clap parsing fails so structured callers still get
 /// a single-line JSON error envelope on stderr.
-fn infer_format_from_raw_args(is_tty: bool) -> ResolvedFormat {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn infer_format_from_raw_args(args: &[String], is_tty: bool) -> ResolvedFormat {
     let mut explicit_output = OutputArg::Auto;
     let mut json_alias = false;
     let mut idx = 0usize;
     while idx < args.len() {
         let a = args[idx].as_str();
-        if a == "--json" {
+        if a == "--" {
+            break;
+        }
+        if a == "--json" || a.eq_ignore_ascii_case("--json=true") {
             json_alias = true;
-        } else if a == "-o" || a == "--output" {
+        } else if a.eq_ignore_ascii_case("--json=false") {
+            json_alias = false;
+        } else if a == "-o" || a == "--output" || a == "--format" {
             if let Some(val) = args.get(idx + 1)
                 && let Ok(parsed) = OutputArg::from_str(val, true)
             {
                 explicit_output = parsed;
             }
             idx += 1;
-        } else if let Some(val) = a.strip_prefix("--output=")
+        } else if let Some(val) = a.strip_prefix("-o")
+            && !val.is_empty()
+            && let Ok(parsed) = OutputArg::from_str(val, true)
+        {
+            explicit_output = parsed;
+        } else if let Some(val) = a
+            .strip_prefix("--output=")
+            .or_else(|| a.strip_prefix("--format="))
             && let Ok(parsed) = OutputArg::from_str(val, true)
         {
             explicit_output = parsed;
@@ -521,6 +594,93 @@ fn infer_format_from_raw_args(is_tty: bool) -> ResolvedFormat {
         idx += 1;
     }
     resolve_format(explicit_output, json_alias, is_tty)
+}
+
+/// Returns `"debug"` under `cfg!(debug_assertions)` and `"release"` otherwise.
+fn build_mode() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+}
+
+fn version_payload() -> serde_json::Value {
+    serde_json::json!({
+        "name": "cli-anything",
+        "version": env!("CARGO_PKG_VERSION"),
+        "build_mode": build_mode(),
+    })
+}
+
+/// Terminal UI presentation capabilities honoring `NO_TUI`, `NO_MOTION`, `REDUCED_MOTION`,
+/// `NO_COLOR`, `TERM=dumb`, TTY state, and `--no-input`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UiCapabilities {
+    tui_enabled: bool,
+    motion_enabled: bool,
+    color_enabled: bool,
+}
+
+fn env_flag_enabled<F>(name: &str, get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    get_env(name).is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty()
+            && !t.eq_ignore_ascii_case("0")
+            && !t.eq_ignore_ascii_case("false")
+            && !t.eq_ignore_ascii_case("no")
+    })
+}
+
+fn ui_capabilities_with<F>(is_tty: bool, no_input: bool, get_env: F) -> UiCapabilities
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let no_tui = !is_tty || no_input || env_flag_enabled("NO_TUI", &get_env);
+    let no_motion = !is_tty
+        || env_flag_enabled("NO_MOTION", &get_env)
+        || env_flag_enabled("REDUCED_MOTION", &get_env);
+    let no_color = !is_tty
+        || get_env("NO_COLOR").is_some()
+        || get_env("TERM").is_some_and(|t| t == "dumb");
+    UiCapabilities {
+        tui_enabled: !no_tui,
+        motion_enabled: !no_motion,
+        color_enabled: !no_color,
+    }
+}
+
+fn ui_capabilities(is_tty: bool, no_input: bool) -> UiCapabilities {
+    ui_capabilities_with(is_tty, no_input, |k| std::env::var(k).ok())
+}
+
+fn is_broken_pipe_tool_error(err: &ToolError) -> bool {
+    err.kind == ErrorKind::Internal
+        && (err.message.contains("Broken pipe")
+            || err.message.contains("broken pipe")
+            || err.message.contains("os error 32"))
+}
+
+fn mark_broken_pipe_once() -> bool {
+    !BROKEN_PIPE_SEEN.swap(true, Ordering::AcqRel)
+}
+
+fn exit_code_for_error(err: &ToolError) -> u8 {
+    let is_lock_contention = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("lock_busy"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || err.message.to_ascii_lowercase().contains("lock busy");
+    if is_lock_contention {
+        EX_TEMPFAIL
+    } else {
+        err.exit_code().clamp(1, 125) as u8
+    }
 }
 
 fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, ToolError> {
@@ -1038,9 +1198,22 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
         Commands::UsageSpec => {
             // Opaque output: untouched by `-o json`!
             let kdl = render_usage_kdl(&schema::own_clispec());
-            stdout.write_all(kdl.as_bytes()).map_err(|e| {
-                ToolError::new(ErrorKind::Internal, format!("failed to write usage spec: {e}"))
-            })?;
+            if let Err(e) = stdout.write_all(kdl.as_bytes()) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    let _ = mark_broken_pipe_once();
+                    return Ok(ExitCode::SUCCESS);
+                }
+                return Err(ToolError::new(
+                    ErrorKind::Internal,
+                    format!("failed to write usage spec: {e}"),
+                ));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Version => {
+            let payload = version_payload();
+            write_rendered(&mut stdout, &payload, resolved, ansi)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -1075,6 +1248,10 @@ fn parse_families_filter(cli_arg: Option<String>) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
 
     #[test]
     fn root_help_mentions_schema_command() {
@@ -1138,5 +1315,92 @@ mod tests {
     fn engine_tool_registry_is_non_empty() {
         let tools = cli_anything_engine::all_tools();
         assert!(!tools.is_empty());
+    }
+
+    #[test]
+    fn json_requested_scans_pre_parse_flags_and_stops_at_double_dash() {
+        assert!(json_requested(&argv(&["--json", "--bogus"])));
+        assert!(json_requested(&argv(&["--json=true", "unknown"])));
+        assert!(json_requested(&argv(&["-o", "json", "--unknown"])));
+        assert!(json_requested(&argv(&["-ojson", "--unknown"])));
+        assert!(json_requested(&argv(&["--output=json", "bad"])));
+        assert!(json_requested(&argv(&["--format=json", "bad"])));
+
+        // Last flag wins: --json=false overrides earlier --json
+        assert!(!json_requested(&argv(&["--json", "--json=false"])));
+        assert!(!json_requested(&argv(&["--json", "-o", "text"])));
+        assert!(!json_requested(&argv(&["--output=json", "--output=yaml"])));
+
+        // Stop scanning at `--`
+        assert!(!json_requested(&argv(&["doctor", "--", "--json"])));
+        assert!(json_requested(&argv(&["--json", "--", "--json=false"])));
+    }
+
+    #[test]
+    fn build_mode_and_version_payload_match_compile_profile() {
+        let expected = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        assert_eq!(build_mode(), expected);
+
+        let payload = version_payload();
+        assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(payload["build_mode"], expected);
+
+        // Both JSON and text rendering include version and build_mode
+        let json_out = output::render_value(&payload, ResolvedFormat::Json, false).unwrap();
+        assert!(json_out.contains("\"version\""));
+        assert!(json_out.contains("\"build_mode\""));
+        let text_out = output::render_value(&payload, ResolvedFormat::Text, false).unwrap();
+        assert!(text_out.contains("version:"));
+        assert!(text_out.contains("build_mode:"));
+    }
+
+    #[test]
+    fn ui_capabilities_honor_no_tui_no_motion_reduced_motion_and_no_color() {
+        let clean = ui_capabilities_with(true, false, |_| None);
+        assert!(clean.tui_enabled);
+        assert!(clean.motion_enabled);
+        assert!(clean.color_enabled);
+
+        let no_tui = ui_capabilities_with(true, false, |k| {
+            (k == "NO_TUI").then(|| "1".to_string())
+        });
+        assert!(!no_tui.tui_enabled);
+        assert!(no_tui.motion_enabled);
+
+        let no_motion = ui_capabilities_with(true, false, |k| {
+            (k == "NO_MOTION").then(|| "true".to_string())
+        });
+        assert!(no_motion.tui_enabled);
+        assert!(!no_motion.motion_enabled);
+
+        let reduced_motion = ui_capabilities_with(true, false, |k| {
+            (k == "REDUCED_MOTION").then(|| "1".to_string())
+        });
+        assert!(!reduced_motion.motion_enabled);
+
+        let no_color = ui_capabilities_with(true, false, |k| {
+            (k == "NO_COLOR").then(String::new)
+        });
+        assert!(!no_color.color_enabled);
+
+        let non_tty = ui_capabilities_with(false, false, |_| None);
+        assert!(!non_tty.tui_enabled);
+        assert!(!non_tty.motion_enabled);
+        assert!(!non_tty.color_enabled);
+    }
+
+    #[test]
+    fn exit_code_maps_lock_contention_to_ex_tempfail_75() {
+        assert_eq!(EX_TEMPFAIL, 75);
+        let busy = ToolError::new(ErrorKind::Conflict, "workspace lock busy")
+            .with_details(serde_json::json!({ "lock_busy": true }));
+        assert_eq!(exit_code_for_error(&busy), 75);
+
+        let usage = ToolError::new(ErrorKind::Usage, "bad flag");
+        assert_eq!(exit_code_for_error(&usage), 2);
     }
 }

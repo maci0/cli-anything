@@ -428,7 +428,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         if !seen_paths.insert(canonical) {
             continue;
         }
-        if matches!(tokens[0], "schema" | "doctor" | "completions" | "mcp-serve") {
+        if matches!(tokens[0], "schema" | "doctor" | "version" | "completions" | "mcp-serve") {
             continue;
         }
         if has_auth && tokens[0] == "auth" {
@@ -446,6 +446,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let mut completion_cmds: Vec<String> = vec![
         "schema".to_string(),
         "doctor".to_string(),
+        "version".to_string(),
         "completions".to_string(),
         "mcp-serve".to_string(),
     ];
@@ -523,7 +524,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         &mut root_variants,
         &mut root_match_arms,
         &env_prefix,
-        &["Schema", "Doctor", "Completions", "McpServe", "Auth"],
+        &["Schema", "Doctor", "Version", "Completions", "McpServe", "Auth"],
     );
 
     let auth_variant_decl = if has_auth {
@@ -802,6 +803,9 @@ enum Commands {{
     /// Check installation, config, and auth readiness
     #[command(name = "doctor")]
     Doctor,
+    /// Print CLI version and build mode metadata
+    #[command(name = "version")]
+    Version,
     /// Generate shell completion script
     #[command(name = "completions")]
     Completions {{
@@ -819,6 +823,7 @@ enum Commands {{
 
 {extra_enums}{arg_structs}
 fn main() {{
+    let raw_argv: Vec<String> = std::env::args().skip(1).collect();
     let cli = match Cli::try_parse() {{
         Ok(c) => c,
         Err(e) => {{
@@ -828,7 +833,11 @@ fn main() {{
                     std::process::exit(0);
                 }}
                 _ => {{
-                    let fmt = runtime::detect_format_from_argv();
+                    let fmt = if runtime::json_requested(&raw_argv) {{
+                        runtime::ResolvedFormat::Json
+                    }} else {{
+                        runtime::detect_format_from_argv()
+                    }};
                     let err = runtime::CliError::new(
                         runtime::ErrorKind::Usage,
                         e.to_string().trim().to_string(),
@@ -856,6 +865,7 @@ fn main() {{
     let result = match cli.command {{
         Commands::Schema {{ subpath }} => handle_schema(&subpath, global),
         Commands::Doctor => handle_doctor(global),
+        Commands::Version => handle_version(),
         Commands::Completions {{ shell }} => handle_completions(&shell),
         Commands::McpServe {{ families }} => handle_mcp_serve(families.as_deref(), global),
 {auth_dispatch_arm}{root_match_arms}    }};
@@ -874,7 +884,10 @@ fn main() {{
             }}
         }}
         Ok(runtime::CommandOutput::Stream(text)) => {{
-            print!("{{text}}");
+            if let Err(err) = runtime::emit_stream_bounded(&text) {{
+                runtime::emit_error(&err, global.format);
+                std::process::exit(err.exit_code());
+            }}
         }}
         Ok(runtime::CommandOutput::Done) => {{}}
         Err(err) => {{
@@ -917,17 +930,28 @@ fn handle_schema(subpath: &[String], global: &GlobalOpts) -> Result<runtime::Com
     Ok(runtime::CommandOutput::Done)
 }}
 
+fn handle_version() -> Result<runtime::CommandOutput, runtime::CliError> {{
+    Ok(runtime::CommandOutput::Data(json!({{
+        "name": CLI_NAME,
+        "version": CLI_VERSION,
+        "build_mode": runtime::build_mode(),
+    }})))
+}}
+
 fn handle_doctor(global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{
     let (auth_kind, auth_configured) = check_auth_state();
     Ok(runtime::CommandOutput::Data(json!({{
         "ok": true,
         "name": CLI_NAME,
         "version": CLI_VERSION,
+        "build_mode": runtime::build_mode(),
         "base_url": effective_base_url(),
         "auth_kind": auth_kind,
         "auth_configured": auth_configured,
         "read_only": global.read_only,
         "tty": std::io::stdout().is_terminal(),
+        "tui_enabled": runtime::tui_enabled(global.no_input),
+        "motion_enabled": runtime::motion_enabled(),
     }})))
 }}
 
@@ -1174,19 +1198,72 @@ mod runtime {
         }
     }
 
-    pub fn detect_format_from_argv() -> ResolvedFormat {
-        let args: Vec<String> = std::env::args().collect();
-        let mut idx = 1usize;
-        while idx < args.len() {
-            let a = &args[idx];
-            if a == "--json" {
-                return ResolvedFormat::Json;
+    /// Maximum partial/complete line length (1 MiB) for NDJSON and stream output.
+    pub const MAX_NDJSON_LINE_BYTES: usize = 1_048_576;
+
+    pub fn build_mode() -> &'static str {
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    }
+
+    pub fn json_requested(raw_argv: &[String]) -> bool {
+        let mut requested = false;
+        let mut idx = 0usize;
+        while idx < raw_argv.len() {
+            let a = raw_argv[idx].as_str();
+            if a == "--" {
+                break;
             }
-            if a == "-o" || a == "--output" {
+            if a == "--json" || a.eq_ignore_ascii_case("--json=true") {
+                requested = true;
+            } else if a.eq_ignore_ascii_case("--json=false") {
+                requested = false;
+            } else if a == "-o" || a == "--output" || a == "--format" {
+                if let Some(val) = raw_argv.get(idx + 1) {
+                    requested = val.eq_ignore_ascii_case("json");
+                    idx += 1;
+                }
+            } else if let Some(val) = a.strip_prefix("-o")
+                && !val.is_empty()
+            {
+                requested = val.eq_ignore_ascii_case("json");
+            } else if let Some(val) = a
+                .strip_prefix("--output=")
+                .or_else(|| a.strip_prefix("--format="))
+            {
+                requested = val.eq_ignore_ascii_case("json");
+            }
+            idx += 1;
+        }
+        requested
+    }
+
+    pub fn detect_format_from_argv() -> ResolvedFormat {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if json_requested(&args) {
+            return ResolvedFormat::Json;
+        }
+        let mut idx = 0usize;
+        while idx < args.len() {
+            let a = args[idx].as_str();
+            if a == "--" {
+                break;
+            }
+            if a == "-o" || a == "--output" || a == "--format" {
                 if let Some(val) = args.get(idx + 1) {
                     return parse_format_str(val);
                 }
-            } else if let Some(val) = a.strip_prefix("--output=") {
+            } else if let Some(val) = a.strip_prefix("-o")
+                && !val.is_empty()
+            {
+                return parse_format_str(val);
+            } else if let Some(val) = a
+                .strip_prefix("--output=")
+                .or_else(|| a.strip_prefix("--format="))
+            {
                 return parse_format_str(val);
             }
             idx += 1;
@@ -1209,6 +1286,38 @@ mod runtime {
         std::env::var(var)
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    }
+
+    pub fn tui_enabled(no_input: bool) -> bool {
+        std::io::stdout().is_terminal() && !no_input && !is_truthy_env("NO_TUI")
+    }
+
+    pub fn motion_enabled() -> bool {
+        std::io::stdout().is_terminal()
+            && !is_truthy_env("NO_MOTION")
+            && !is_truthy_env("REDUCED_MOTION")
+    }
+
+    pub fn emit_stream_bounded(text: &str) -> Result<(), CliError> {
+        let mut out = std::io::stdout().lock();
+        for chunk in text.split_inclusive('\n') {
+            let line_len = chunk.trim_end_matches(['\r', '\n']).len();
+            if line_len > MAX_NDJSON_LINE_BYTES {
+                return Err(CliError::new(
+                    ErrorKind::Internal,
+                    format!(
+                        "stream line size {line_len} exceeds 1 MiB ({MAX_NDJSON_LINE_BYTES} bytes) cap"
+                    ),
+                )
+                .with_hint("Reduce stream record size or filter fields before streaming"));
+            }
+            out.write_all(chunk.as_bytes()).map_err(|e| {
+                CliError::new(ErrorKind::Internal, format!("stdout write failed: {e}"))
+            })?;
+        }
+        out.flush()
+            .map_err(|e| CliError::new(ErrorKind::Internal, format!("stdout flush failed: {e}")))?;
+        Ok(())
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1384,23 +1493,14 @@ mod runtime {
             ResolvedFormat::Ndjson => {
                 if let Some(arr) = val.as_array() {
                     for item in arr {
-                        let line = serde_json::to_string(item).map_err(|e| {
-                            CliError::new(ErrorKind::Internal, format!("ndjson encode failed: {e}"))
-                        })?;
-                        println!("{line}");
+                        emit_ndjson_line(item)?;
                     }
                 } else if let Some(items) = val.get("items").and_then(Value::as_array) {
                     for item in items {
-                        let line = serde_json::to_string(item).map_err(|e| {
-                            CliError::new(ErrorKind::Internal, format!("ndjson encode failed: {e}"))
-                        })?;
-                        println!("{line}");
+                        emit_ndjson_line(item)?;
                     }
                 } else {
-                    let line = serde_json::to_string(val).map_err(|e| {
-                        CliError::new(ErrorKind::Internal, format!("ndjson encode failed: {e}"))
-                    })?;
-                    println!("{line}");
+                    emit_ndjson_line(val)?;
                 }
             }
             ResolvedFormat::Yaml => {
@@ -1413,6 +1513,24 @@ mod runtime {
                 println!("{}", render_text(val));
             }
         }
+        Ok(())
+    }
+
+    fn emit_ndjson_line(item: &Value) -> Result<(), CliError> {
+        let line = serde_json::to_string(item).map_err(|e| {
+            CliError::new(ErrorKind::Internal, format!("ndjson encode failed: {e}"))
+        })?;
+        if line.len() > MAX_NDJSON_LINE_BYTES {
+            return Err(CliError::new(
+                ErrorKind::Internal,
+                format!(
+                    "ndjson line size {} exceeds 1 MiB ({MAX_NDJSON_LINE_BYTES} bytes) cap",
+                    line.len()
+                ),
+            )
+            .with_hint("Narrow fields with --fields or reduce page size with --limit"));
+        }
+        println!("{line}");
         Ok(())
     }
 
@@ -5020,6 +5138,86 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn generated_cli_emits_build_mode_ndjson_cap_and_idempotency_key() {
+        use cli_anything_ir::{
+            AuthFlow, Cardinality, Effects, EndpointSpec, OutputKind, PolicyMode, TargetKind,
+            TargetSpec, compile_target_to_clispec,
+        };
+
+        let target = TargetSpec {
+            schema_version: 1,
+            cli_name: "hygiene-demo".to_string(),
+            version: "0.2.0".to_string(),
+            description: "Hygiene verification target".to_string(),
+            kind: TargetKind::Web,
+            policy: PolicyMode::CleanRoom,
+            base_url: "https://api.example.com".to_string(),
+            extra_origins: Vec::new(),
+            auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
+            endpoints: vec![
+                EndpointSpec {
+                    command_path: "orders create".to_string(),
+                    description: "Create an order".to_string(),
+                    method: "POST".to_string(),
+                    path_template: "/v1/orders".to_string(),
+                    effects: Effects::NonIdempotent,
+                    output_kind: OutputKind::Data,
+                    cardinality: Some(Cardinality::Single),
+                    pagination: None,
+                    destructive: false,
+                    idempotency_header: None,
+                    media_type: None,
+                    params: Vec::new(),
+                    static_headers: Vec::new(),
+                    output_fields: Vec::new(),
+                    evidence_ids: Vec::new(),
+                },
+                EndpointSpec {
+                    command_path: "orders list".to_string(),
+                    description: "List orders".to_string(),
+                    method: "GET".to_string(),
+                    path_template: "/v1/orders".to_string(),
+                    effects: Effects::ReadOnly,
+                    output_kind: OutputKind::Data,
+                    cardinality: Some(Cardinality::Bounded),
+                    pagination: None,
+                    destructive: false,
+                    idempotency_header: None,
+                    media_type: None,
+                    params: Vec::new(),
+                    static_headers: Vec::new(),
+                    output_fields: Vec::new(),
+                    evidence_ids: Vec::new(),
+                },
+            ],
+            unknowns: Vec::new(),
+        };
+
+        let spec = enrich_clispec(&target, &compile_target_to_clispec(&target));
+        let main_rs = render_generated_main_rs(&target, &spec);
+
+        // 1. version subcommand emits build_mode beside version
+        assert!(main_rs.contains("#[command(name = \"version\")]"));
+        assert!(main_rs.contains("fn handle_version()"));
+        assert!(main_rs.contains("\"build_mode\": runtime::build_mode()"));
+        assert!(main_rs.contains("pub fn build_mode() -> &'static str"));
+
+        // 2. pre-parse json_requested, NO_TUI / NO_MOTION / REDUCED_MOTION, and 1 MiB NDJSON cap
+        assert!(main_rs.contains("pub fn json_requested(raw_argv: &[String]) -> bool"));
+        assert!(main_rs.contains("NO_TUI"));
+        assert!(main_rs.contains("NO_MOTION"));
+        assert!(main_rs.contains("REDUCED_MOTION"));
+        assert!(main_rs.contains("pub const MAX_NDJSON_LINE_BYTES: usize = 1_048_576;"));
+        assert!(main_rs.contains("fn emit_ndjson_line(item: &Value)"));
+        assert!(main_rs.contains("pub fn emit_stream_bounded(text: &str)"));
+
+        // 3. NonIdempotent endpoint emits optional --idempotency-key forwarding Idempotency-Key
+        assert!(main_rs.contains("long = \"idempotency-key\""));
+        assert!(main_rs.contains("\"Idempotency-Key\""));
     }
 }
 

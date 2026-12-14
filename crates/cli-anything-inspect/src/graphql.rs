@@ -360,7 +360,7 @@ fn parse_sdl(sdl: &str) -> ParsedSchema {
         }
 
         // Skip optional leading description string before top-level definition.
-        if cleaned[i..].starts_with("\"\"\"") {
+        if bytes[i..].starts_with(b"\"\"\"") {
             if let Some(end) = cleaned[i + 3..].find("\"\"\"") {
                 i = i + 3 + end + 3;
                 continue;
@@ -515,7 +515,7 @@ fn parse_object_fields(body: &str) -> Vec<GqlField> {
         }
 
         // Capture field description string if present.
-        if body[i..].starts_with("\"\"\"") {
+        if bytes[i..].starts_with(b"\"\"\"") {
             if let Some(end) = body[i + 3..].find("\"\"\"") {
                 let desc = body[i + 3..i + 3 + end].trim().to_string();
                 if !desc.is_empty() {
@@ -528,8 +528,14 @@ fn parse_object_fields(body: &str) -> Vec<GqlField> {
         }
         if bytes[i] == b'"' {
             let end = skip_quoted_string(body, i);
-            let raw = &body[i + 1..end.saturating_sub(1)];
-            if !raw.trim().is_empty() {
+            let content_end = if end > i + 1 && bytes.get(end - 1) == Some(&b'"') {
+                end - 1
+            } else {
+                end
+            };
+            if let Some(raw) = body.get(i + 1..content_end)
+                && !raw.trim().is_empty()
+            {
                 pending_desc = Some(raw.trim().to_string());
             }
             i = end;
@@ -601,7 +607,7 @@ fn parse_field_args(arg_block: &str) -> Vec<GqlArg> {
         if i >= len {
             break;
         }
-        if arg_block[i..].starts_with("\"\"\"") {
+        if bytes[i..].starts_with(b"\"\"\"") {
             if let Some(end) = arg_block[i + 3..].find("\"\"\"") {
                 i = i + 3 + end + 3;
                 continue;
@@ -713,6 +719,9 @@ fn read_ident(s: &str, start: usize) -> (String, usize) {
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
     }
+    if i == start {
+        return (String::new(), start);
+    }
     (s[start..i].to_string(), i)
 }
 
@@ -724,6 +733,9 @@ fn read_type_ref(s: &str, start: usize) -> (String, usize) {
             || matches!(bytes[i], b'_' | b'[' | b']' | b'!'))
     {
         i += 1;
+    }
+    if i == start {
+        return (String::new(), start);
     }
     (s[start..i].to_string(), i)
 }
@@ -744,7 +756,7 @@ fn extract_braced_block(s: &str, start: usize) -> Option<(&str, usize)> {
     let body_start = i + 1;
     let mut depth = 0usize;
     while i < bytes.len() {
-        if s[i..].starts_with("\"\"\"") {
+        if bytes[i..].starts_with(b"\"\"\"") {
             if let Some(end) = s[i + 3..].find("\"\"\"") {
                 i = i + 3 + end + 3;
                 continue;
@@ -777,7 +789,7 @@ fn extract_paren_block(s: &str, start: usize) -> Option<(&str, usize)> {
     let mut i = start;
     let mut depth = 0usize;
     while i < bytes.len() {
-        if s[i..].starts_with("\"\"\"") {
+        if bytes[i..].starts_with(b"\"\"\"") {
             if let Some(end) = s[i + 3..].find("\"\"\"") {
                 i = i + 3 + end + 3;
                 continue;

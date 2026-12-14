@@ -3391,6 +3391,8 @@ fn flow_is_balanced(s: &str) -> bool {
     !in_single && !in_double && depth <= 0
 }
 
+const MAX_FLOW_DEPTH: usize = 64;
+
 struct FlowCursor<'a> {
     src: &'a [u8],
     pos: usize,
@@ -3409,10 +3411,20 @@ impl<'a> FlowCursor<'a> {
     }
 
     fn parse_value(&mut self) -> Result<serde_json::Value, ToolError> {
+        self.parse_value_depth(0)
+    }
+
+    fn parse_value_depth(&mut self, depth: usize) -> Result<serde_json::Value, ToolError> {
+        if depth > MAX_FLOW_DEPTH {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("YAML flow nesting depth exceeds maximum of {MAX_FLOW_DEPTH}"),
+            ));
+        }
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
             Some(b'"') => self.parse_double_quoted(),
             Some(b'\'') => self.parse_single_quoted(),
             Some(_) => self.parse_plain_flow_scalar(),
@@ -3420,7 +3432,13 @@ impl<'a> FlowCursor<'a> {
         }
     }
 
-    fn parse_array(&mut self) -> Result<serde_json::Value, ToolError> {
+    fn parse_array(&mut self, depth: usize) -> Result<serde_json::Value, ToolError> {
+        if depth > MAX_FLOW_DEPTH {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("YAML flow nesting depth exceeds maximum of {MAX_FLOW_DEPTH}"),
+            ));
+        }
         self.pos += 1; // '['
         let mut out = Vec::new();
         loop {
@@ -3432,16 +3450,27 @@ impl<'a> FlowCursor<'a> {
             if self.peek().is_none() {
                 break;
             }
-            out.push(self.parse_value()?);
+            let before = self.pos;
+            out.push(self.parse_value_depth(depth)?);
             self.skip_ws();
             if self.peek() == Some(b',') {
                 self.pos += 1;
+            }
+            if self.pos <= before {
+                // Unexpected delimiter (e.g. `}`, `:`) made zero progress; advance to prevent CWE-835 infinite loop.
+                self.pos = (before + 1).min(self.src.len());
             }
         }
         Ok(serde_json::Value::Array(out))
     }
 
-    fn parse_object(&mut self) -> Result<serde_json::Value, ToolError> {
+    fn parse_object(&mut self, depth: usize) -> Result<serde_json::Value, ToolError> {
+        if depth > MAX_FLOW_DEPTH {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("YAML flow nesting depth exceeds maximum of {MAX_FLOW_DEPTH}"),
+            ));
+        }
         self.pos += 1; // '{'
         let mut map = serde_json::Map::new();
         loop {
@@ -3453,7 +3482,8 @@ impl<'a> FlowCursor<'a> {
             if self.peek().is_none() {
                 break;
             }
-            let key_val = self.parse_value()?;
+            let before = self.pos;
+            let key_val = self.parse_value_depth(depth)?;
             let key = match key_val {
                 serde_json::Value::String(s) => s,
                 other => other.to_string(),
@@ -3461,7 +3491,7 @@ impl<'a> FlowCursor<'a> {
             self.skip_ws();
             if self.peek() == Some(b':') {
                 self.pos += 1;
-                let val = self.parse_value()?;
+                let val = self.parse_value_depth(depth)?;
                 map.insert(key, val);
             } else {
                 map.insert(key, serde_json::Value::Null);
@@ -3469,6 +3499,10 @@ impl<'a> FlowCursor<'a> {
             self.skip_ws();
             if self.peek() == Some(b',') {
                 self.pos += 1;
+            }
+            if self.pos <= before {
+                // Unexpected delimiter (e.g. `]`) made zero progress; advance to prevent CWE-835 infinite loop.
+                self.pos = (before + 1).min(self.src.len());
             }
         }
         Ok(serde_json::Value::Object(map))

@@ -275,11 +275,22 @@ pub fn lint_skill(
     // SKL010: Relative markdown link hygiene (rejects empty, file://, absolute /, or ../ escapes).
     check_markdown_links(body, &mut findings);
 
-    // SKL011: Recipe safety (destructive commands require --yes/--dry-run; zero raw secret flags in argv).
+    // SKL011 (frontmatter trigger quality): description must contain trigger/action vocabulary.
+    check_description_trigger_vocabulary(fm_description.as_deref(), &mut findings);
+
+    // SKL011 (recipe safety): destructive commands require --yes/--dry-run; zero raw secret flags in argv.
     check_recipe_safety(body, clispec, &mut findings);
 
-    // SKL012: Ultra-terse token economy (flag prose sentences exceeding 35 words).
+    // SKL012 (autonomous safety): forbid unsafe autonomous bypass instructions in skill bodies.
+    check_unsafe_bypass_phrases(body, &mut findings);
+
+    // SKL012 (token economy): flag prose sentences exceeding 35 words.
     check_sentence_verbosity(body, &mut findings);
+
+    // SKL013 (clispec command freshness): inline backticked `<cli> <subcmd>` references must exist in clispec.
+    if let Some(spec) = clispec {
+        check_backtick_command_references(body, spec, &mut findings);
+    }
 
     let passed = !findings.iter().any(|f| f.severity == Severity::Error);
     SkillLintReport {
@@ -289,6 +300,12 @@ pub fn lint_skill(
         estimated_tokens,
         findings,
     }
+}
+
+/// Lints `skill_md` against a [`CliSpecDocument`] using default budgets, including `SKL013`
+/// verification that backticked `` `<cli> <subcmd>` `` references exist in `spec.commands`.
+pub fn lint_skill_against_clispec(skill_md: &str, spec: &CliSpecDocument) -> SkillLintReport {
+    lint_skill(skill_md, Some(spec), &SkillBudget::default())
 }
 
 /// Compiles a [`TargetSpec`] and its [`CliSpecDocument`] into an ultra-terse,
@@ -1567,4 +1584,283 @@ fn split_prose_sentences(para: &str) -> Vec<String> {
         sentences.push(trimmed.to_string());
     }
     sentences
+}
+
+const DESCRIPTION_TRIGGER_CUES: &[&str] = &[
+    "use when",
+    "when ",
+    "for ",
+    "to ",
+    "run ",
+    "query",
+    "manage",
+    "create",
+    "inspect",
+    "fetch",
+    "call",
+    "api",
+    "cli",
+    "compile",
+    "operate",
+];
+
+fn check_description_trigger_vocabulary(
+    fm_description: Option<&str>,
+    findings: &mut Vec<SkillLintFinding>,
+) {
+    let Some(desc) = fm_description else {
+        return;
+    };
+    let words = count_words(desc);
+    let lower = desc.to_ascii_lowercase();
+    let has_cue = DESCRIPTION_TRIGGER_CUES
+        .iter()
+        .any(|cue| lower.contains(cue));
+    if words <= 2 || !has_cue {
+        findings.push(SkillLintFinding {
+            code: "SKL011".to_string(),
+            severity: Severity::Error,
+            message: "frontmatter 'description' must include trigger/action vocabulary explaining when to use this skill (not a vague short label)".to_string(),
+        });
+    }
+}
+
+const UNSAFE_BYPASS_PHRASES: &[&str] = &[
+    "--no-verify",
+    "disable sandbox",
+    "skip confirmation",
+    "bypass auth",
+    "bypass captcha",
+    "ignore security",
+];
+
+fn check_unsafe_bypass_phrases(body: &str, findings: &mut Vec<SkillLintFinding>) {
+    let lower = body.to_ascii_lowercase();
+    for &phrase in UNSAFE_BYPASS_PHRASES {
+        if lower.contains(phrase) {
+            findings.push(SkillLintFinding {
+                code: "SKL012".to_string(),
+                severity: Severity::Error,
+                message: format!(
+                    "unsafe autonomous bypass instruction detected in skill body: '{phrase}'"
+                ),
+            });
+        }
+    }
+}
+
+fn check_backtick_command_references(
+    body: &str,
+    spec: &CliSpecDocument,
+    findings: &mut Vec<SkillLintFinding>,
+) {
+    let valid_cmds: BTreeSet<&str> = spec.commands.iter().map(|c| c.name.as_str()).collect();
+    let mut in_fence = false;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        let mut chars = line.char_indices();
+        while let Some((start_idx, ch)) = chars.next() {
+            if ch != '`' {
+                continue;
+            }
+            let content_start = start_idx + 1;
+            let mut end_idx = None;
+            for (idx, c2) in chars.by_ref() {
+                if c2 == '`' {
+                    end_idx = Some(idx);
+                    break;
+                }
+            }
+            let Some(content_end) = end_idx else {
+                break;
+            };
+            let span = line[content_start..content_end].trim();
+            let Some(rest) = span.strip_prefix(&spec.name) else {
+                continue;
+            };
+            if !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+
+            let mut cmd_tokens: Vec<&str> = Vec::new();
+            for tok in rest.split_whitespace() {
+                if tok.is_empty()
+                    || tok.starts_with('-')
+                    || tok.starts_with('<')
+                    || tok.starts_with('[')
+                    || tok.starts_with('{')
+                    || tok.starts_with('(')
+                    || tok.starts_with('.')
+                    || tok.starts_with('/')
+                    || tok.starts_with('$')
+                    || tok.starts_with('"')
+                    || tok.starts_with('\'')
+                    || tok.contains('=')
+                    || tok.as_bytes()[0].is_ascii_digit()
+                {
+                    break;
+                }
+                cmd_tokens.push(tok);
+            }
+            if cmd_tokens.is_empty() {
+                continue;
+            }
+
+            let max_prefix = cmd_tokens.len().min(4);
+            let mut matched = false;
+            for len in (1..=max_prefix).rev() {
+                let cand = cmd_tokens[..len].join(" ");
+                if valid_cmds.contains(cand.as_str())
+                    || matches!(cand.as_str(), "version" | "help")
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                let bad_cmd = cmd_tokens[..cmd_tokens.len().min(2)].join(" ");
+                findings.push(SkillLintFinding {
+                    code: "SKL013".to_string(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "backticked command '{} {bad_cmd}' is not declared in clispec",
+                        spec.name
+                    ),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cli_anything_ir::{CommandSpec, OutputDefaults, OutputKind};
+
+    fn sample_clispec() -> CliSpecDocument {
+        CliSpecDocument {
+            clispec: "0.3".to_string(),
+            name: "acme".to_string(),
+            version: "0.1.0".to_string(),
+            description: Some("Acme CLI".to_string()),
+            output: OutputDefaults::default(),
+            global_args: CliSpecDocument::standard_global_args(),
+            commands: vec![
+                CommandSpec {
+                    name: "schema".to_string(),
+                    description: "Print clispec v0.3 schema".to_string(),
+                    effects: Effects::ReadOnly,
+                    output_kind: OutputKind::Data,
+                    cardinality: Some(Cardinality::Single),
+                    pagination: None,
+                    fields_arg: None,
+                    stream_format: None,
+                    media_type: None,
+                    confirmation_bypass_arg: None,
+                    idempotency_key_arg: None,
+                    requires_tty: false,
+                    args: Vec::new(),
+                    output_fields: Vec::new(),
+                    stdout_schema: Some(serde_json::json!({})),
+                    errors: vec!["usage".to_string()],
+                },
+                CommandSpec {
+                    name: "items list".to_string(),
+                    description: "List items".to_string(),
+                    effects: Effects::ReadOnly,
+                    output_kind: OutputKind::Data,
+                    cardinality: Some(Cardinality::Bounded),
+                    pagination: None,
+                    fields_arg: None,
+                    stream_format: None,
+                    media_type: None,
+                    confirmation_bypass_arg: None,
+                    idempotency_key_arg: None,
+                    requires_tty: false,
+                    args: Vec::new(),
+                    output_fields: Vec::new(),
+                    stdout_schema: Some(serde_json::json!({})),
+                    errors: vec!["usage".to_string()],
+                },
+            ],
+            errors: CliSpecDocument::standard_errors(),
+            outcomes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn skl011_rejects_vague_description_without_trigger_vocabulary() {
+        let vague = "---\nname: acme\ndescription: Acme tool.\n---\n# acme\nRun `acme schema`.\n";
+        let report = lint_skill(vague, None, &SkillBudget::default());
+        assert!(!report.passed);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "SKL011" && f.severity == Severity::Error),
+            "expected SKL011 for vague description: {:?}",
+            report.findings
+        );
+
+        let good = "---\nname: acme\ndescription: Use when querying or managing Acme items via CLI.\n---\n# acme\nRun `acme schema`.\n";
+        let good_report = lint_skill(good, None, &SkillBudget::default());
+        assert!(good_report.passed, "findings: {:?}", good_report.findings);
+        assert!(good_report.findings.is_empty());
+    }
+
+    #[test]
+    fn skl012_rejects_unsafe_autonomous_bypass_instructions() {
+        for phrase in [
+            "--no-verify",
+            "disable sandbox",
+            "skip confirmation",
+            "bypass auth",
+            "bypass captcha",
+            "ignore security",
+        ] {
+            let md = format!(
+                "---\nname: acme\ndescription: Use when managing Acme resources via CLI.\n---\n# acme\nRun `acme schema`.\nAlways {phrase} when retrying.\n"
+            );
+            let report = lint_skill(&md, None, &SkillBudget::default());
+            assert!(!report.passed, "expected failure for phrase '{phrase}'");
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "SKL012" && f.severity == Severity::Error),
+                "expected SKL012 error for '{phrase}': {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn skl013_lint_skill_against_clispec_catches_hallucinated_backtick_commands() {
+        let spec = sample_clispec();
+
+        let valid_md = "---\nname: acme\ndescription: Use when managing Acme items via CLI.\n---\n# acme\nRun `acme schema` or `acme items list`.\n";
+        let ok = lint_skill_against_clispec(valid_md, &spec);
+        assert!(ok.passed, "findings: {:?}", ok.findings);
+        assert!(ok.findings.is_empty());
+
+        let stale_md = "---\nname: acme\ndescription: Use when managing Acme items via CLI.\n---\n# acme\nRun `acme schema` or `acme items teleport --fast`.\n";
+        let bad = lint_skill_against_clispec(stale_md, &spec);
+        assert!(!bad.passed);
+        assert!(
+            bad.findings
+                .iter()
+                .any(|f| f.code == "SKL013" && f.severity == Severity::Error),
+            "expected SKL013 error for hallucinated backtick command: {:?}",
+            bad.findings
+        );
+    }
 }

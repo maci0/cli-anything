@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 pub use codegen::enrich_clispec;
 pub use dist::{DistArtifacts, generate_dist_artifacts};
 pub use skill::{
-    SkillBudget, SkillLintFinding, SkillLintReport, lint_skill, render_minimal_skill,
-    render_workflows_reference,
+    SkillBudget, SkillLintFinding, SkillLintReport, lint_skill, lint_skill_against_clispec,
+    render_minimal_skill, render_workflows_reference,
 };
 
 /// Paths and inventory of all artifacts emitted by [`generate_workspace_artifacts`].
@@ -1262,7 +1262,7 @@ mod tests {
         let budget = SkillBudget::default();
 
         // SKL011: Destructive command without --yes or --dry-run
-        let skl011_del = "---\nname: acme-todos\ndescription: Concise desc.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos todos delete --todo-id item_1\n```\n";
+        let skl011_del = "---\nname: acme-todos\ndescription: Use when managing Acme todos via CLI.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos todos delete --todo-id item_1\n```\n";
         let r_del = lint_skill(skl011_del, Some(&spec), &budget);
         assert!(!r_del.passed);
         assert!(
@@ -1275,7 +1275,7 @@ mod tests {
         );
 
         // SKL011: Raw secret flags in argv (--token and --password=)
-        let skl011_sec = "---\nname: acme-todos\ndescription: Concise desc.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos todos list --token my_secret_val\nacme-todos todos list --password=hunter2\n```\n";
+        let skl011_sec = "---\nname: acme-todos\ndescription: Use when managing Acme todos via CLI.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos todos list --token my_secret_val\nacme-todos todos list --password=hunter2\n```\n";
         let r_sec = lint_skill(skl011_sec, Some(&spec), &budget);
         assert!(!r_sec.passed);
         assert_eq!(
@@ -1290,7 +1290,7 @@ mod tests {
         );
 
         // SKL011 safe case: destructive with --yes and login with --token-stdin pass cleanly
-        let skl011_ok = "---\nname: acme-todos\ndescription: Concise desc.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos auth login --token-stdin\nacme-todos todos delete --todo-id item_1 --yes\n```\n";
+        let skl011_ok = "---\nname: acme-todos\ndescription: Use when managing Acme todos via CLI.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n## Recipes\n```sh\nacme-todos auth login --token-stdin\nacme-todos todos delete --todo-id item_1 --yes\n```\n";
         let r_ok = lint_skill(skl011_ok, Some(&spec), &budget);
         assert!(r_ok.passed, "unexpected findings: {:?}", r_ok.findings);
         assert!(!r_ok.findings.iter().any(|f| f.code == "SKL011"));
@@ -1298,7 +1298,7 @@ mod tests {
         // SKL012: Overly verbose prose sentence (> 35 words) emits Warning (not Error)
         let long_sentence = "This overly verbose prose sentence intentionally contains far more than thirty five distinct words so that the ultra terse token economy linter reliably detects bloated documentation paragraphs and emits a warning encouraging authors to tighten every sentence immediately.";
         let skl012 = format!(
-            "---\nname: acme-todos\ndescription: Concise desc.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n{long_sentence}\n"
+            "---\nname: acme-todos\ndescription: Use when managing Acme todos via CLI.\n---\n# acme-todos\nRun `acme-todos schema`.\n\n{long_sentence}\n"
         );
         let r12 = lint_skill(&skl012, Some(&spec), &budget);
         assert!(r12.passed, "SKL012 should be a warning, not an error: {:?}", r12.findings);

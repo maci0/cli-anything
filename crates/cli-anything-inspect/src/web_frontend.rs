@@ -31,12 +31,52 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Default cumulative byte budget across all speculative JS bundle fetches (16 MiB).
+pub const DEFAULT_MAX_TOTAL_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+/// Default wall-clock crawl duration budget in milliseconds (30 seconds).
+pub const DEFAULT_MAX_CRAWL_DURATION_MS: u64 = 30_000;
+
+fn default_max_total_bundle_bytes() -> usize {
+    DEFAULT_MAX_TOTAL_BUNDLE_BYTES
+}
+
+fn default_max_crawl_duration_ms() -> u64 {
+    DEFAULT_MAX_CRAWL_DURATION_MS
+}
+
+/// Explicit deterministic crawl budget caps preventing unbounded speculative chunk fetching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebFrontendCrawlConfig {
+    pub max_bundles: usize,
+    pub max_bundle_bytes: usize,
+    #[serde(default = "default_max_total_bundle_bytes")]
+    pub max_total_bundle_bytes: usize,
+    #[serde(default = "default_max_crawl_duration_ms")]
+    pub max_crawl_duration_ms: u64,
+}
+
+impl Default for WebFrontendCrawlConfig {
+    fn default() -> Self {
+        Self {
+            max_bundles: 48,
+            max_bundle_bytes: 4 * 1024 * 1024,
+            max_total_bundle_bytes: DEFAULT_MAX_TOTAL_BUNDLE_BYTES,
+            max_crawl_duration_ms: DEFAULT_MAX_CRAWL_DURATION_MS,
+        }
+    }
+}
 
 /// Configuration for live web frontend inspection and optional read-only `GET` probing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebFrontendOptions {
     pub max_bundles: usize,
     pub max_bundle_bytes: usize,
+    #[serde(default = "default_max_total_bundle_bytes")]
+    pub max_total_bundle_bytes: usize,
+    #[serde(default = "default_max_crawl_duration_ms")]
+    pub max_crawl_duration_ms: u64,
     pub timeout_secs: u64,
     pub probe_get: bool,
     pub max_probes: usize,
@@ -44,13 +84,80 @@ pub struct WebFrontendOptions {
 
 impl Default for WebFrontendOptions {
     fn default() -> Self {
+        let crawl = WebFrontendCrawlConfig::default();
         Self {
-            max_bundles: 48,
-            max_bundle_bytes: 4 * 1024 * 1024,
+            max_bundles: crawl.max_bundles,
+            max_bundle_bytes: crawl.max_bundle_bytes,
+            max_total_bundle_bytes: crawl.max_total_bundle_bytes,
+            max_crawl_duration_ms: crawl.max_crawl_duration_ms,
             timeout_secs: 15,
             probe_get: false,
             max_probes: 6,
         }
+    }
+}
+
+impl WebFrontendOptions {
+    /// Extracts the bounded speculative crawl budget configuration.
+    pub fn crawl_config(&self) -> WebFrontendCrawlConfig {
+        WebFrontendCrawlConfig {
+            max_bundles: self.max_bundles,
+            max_bundle_bytes: self.max_bundle_bytes,
+            max_total_bundle_bytes: self.max_total_bundle_bytes,
+            max_crawl_duration_ms: self.max_crawl_duration_ms,
+        }
+    }
+}
+
+/// Speculative-fetch accounting and responsiveness telemetry for [`WebFrontendReport`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebFrontendCrawlStats {
+    /// Total unique canonical candidate script/chunk URLs discovered across entry HTML and 1-hop JS bundles.
+    pub bundles_discovered: usize,
+    /// Number of candidate bundles successfully fetched (HTTP 2xx).
+    pub bundles_fetched: usize,
+    /// Number of duplicate candidate URL references eliminated via canonicalization before fetching.
+    pub bundles_deduped: usize,
+    /// Number of candidate bundles skipped because `max_bundles`, `max_total_bundle_bytes`,
+    /// or `max_crawl_duration_ms` was reached.
+    pub bundles_skipped_budget: usize,
+    /// Cumulative response body bytes fetched across all JS bundles.
+    pub total_bundle_bytes: usize,
+    /// Number of fetched bundles that yielded at least one valid API endpoint candidate.
+    pub useful_bundles: usize,
+    /// Wall-clock crawl duration in milliseconds (diagnostic telemetry only; never leaked into
+    /// `TargetSpec` or `clispec.v0.3.json`, and excluded from structural equality comparisons).
+    pub crawl_elapsed_ms: u64,
+}
+
+impl PartialEq for WebFrontendCrawlStats {
+    fn eq(&self, other: &Self) -> bool {
+        self.bundles_discovered == other.bundles_discovered
+            && self.bundles_fetched == other.bundles_fetched
+            && self.bundles_deduped == other.bundles_deduped
+            && self.bundles_skipped_budget == other.bundles_skipped_budget
+            && self.total_bundle_bytes == other.total_bundle_bytes
+            && self.useful_bundles == other.useful_bundles
+    }
+}
+
+impl Eq for WebFrontendCrawlStats {}
+
+impl WebFrontendCrawlStats {
+    /// Returns speculative-fetch precision (`useful_bundles / bundles_fetched`) in `[0.0, 1.0]`,
+    /// or `None` when zero bundles were fetched (never `NaN` or `inf`).
+    pub fn precision(&self) -> Option<f64> {
+        if self.bundles_fetched == 0 {
+            return None;
+        }
+        let ratio = (self.useful_bundles as f64) / (self.bundles_fetched as f64);
+        Some(ratio.clamp(0.0, 1.0))
+    }
+
+    /// Returns speculative-fetch precision as a finite `f64` in `[0.0, 1.0]`, returning `0.0`
+    /// when zero bundles were fetched (never `NaN`).
+    pub fn precision_or_zero(&self) -> f64 {
+        self.precision().unwrap_or(0.0)
     }
 }
 
@@ -66,6 +173,8 @@ pub struct WebFrontendReport {
     pub graphql_operations: Vec<JsGraphqlOperation>,
     #[serde(default)]
     pub auth_detected: AuthFlow,
+    #[serde(default)]
+    pub crawl_stats: WebFrontendCrawlStats,
 }
 
 /// HTTP response returned by a [`WebFetcher`] implementation.
@@ -334,10 +443,55 @@ fn is_ignored_script_path(path: &str) -> bool {
         || lower.ends_with("/fbevents.js")
 }
 
+/// Canonicalizes a candidate bundle/chunk URL prior to deduplication and fetching:
+/// - Strips URL fragments (`#...`)
+/// - Removes redundant trailing slashes on non-root paths
+/// - Sorts query parameters deterministically and drops empty queries (`?`)
+/// - Normalizes scheme/host casing and default ports via `url::Url`
+pub(crate) fn canonicalize_bundle_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    parsed.set_fragment(None);
+
+    let path = parsed.path().to_string();
+    if path.len() > 1 && path.ends_with('/') {
+        let stripped = path.trim_end_matches('/');
+        if stripped.is_empty() {
+            parsed.set_path("/");
+        } else {
+            parsed.set_path(stripped);
+        }
+    }
+
+    if parsed.query().is_some() {
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if pairs.is_empty() {
+            parsed.set_query(None);
+        } else {
+            pairs.sort();
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+    }
+
+    parsed.to_string()
+}
+
 /// Extracts `<script ... src="...">` and `<link ... rel="modulepreload" href="...">` URLs
 /// from HTML, resolves relative paths against `entry_url`, filters analytics/tracker/ad/font/CDN
-/// library hosts, deduplicates, and sorts deterministically.
+/// library hosts, canonicalizes, deduplicates, and sorts deterministically.
 pub fn extract_script_urls(entry_url: &str, html: &str) -> Vec<String> {
+    let urls: BTreeSet<String> = extract_script_urls_raw(entry_url, html).into_iter().collect();
+    urls.into_iter().collect()
+}
+
+/// Extracts all canonicalized script/modulepreload candidate URLs from HTML without deduplicating,
+/// allowing callers to count duplicate references prior to fetching.
+fn extract_script_urls_raw(entry_url: &str, html: &str) -> Vec<String> {
     static SCRIPT_TAG_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static SRC_ATTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static LINK_TAG_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -348,7 +502,7 @@ pub fn extract_script_urls(entry_url: &str, html: &str) -> Vec<String> {
     let Ok(base) = url::Url::parse(entry_url) else {
         return Vec::new();
     };
-    let mut urls = BTreeSet::new();
+    let mut urls = Vec::new();
 
     // 1. <script ... src="...">
     if let Some(tag_re) = SCRIPT_TAG_RE
@@ -368,7 +522,7 @@ pub fn extract_script_urls(entry_url: &str, html: &str) -> Vec<String> {
                     .or_else(|| src_cap.get(2))
                     .or_else(|| src_cap.get(3))
             {
-                maybe_insert_script_url(&base, raw_src.as_str().trim(), &mut urls);
+                maybe_push_script_url(&base, raw_src.as_str().trim(), &mut urls);
             }
         }
     }
@@ -435,13 +589,13 @@ pub fn extract_script_urls(entry_url: &str, html: &str) -> Vec<String> {
                         || path_part.ends_with(".mjs")
                 };
                 if is_modulepreload || is_as_script || is_ts_or_js_asset {
-                    maybe_insert_script_url(&base, href_trimmed, &mut urls);
+                    maybe_push_script_url(&base, href_trimmed, &mut urls);
                 }
             }
         }
     }
 
-    urls.into_iter().collect()
+    urls
 }
 
 /// Extracts HTMX `hx-get`/`hx-post`/`hx-put`/`hx-patch`/`hx-delete` attributes (and `data-hx-*`)
@@ -564,7 +718,7 @@ pub(crate) fn extract_html_hypermedia_endpoints(
     out
 }
 
-fn maybe_insert_script_url(base: &url::Url, raw: &str, out: &mut BTreeSet<String>) {
+fn maybe_push_script_url(base: &url::Url, raw: &str, out: &mut Vec<String>) {
     if raw.is_empty() || raw.starts_with("data:") || raw.starts_with("javascript:") {
         return;
     }
@@ -582,7 +736,7 @@ fn maybe_insert_script_url(base: &url::Url, raw: &str, out: &mut BTreeSet<String
     if is_ignored_script_path(resolved.path()) {
         return;
     }
-    out.insert(resolved.to_string());
+    out.push(canonicalize_bundle_url(resolved.as_str()));
 }
 
 /// Inspects a live web frontend URL using [`CurlWebFetcher`].
@@ -599,6 +753,9 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     opts: &WebFrontendOptions,
     fetcher: &F,
 ) -> Result<WebFrontendReport, ToolError> {
+    let crawl_start = Instant::now();
+    let crawl_cfg = opts.crawl_config();
+
     let parsed_entry = url::Url::parse(entry_url).map_err(|e| {
         ToolError::new(
             ErrorKind::Usage,
@@ -618,7 +775,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     let html_resp = fetcher.fetch(
         entry_url,
         Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
-        opts.max_bundle_bytes,
+        crawl_cfg.max_bundle_bytes,
         opts.timeout_secs,
     )?;
     check_bot_challenge_with_ctype(
@@ -635,7 +792,19 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     }
 
     let hydration = extract_web_hydration(&html_resp.body);
-    let script_urls = extract_script_urls(entry_url, &html_resp.body);
+
+    let mut crawl_stats = WebFrontendCrawlStats::default();
+    let mut seen_urls: BTreeSet<String> = BTreeSet::new();
+    let mut unique_hop0_urls: Vec<String> = Vec::new();
+    for raw_url in extract_script_urls_raw(entry_url, &html_resp.body) {
+        let canon = canonicalize_bundle_url(&raw_url);
+        if seen_urls.insert(canon.clone()) {
+            crawl_stats.bundles_discovered += 1;
+            unique_hop0_urls.push(canon);
+        } else {
+            crawl_stats.bundles_deduped += 1;
+        }
+    }
 
     let mut bundles_fetched = Vec::new();
     let mut api_origins = BTreeSet::new();
@@ -711,22 +880,22 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     }
 
     // Prioritize entry scripts (e.g. `/entry/`, `app.`, `main.`, `index.`) deterministically ahead
-    // of generic preloaded chunks when `script_urls.len() > opts.max_bundles`, and reserve up to
-    // 1/4 of the bundle budget (max 8) for 1-hop Vite/Nuxt/Rollup/SvelteKit dynamic chunks.
-    let ordered_hop0 = prioritize_hop0_scripts(&script_urls);
-    let hop1_reserve = if ordered_hop0.len() > opts.max_bundles && opts.max_bundles >= 4 {
-        (opts.max_bundles / 4).min(8)
+    // of generic preloaded chunks when `unique_hop0_urls.len() > crawl_cfg.max_bundles`, and reserve
+    // up to 1/4 of the bundle budget (max 8) for 1-hop Vite/Nuxt/Rollup/SvelteKit dynamic chunks.
+    let ordered_hop0 = prioritize_hop0_scripts(&unique_hop0_urls);
+    let hop1_reserve = if ordered_hop0.len() > crawl_cfg.max_bundles && crawl_cfg.max_bundles >= 4 {
+        (crawl_cfg.max_bundles / 4).min(8)
     } else {
         0
     };
-    let hop0_initial_cap = opts.max_bundles.saturating_sub(hop1_reserve);
+    let hop0_initial_cap = crawl_cfg.max_bundles.saturating_sub(hop1_reserve);
 
-    let mut attempted_urls: BTreeSet<String> = BTreeSet::new();
     let mut hop1_chunk_urls: BTreeSet<String> = BTreeSet::new();
     let mut deferred_hop0: Vec<String> = Vec::new();
 
-    // Helper closure-style macro/loop: process one fetched JS bundle.
-    let mut process_bundle = |bundle_url: &str, body: &str| {
+    // Helper closure: process one fetched JS bundle and return whether it yielded >=1 endpoint.
+    let mut process_bundle = |bundle_url: &str, body: &str| -> bool {
+        let mut yielded_endpoint = false;
         auth_signals.scan_source(body);
         for origin in extract_declared_api_origins(body, &entry_host) {
             if is_valid_api_origin(&origin) {
@@ -771,6 +940,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                         clean_path,
                         format!("ast:{}:{}", filename, cand.call_site),
                     );
+                    yielded_endpoint = true;
                 }
             }
         }
@@ -793,6 +963,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                     "string_literal" | "template_literal" | "absolute_url" | "api_origin_url"
                 ) && ast_resolved_paths.contains(&clean_path)
                 {
+                    yielded_endpoint = true;
                     continue;
                 }
                 let method = if is_ws_url {
@@ -806,23 +977,40 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                     clean_path,
                     format!("bundle:{}:{}", filename, cand.call_site),
                 );
+                yielded_endpoint = true;
             }
         }
+        yielded_endpoint
     };
 
-    // Pass 1: Fetch hop-0 scripts up to `hop0_initial_cap`.
+    let is_budget_exhausted = |fetched: usize, total_bytes: usize, max_bundles_cap: usize| -> bool {
+        fetched >= max_bundles_cap
+            || total_bytes >= crawl_cfg.max_total_bundle_bytes
+            || crawl_start.elapsed().as_millis() >= u128::from(crawl_cfg.max_crawl_duration_ms)
+    };
+
+    // Pass 1: Fetch hop-0 scripts up to `hop0_initial_cap` within total byte/time budgets.
     for bundle_url in ordered_hop0 {
+        if is_budget_exhausted(
+            bundles_fetched.len(),
+            crawl_stats.total_bundle_bytes,
+            crawl_cfg.max_bundles,
+        ) {
+            crawl_stats.bundles_skipped_budget += 1;
+            continue;
+        }
         if bundles_fetched.len() >= hop0_initial_cap {
             deferred_hop0.push(bundle_url);
             continue;
         }
-        if !attempted_urls.insert(bundle_url.clone()) {
-            continue;
-        }
+        let remaining_bytes = crawl_cfg
+            .max_total_bundle_bytes
+            .saturating_sub(crawl_stats.total_bundle_bytes);
+        let per_fetch_max_bytes = crawl_cfg.max_bundle_bytes.min(remaining_bytes);
         let resp = match fetcher.fetch(
             &bundle_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
-            opts.max_bundle_bytes,
+            per_fetch_max_bytes,
             opts.timeout_secs,
         ) {
             Ok(r) => r,
@@ -832,27 +1020,43 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         if !(200..300).contains(&resp.status) {
             continue;
         }
+        crawl_stats.total_bundle_bytes = crawl_stats
+            .total_bundle_bytes
+            .saturating_add(resp.body.len());
         bundles_fetched.push(bundle_url.clone());
-        for chunk_url in extract_dynamic_chunk_urls(&bundle_url, &resp.body, &entry_host) {
-            if !attempted_urls.contains(&chunk_url) {
-                hop1_chunk_urls.insert(chunk_url);
+        crawl_stats.bundles_fetched = bundles_fetched.len();
+        for raw_chunk_url in extract_dynamic_chunk_urls_raw(&bundle_url, &resp.body, &entry_host) {
+            let canon = canonicalize_bundle_url(&raw_chunk_url);
+            if seen_urls.insert(canon.clone()) {
+                crawl_stats.bundles_discovered += 1;
+                hop1_chunk_urls.insert(canon);
+            } else {
+                crawl_stats.bundles_deduped += 1;
             }
         }
-        process_bundle(&bundle_url, &resp.body);
+        if process_bundle(&bundle_url, &resp.body) {
+            crawl_stats.useful_bundles += 1;
+        }
     }
 
-    // Pass 2: Follow 1-hop dynamic/static JS chunks discovered in hop-0 bundles (capped by `opts.max_bundles`).
+    // Pass 2: Follow 1-hop dynamic/static JS chunks discovered in hop-0 bundles within budgets.
     for chunk_url in hop1_chunk_urls {
-        if bundles_fetched.len() >= opts.max_bundles {
-            break;
-        }
-        if !attempted_urls.insert(chunk_url.clone()) {
+        if is_budget_exhausted(
+            bundles_fetched.len(),
+            crawl_stats.total_bundle_bytes,
+            crawl_cfg.max_bundles,
+        ) {
+            crawl_stats.bundles_skipped_budget += 1;
             continue;
         }
+        let remaining_bytes = crawl_cfg
+            .max_total_bundle_bytes
+            .saturating_sub(crawl_stats.total_bundle_bytes);
+        let per_fetch_max_bytes = crawl_cfg.max_bundle_bytes.min(remaining_bytes);
         let resp = match fetcher.fetch(
             &chunk_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
-            opts.max_bundle_bytes,
+            per_fetch_max_bytes,
             opts.timeout_secs,
         ) {
             Ok(r) => r,
@@ -862,22 +1066,34 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         if !(200..300).contains(&resp.status) {
             continue;
         }
+        crawl_stats.total_bundle_bytes = crawl_stats
+            .total_bundle_bytes
+            .saturating_add(resp.body.len());
         bundles_fetched.push(chunk_url.clone());
-        process_bundle(&chunk_url, &resp.body);
+        crawl_stats.bundles_fetched = bundles_fetched.len();
+        if process_bundle(&chunk_url, &resp.body) {
+            crawl_stats.useful_bundles += 1;
+        }
     }
 
     // Pass 3: If hop-1 chunks did not consume the remaining budget, fetch deferred hop-0 scripts.
     for bundle_url in deferred_hop0 {
-        if bundles_fetched.len() >= opts.max_bundles {
-            break;
-        }
-        if !attempted_urls.insert(bundle_url.clone()) {
+        if is_budget_exhausted(
+            bundles_fetched.len(),
+            crawl_stats.total_bundle_bytes,
+            crawl_cfg.max_bundles,
+        ) {
+            crawl_stats.bundles_skipped_budget += 1;
             continue;
         }
+        let remaining_bytes = crawl_cfg
+            .max_total_bundle_bytes
+            .saturating_sub(crawl_stats.total_bundle_bytes);
+        let per_fetch_max_bytes = crawl_cfg.max_bundle_bytes.min(remaining_bytes);
         let resp = match fetcher.fetch(
             &bundle_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
-            opts.max_bundle_bytes,
+            per_fetch_max_bytes,
             opts.timeout_secs,
         ) {
             Ok(r) => r,
@@ -887,13 +1103,21 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         if !(200..300).contains(&resp.status) {
             continue;
         }
+        crawl_stats.total_bundle_bytes = crawl_stats
+            .total_bundle_bytes
+            .saturating_add(resp.body.len());
         bundles_fetched.push(bundle_url.clone());
-        process_bundle(&bundle_url, &resp.body);
+        crawl_stats.bundles_fetched = bundles_fetched.len();
+        if process_bundle(&bundle_url, &resp.body) {
+            crawl_stats.useful_bundles += 1;
+        }
     }
 
     let endpoints = deduplicate_structural_candidates(endpoint_map.into_values().collect());
     auth_signals.scan_endpoints(&endpoints, &entry_origin);
     let auth_detected = auth_signals.into_auth_flow("API");
+    crawl_stats.crawl_elapsed_ms =
+        u64::try_from(crawl_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(WebFrontendReport {
         entry_url: entry_url.to_string(),
@@ -903,6 +1127,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         hydration,
         graphql_operations: graphql_ops.into_iter().collect(),
         auth_detected,
+        crawl_stats,
     })
 }
 
@@ -927,10 +1152,13 @@ fn prioritize_hop0_scripts(urls: &[String]) -> Vec<String> {
     high.into_iter().chain(normal).collect()
 }
 
-/// Extracts 1-hop Vite/Nuxt/Rollup/SvelteKit/Remix dynamic `import(...)`, relative ES `from "..."`,
-/// and framework chunk path references from a JS bundle, resolving relative to `bundle_url`
-/// and restricting to the first-party host/registrable domain.
-pub(crate) fn extract_dynamic_chunk_urls(
+/// Extracts all canonicalized 1-hop Vite/Nuxt/Rollup/SvelteKit/Remix dynamic `import(...)`,
+/// relative ES `from "..."`, and framework chunk path references from a JS bundle, resolving
+/// relative to `bundle_url` and restricting to the first-party host/registrable domain.
+///
+/// Deduplicates only overlapping regex spans (not distinct reference occurrences) so callers can
+/// accurately count deduplicated references prior to fetching.
+fn extract_dynamic_chunk_urls_raw(
     bundle_url: &str,
     source: &str,
     entry_host: &str,
@@ -943,14 +1171,15 @@ pub(crate) fn extract_dynamic_chunk_urls(
         return Vec::new();
     };
     let entry_reg = registrable_domain(entry_host);
-    let mut out = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut seen_spans: BTreeSet<(usize, usize)> = BTreeSet::new();
 
     let regexes = [
         // Dynamic ES import("./chunk.js"), import('../nodes/1.js'), import(`./route.ts`)
         DYNAMIC_IMPORT_RE
             .get_or_init(|| {
                 Regex::new(
-                    r#"\bimport\s*\(\s*["'`]([^"'`\s()${}]+\.(?:m?js|m?ts)(?:\?[^"'`\s()]*)?)["'`]\s*\)"#,
+                    r#"\bimport\s*\(\s*["'`]([^"'`\s()${}]+\.(?:m?js|m?ts)(?:\?[^"'`\s()#]*)?(?:#[^"'`\s()]*)?)["'`]\s*\)"#,
                 )
                 .ok()
             })
@@ -959,7 +1188,7 @@ pub(crate) fn extract_dynamic_chunk_urls(
         RELATIVE_FROM_RE
             .get_or_init(|| {
                 Regex::new(
-                    r#"\bfrom\s*["'](\.\.?/[^"'\s]+\.(?:m?js|m?ts)(?:\?[^"'\s]*)?)["']"#,
+                    r#"\bfrom\s*["'](\.\.?/[^"'\s]+\.(?:m?js|m?ts)(?:\?[^"'\s#]*)?(?:#[^"'\s]*)?)["']"#,
                 )
                 .ok()
             })
@@ -968,7 +1197,7 @@ pub(crate) fn extract_dynamic_chunk_urls(
         FRAMEWORK_CHUNK_RE
             .get_or_init(|| {
                 Regex::new(
-                    r#"["'](/(?:_nuxt|_assets|_app/immutable|assets|build)/[A-Za-z0-9_./-]+\.(?:m?js|m?ts))["']"#,
+                    r#"["'](/(?:_nuxt|_assets|_app/immutable|assets|build)/[A-Za-z0-9_./-]+\.(?:m?js|m?ts)(?:\?[^"'\s#]*)?(?:#[^"'\s]*)?)["']"#,
                 )
                 .ok()
             })
@@ -978,6 +1207,9 @@ pub(crate) fn extract_dynamic_chunk_urls(
     for re in regexes.into_iter().flatten() {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
+                if !seen_spans.insert((m.start(), m.end())) {
+                    continue;
+                }
                 let raw = m.as_str().trim();
                 if raw.is_empty() || raw.len() > 220 || raw.contains("${") {
                     continue;
@@ -1002,12 +1234,12 @@ pub(crate) fn extract_dynamic_chunk_urls(
                 if is_ignored_script_path(resolved.path()) {
                     continue;
                 }
-                out.insert(resolved.to_string());
+                out.push(canonicalize_bundle_url(resolved.as_str()));
             }
         }
     }
 
-    out.into_iter().collect()
+    out
 }
 
 #[derive(Debug, Default)]
@@ -3707,5 +3939,281 @@ const cross="https://api.acme.test/v1/status";
             .find(|e| e.path_template == "/api/v1/status")
             .expect("missing /api/v1/status");
         assert_eq!(status_ep.method, "GET");
+    }
+
+    struct RecordingMockWebFetcher {
+        inner: MockWebFetcher,
+        fetched_urls: std::cell::RefCell<Vec<String>>,
+        delay_ms: u64,
+    }
+
+    impl RecordingMockWebFetcher {
+        fn new(inner: MockWebFetcher) -> Self {
+            Self {
+                inner,
+                fetched_urls: std::cell::RefCell::new(Vec::new()),
+                delay_ms: 0,
+            }
+        }
+
+        fn with_delay_ms(mut self, delay_ms: u64) -> Self {
+            self.delay_ms = delay_ms;
+            self
+        }
+
+        fn fetched_urls(&self) -> Vec<String> {
+            self.fetched_urls.borrow().clone()
+        }
+    }
+
+    impl WebFetcher for RecordingMockWebFetcher {
+        fn fetch(
+            &self,
+            url: &str,
+            accept: Option<&str>,
+            max_bytes: usize,
+            timeout_secs: u64,
+        ) -> Result<WebResponse, ToolError> {
+            self.fetched_urls.borrow_mut().push(url.to_string());
+            if self.delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+            }
+            self.inner.fetch(url, accept, max_bytes, timeout_secs)
+        }
+    }
+
+    #[test]
+    fn speculative_crawl_canonicalizes_and_deduplicates_urls_before_fetching() {
+        let mut inner = MockWebFetcher::new();
+        inner.insert_ok(
+            "https://dedup.test/",
+            "text/html",
+            r#"<!doctype html><html><head>
+                <link rel="modulepreload" href="/assets/app.js">
+                <script type="module" src="/assets/app.js#top"></script>
+                <script type="module" src="/assets/app.js/"></script>
+                <script type="module" src="/assets/app.js?"></script>
+                <script type="module" src="/assets/query.js?b=2&a=1"></script>
+                <script type="module" src="/assets/query.js?a=1&b=2#frag"></script>
+            </head><body></body></html>"#,
+        );
+        inner.insert_ok(
+            "https://dedup.test/assets/app.js",
+            "application/javascript",
+            r#"
+                const dupHop0 = () => import("./app.js#again");
+                const hop1A = () => import("./chunk.js?z=9&k=1");
+                const hop1B = () => import("./chunk.js?k=1&z=9#dup");
+                export const listUsers = () => fetch("/api/v1/users");
+            "#,
+        );
+        inner.insert_ok(
+            "https://dedup.test/assets/query.js?a=1&b=2",
+            "application/javascript",
+            r#"export const noop = () => console.log("ui-only");"#,
+        );
+        inner.insert_ok(
+            "https://dedup.test/assets/chunk.js?k=1&z=9",
+            "application/javascript",
+            r#"export const listOrders = () => fetch("/api/v1/orders");"#,
+        );
+
+        let fetcher = RecordingMockWebFetcher::new(inner);
+        let report = inspect_web_frontend_with(
+            "https://dedup.test/",
+            &WebFrontendOptions::default(),
+            &fetcher,
+        )
+        .unwrap();
+
+        // Entry HTML + 3 unique canonical bundles (app.js, query.js?a=1&b=2, chunk.js?k=1&z=9).
+        let all_fetches = fetcher.fetched_urls();
+        let unique_fetches: BTreeSet<&str> = all_fetches.iter().map(String::as_str).collect();
+        assert_eq!(
+            all_fetches.len(),
+            unique_fetches.len(),
+            "fetcher must never receive duplicate URLs: {all_fetches:?}"
+        );
+        assert_eq!(report.crawl_stats.bundles_discovered, 3);
+        assert_eq!(report.crawl_stats.bundles_fetched, 3);
+        // 3 duplicate app.js refs in HTML + 1 duplicate query.js ref in HTML
+        // + 1 hop-1 ref back to app.js + 1 duplicate hop-1 ref to chunk.js = 6 deduped refs.
+        assert_eq!(report.crawl_stats.bundles_deduped, 6);
+        assert_eq!(report.crawl_stats.bundles_skipped_budget, 0);
+        // app.js and chunk.js yielded endpoints; query.js was UI-only -> 2 / 3 useful.
+        assert_eq!(report.crawl_stats.useful_bundles, 2);
+        let prec = report.crawl_stats.precision().expect("precision must be Some");
+        assert!((prec - (2.0 / 3.0)).abs() < 1e-9, "unexpected precision: {prec}");
+    }
+
+    #[test]
+    fn speculative_crawl_byte_and_duration_budgets_cap_fetches_and_count_skips() {
+        let mut inner = MockWebFetcher::new();
+        inner.insert_ok(
+            "https://budget.test/",
+            "text/html",
+            r#"<!doctype html><html><head>
+                <script src="/assets/a.js"></script>
+                <script src="/assets/b.js"></script>
+                <script src="/assets/c.js"></script>
+                <script src="/assets/d.js"></script>
+            </head><body></body></html>"#,
+        );
+        let body_a = format!(
+            "export const a = () => fetch('/api/v1/a'); // {}",
+            "x".repeat(60)
+        );
+        let body_b = format!(
+            "export const b = () => fetch('/api/v1/b'); // {}",
+            "y".repeat(60)
+        );
+        let body_c = format!(
+            "export const c = () => fetch('/api/v1/c'); // {}",
+            "z".repeat(60)
+        );
+        let body_d = format!(
+            "export const d = () => fetch('/api/v1/d'); // {}",
+            "w".repeat(60)
+        );
+        let expected_two_bytes = body_a.len() + body_b.len();
+        inner.insert_ok("https://budget.test/assets/a.js", "application/javascript", &body_a);
+        inner.insert_ok("https://budget.test/assets/b.js", "application/javascript", &body_b);
+        inner.insert_ok("https://budget.test/assets/c.js", "application/javascript", &body_c);
+        inner.insert_ok("https://budget.test/assets/d.js", "application/javascript", &body_d);
+
+        // Byte budget allows fetching a.js and b.js (crossing 150 bytes), then skips c.js and d.js.
+        let byte_opts = WebFrontendOptions {
+            max_total_bundle_bytes: 150,
+            ..WebFrontendOptions::default()
+        };
+        let fetcher = RecordingMockWebFetcher::new(inner);
+        let report =
+            inspect_web_frontend_with("https://budget.test/", &byte_opts, &fetcher).unwrap();
+
+        assert_eq!(report.crawl_stats.bundles_discovered, 4);
+        assert_eq!(report.crawl_stats.bundles_fetched, 2);
+        assert_eq!(report.crawl_stats.bundles_skipped_budget, 2);
+        assert_eq!(report.crawl_stats.total_bundle_bytes, expected_two_bytes);
+        assert_eq!(report.bundles_fetched.len(), 2);
+        let fetched = fetcher.fetched_urls();
+        assert!(!fetched.iter().any(|u| u.ends_with("/c.js") || u.ends_with("/d.js")));
+
+        // Duration budget of 0 ms must immediately skip all 4 speculative bundles.
+        let mut inner_time = MockWebFetcher::new();
+        inner_time.insert_ok(
+            "https://budget.test/",
+            "text/html",
+            r#"<!doctype html><html><head>
+                <script src="/assets/a.js"></script>
+                <script src="/assets/b.js"></script>
+            </head><body></body></html>"#,
+        );
+        inner_time.insert_ok("https://budget.test/assets/a.js", "application/javascript", &body_a);
+        inner_time.insert_ok("https://budget.test/assets/b.js", "application/javascript", &body_b);
+        let time_opts = WebFrontendOptions {
+            max_crawl_duration_ms: 0,
+            ..WebFrontendOptions::default()
+        };
+        let time_fetcher = RecordingMockWebFetcher::new(inner_time);
+        let time_report =
+            inspect_web_frontend_with("https://budget.test/", &time_opts, &time_fetcher).unwrap();
+        assert_eq!(time_report.crawl_stats.bundles_fetched, 0);
+        assert_eq!(time_report.crawl_stats.bundles_skipped_budget, 2);
+        assert_eq!(time_fetcher.fetched_urls(), vec!["https://budget.test/"]);
+    }
+
+    #[test]
+    fn crawl_stats_precision_handles_zero_fetched_bundles_without_nan() {
+        let empty = WebFrontendCrawlStats::default();
+        assert_eq!(empty.precision(), None);
+        assert_eq!(empty.precision_or_zero(), 0.0);
+        assert!(!empty.precision_or_zero().is_nan());
+
+        // Also verify end-to-end via inspect_web_frontend_with on a script-free page.
+        let mut fetcher = MockWebFetcher::new();
+        fetcher.insert_ok(
+            "https://static.test/",
+            "text/html",
+            r#"<!doctype html><html><body><form method="POST" action="/api/v1/contact"></form></body></html>"#,
+        );
+        let report = inspect_web_frontend_with(
+            "https://static.test/",
+            &WebFrontendOptions::default(),
+            &fetcher,
+        )
+        .unwrap();
+        assert_eq!(report.crawl_stats.bundles_fetched, 0);
+        assert_eq!(report.crawl_stats.useful_bundles, 0);
+        assert_eq!(report.crawl_stats.precision(), None);
+        assert_eq!(report.crawl_stats.precision_or_zero(), 0.0);
+        assert!(!report.crawl_stats.precision_or_zero().is_nan());
+    }
+
+    #[test]
+    fn crawl_elapsed_ms_never_leaks_into_synthesized_target_spec_or_clispec() {
+        let build_fetcher = || {
+            let mut inner = MockWebFetcher::new();
+            inner.insert_ok(
+                "https://determ.test/",
+                "text/html",
+                r#"<!doctype html><html><head>
+                    <script type="module" src="/assets/app.js"></script>
+                </head><body></body></html>"#,
+            );
+            inner.insert_ok(
+                "https://determ.test/assets/app.js",
+                "application/javascript",
+                r#"export const getHealth = () => fetch("/api/v1/health");"#,
+            );
+            inner
+        };
+
+        let fast_fetcher = RecordingMockWebFetcher::new(build_fetcher());
+        let slow_fetcher = RecordingMockWebFetcher::new(build_fetcher()).with_delay_ms(5);
+
+        let report_fast = inspect_web_frontend_with(
+            "https://determ.test/",
+            &WebFrontendOptions::default(),
+            &fast_fetcher,
+        )
+        .unwrap();
+        let report_slow = inspect_web_frontend_with(
+            "https://determ.test/",
+            &WebFrontendOptions::default(),
+            &slow_fetcher,
+        )
+        .unwrap();
+        assert!(report_slow.crawl_stats.crawl_elapsed_ms >= 5);
+        // Structural equality of reports remains deterministic across different timings.
+        assert_eq!(report_fast, report_slow);
+
+        let bundle_fast = synthesize_from_web_url_with(
+            "determ-cli",
+            "https://determ.test/",
+            &WebFrontendOptions::default(),
+            PolicyMode::CleanRoom,
+            &fast_fetcher,
+        )
+        .unwrap();
+        let bundle_slow = synthesize_from_web_url_with(
+            "determ-cli",
+            "https://determ.test/",
+            &WebFrontendOptions::default(),
+            PolicyMode::CleanRoom,
+            &slow_fetcher,
+        )
+        .unwrap();
+
+        let target_fast_json = serde_json::to_string_pretty(&bundle_fast.target).unwrap();
+        let target_slow_json = serde_json::to_string_pretty(&bundle_slow.target).unwrap();
+        assert_eq!(target_fast_json, target_slow_json);
+        assert!(!target_fast_json.contains("crawl_elapsed_ms"));
+
+        let clispec_fast = compile_target_to_clispec(&bundle_fast.target);
+        let clispec_slow = compile_target_to_clispec(&bundle_slow.target);
+        let clispec_fast_json = serde_json::to_string_pretty(&clispec_fast).unwrap();
+        let clispec_slow_json = serde_json::to_string_pretty(&clispec_slow).unwrap();
+        assert_eq!(clispec_fast_json, clispec_slow_json);
+        assert!(!clispec_fast_json.contains("crawl_elapsed_ms"));
     }
 }

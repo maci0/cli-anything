@@ -1,15 +1,275 @@
-//! R4 Gauntlet Resilience: TOCTOU-checked atomic file writes, RAII advisory workspace
-//! lockfiles, and size-bounded JSONL execution checkpoints.
+//! R4 Gauntlet Resilience & Policy #2: Symlink/FIFO-safe regular file opens,
+//! TOCTOU-checked atomic private file writes, cross-platform RAII workspace lockfiles
+//! with in-process realpath contention registry, and size-bounded JSONL execution checkpoints.
 
 use cli_anything_evidence::{ErrorKind, ToolError};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 const MAX_CHECKPOINTS_BYTES: usize = 1024 * 1024; // 1 MiB hard bound
 static SAFE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Sysexits `EX_TEMPFAIL` exit code (75) returned on workspace lock contention.
+pub const EX_TEMPFAIL: i32 = 75;
+
+static HELD_LOCKS: LazyLock<Mutex<BTreeSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+/// Typed error returned by [`WorkspaceLock::acquire`].
+#[derive(Debug)]
+pub enum LockError {
+    /// Another holder (in-process or another live process) currently owns the lock.
+    Busy { path: PathBuf },
+    /// Underlying filesystem I/O failure while creating or writing the lockfile.
+    Io { path: PathBuf, source: io::Error },
+}
+
+impl LockError {
+    /// Returns the conventional CLI exit code (`75` / `EX_TEMPFAIL` for [`Self::Busy`]).
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Busy { .. } => EX_TEMPFAIL,
+            Self::Io { .. } => 1,
+        }
+    }
+}
+
+impl fmt::Display for LockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy { path } => write!(f, "workspace lock '{}' is busy", path.display()),
+            Self::Io { path, source } => {
+                write!(f, "failed to manage workspace lock '{}': {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for LockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Busy { .. } => None,
+            Self::Io { source, .. } => Some(source),
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_OPEN_REGULAR_FLAGS: i32 = 0o0100000 | 0o0004000 | 0o2000000; // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_OPEN_REGULAR_FLAGS: i32 = 0o0400000 | 0o0004000 | 0o2000000; // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+
+#[cfg(target_os = "macos")]
+const UNIX_OPEN_REGULAR_FLAGS: i32 = 0x0100 | 0x0004 | 0x1000000; // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const UNIX_OPEN_REGULAR_FLAGS: i32 = 0;
+
+/// Opens `path` for reading only if it is a regular file, rejecting symlinks, FIFOs,
+/// sockets, devices, and directories atomically without TOCTOU races.
+///
+/// On Linux and macOS, opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifies
+/// `file.metadata()?.file_type().is_file()` on the opened descriptor (`fstat`).
+pub fn open_read_regular(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_OPEN_REGULAR_FLAGS != 0 {
+            opts.custom_flags(UNIX_OPEN_REGULAR_FLAGS);
+        } else {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refused to open non-regular file '{}'", path.display()),
+                ));
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refused to open non-regular file '{}'", path.display()),
+            ));
+        }
+    }
+
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refused to read non-regular file (FIFO/directory/device/socket) '{}'",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+/// Safely opens `path` via [`open_read_regular`] and reads at most `max_bytes` bytes.
+///
+/// Returns `ErrorKind::InvalidData` if the file exceeds `max_bytes`.
+pub fn read_regular_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = open_read_regular(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' ({} bytes) exceeds maximum allowed size of {max_bytes} bytes",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+
+    let cap = usize::try_from(meta.len()).unwrap_or(max_bytes).min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' grew beyond maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+fn ensure_not_symlink_or_special_io(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refused to write through symlink '{}'", path.display()),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if ft.is_fifo() || ft.is_socket() || ft.is_char_device() || ft.is_block_device() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refused to write to special file (FIFO/socket/device) '{}'",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            if !ft.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refused to overwrite non-regular file '{}'", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically writes `bytes` to `path` with strict private permissions:
+/// - Refuses symlinks, FIFOs, sockets, devices, and directories.
+/// - Creates missing parent directories with mode `0o700` on Unix.
+/// - Writes a unique sibling temporary file with mode `0o600` on Unix, calls `sync_all()`,
+///   re-verifies destination metadata, and atomically renames into place.
+pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    ensure_not_symlink_or_special_io(path)?;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let parent_existed = parent.exists();
+    if !parent_existed {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let seq = SAFE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let mut file = open_opts.open(&tmp_path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+
+    if let Err(e) = ensure_not_symlink_or_special_io(path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
 
 /// Checks `path` using `symlink_metadata` and refuses symlinks, FIFOs, sockets,
 /// directories, or other non-regular file types before any write or rename.
@@ -48,7 +308,7 @@ fn ensure_not_symlink_or_special(path: &Path) -> Result<(), ToolError> {
             }
             Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(ToolError::new(
             ErrorKind::Internal,
             format!("failed to inspect metadata for '{}': {e}", path.display()),
@@ -60,12 +320,15 @@ fn ensure_not_symlink_or_special(path: &Path) -> Result<(), ToolError> {
 /// special file types via `symlink_metadata`.
 ///
 /// Writes to a unique sibling temporary file created with `create_new(true)`, applies
-/// `0o600` permissions on Unix when `mode_600` is `true`, re-verifies `path` metadata,
-/// and atomically renames the temporary file into place.
+/// `0o600` permissions on Unix when `mode_600` is `true`, calls `sync_all()`, re-verifies
+/// `path` metadata, and atomically renames the temporary file into place.
 pub fn atomic_write_checked(path: &Path, bytes: &[u8], mode_600: bool) -> Result<(), ToolError> {
     ensure_not_symlink_or_special(path)?;
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| {
         ToolError::new(
             ErrorKind::Internal,
@@ -98,7 +361,8 @@ pub fn atomic_write_checked(path: &Path, bytes: &[u8], mode_600: bool) -> Result
     #[cfg(unix)]
     if mode_600 {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
             let _ = fs::remove_file(&tmp_path);
             return Err(ToolError::new(
                 ErrorKind::Internal,
@@ -107,7 +371,7 @@ pub fn atomic_write_checked(path: &Path, bytes: &[u8], mode_600: bool) -> Result
         }
     }
 
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(ToolError::new(
@@ -134,15 +398,141 @@ pub fn atomic_write_checked(path: &Path, bytes: &[u8], mode_600: bool) -> Result
     Ok(())
 }
 
-/// RAII advisory lockfile guard for `.cli-anything.lock`.
+/// RAII exclusive workspace lockfile guard for `.cli-anything.lock`.
 ///
-/// Removes the lockfile automatically when dropped.
+/// Enforces mutual exclusion both across threads within the same process (via a
+/// realpath-keyed `Mutex<BTreeSet<PathBuf>>` registry) and across processes (via an
+/// `0o600` `create_new(true)` lockfile). Releases both automatically on [`Drop`].
 #[derive(Debug)]
 pub struct WorkspaceLock {
     lock_path: PathBuf,
 }
 
+fn is_stale_lockfile(lock_path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !Path::new("/proc").is_dir() {
+            return false;
+        }
+        let Ok(bytes) = read_regular_bounded(lock_path, 64) else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            return false;
+        };
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        !Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = lock_path;
+        false
+    }
+}
+
+fn release_registry_entry(lock_path: &Path) {
+    let mut guard = HELD_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(lock_path);
+}
+
 impl WorkspaceLock {
+    /// Acquires an exclusive workspace lock at `<ws_dir>/.cli-anything.lock`.
+    ///
+    /// Returns [`LockError::Busy`] (exit code `75` / `EX_TEMPFAIL`) when the workspace
+    /// is already locked in-process or by another live process.
+    pub fn acquire(ws_dir: &Path) -> Result<Self, LockError> {
+        fs::create_dir_all(ws_dir).map_err(|source| LockError::Io {
+            path: ws_dir.to_path_buf(),
+            source,
+        })?;
+
+        let canonical_ws = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
+        let lock_path = canonical_ws.join(".cli-anything.lock");
+
+        {
+            let mut guard = HELD_LOCKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.insert(lock_path.clone()) {
+                return Err(LockError::Busy { path: lock_path });
+            }
+        }
+
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+
+        let mut file = match open_opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if is_stale_lockfile(&lock_path) && fs::remove_file(&lock_path).is_ok() {
+                    match open_opts.open(&lock_path) {
+                        Ok(f) => f,
+                        Err(e2) if e2.kind() == io::ErrorKind::AlreadyExists => {
+                            release_registry_entry(&lock_path);
+                            return Err(LockError::Busy { path: lock_path });
+                        }
+                        Err(source) => {
+                            release_registry_entry(&lock_path);
+                            return Err(LockError::Io {
+                                path: lock_path,
+                                source,
+                            });
+                        }
+                    }
+                } else {
+                    release_registry_entry(&lock_path);
+                    return Err(LockError::Busy { path: lock_path });
+                }
+            }
+            Err(source) => {
+                release_registry_entry(&lock_path);
+                return Err(LockError::Io {
+                    path: lock_path,
+                    source,
+                });
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(source) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                drop(file);
+                let _ = fs::remove_file(&lock_path);
+                release_registry_entry(&lock_path);
+                return Err(LockError::Io {
+                    path: lock_path,
+                    source,
+                });
+            }
+        }
+
+        let pid_line = format!("{}\n", std::process::id());
+        if let Err(source) = file.write_all(pid_line.as_bytes()).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&lock_path);
+            release_registry_entry(&lock_path);
+            return Err(LockError::Io {
+                path: lock_path,
+                source,
+            });
+        }
+
+        Ok(Self { lock_path })
+    }
+
     /// Returns the filesystem path of the held lockfile.
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
@@ -152,56 +542,30 @@ impl WorkspaceLock {
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.lock_path);
+        release_registry_entry(&self.lock_path);
     }
 }
 
 /// Acquires an exclusive advisory lockfile `<ws_dir>/.cli-anything.lock` via
-/// `OpenOptions::create_new(true)` containing the current PID.
+/// [`WorkspaceLock::acquire`].
 ///
 /// Returns [`ErrorKind::Conflict`] if the workspace is already locked.
 pub fn acquire_workspace_lock(ws_dir: &Path) -> Result<WorkspaceLock, ToolError> {
-    fs::create_dir_all(ws_dir).map_err(|e| {
-        ToolError::new(
-            ErrorKind::Internal,
-            format!("failed to create workspace directory '{}': {e}", ws_dir.display()),
+    WorkspaceLock::acquire(ws_dir).map_err(|err| match err {
+        LockError::Busy { path } => ToolError::new(
+            ErrorKind::Conflict,
+            format!(
+                "workspace '{}' is already locked by '{}'",
+                ws_dir.display(),
+                path.display()
+            ),
         )
-    })?;
-
-    let lock_path = ws_dir.join(".cli-anything.lock");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                ToolError::new(
-                    ErrorKind::Conflict,
-                    format!(
-                        "workspace '{}' is already locked by '{}'",
-                        ws_dir.display(),
-                        lock_path.display()
-                    ),
-                )
-                .with_hint("Wait for the active operation to complete or remove a stale .cli-anything.lock")
-            } else {
-                ToolError::new(
-                    ErrorKind::Internal,
-                    format!("failed to create workspace lock '{}': {e}", lock_path.display()),
-                )
-            }
-        })?;
-
-    let pid_line = format!("{}\n", std::process::id());
-    if let Err(e) = file.write_all(pid_line.as_bytes()).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = fs::remove_file(&lock_path);
-        return Err(ToolError::new(
+        .with_hint("Wait for the active operation to complete or remove a stale .cli-anything.lock"),
+        LockError::Io { path, source } => ToolError::new(
             ErrorKind::Internal,
-            format!("failed to write PID to workspace lock '{}': {e}", lock_path.display()),
-        ));
-    }
-
-    Ok(WorkspaceLock { lock_path })
+            format!("failed to create workspace lock '{}': {source}", path.display()),
+        ),
+    })
 }
 
 /// Single persisted checkpoint entry stored in `<ws_dir>/state/checkpoints.jsonl`.
@@ -237,9 +601,14 @@ pub fn append_checkpoint(ws_dir: &Path, entry: &CheckpointEntry) -> Result<(), T
     let path = ws_dir.join("state/checkpoints.jsonl");
     ensure_not_symlink_or_special(&path)?;
 
-    let existing = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let existing = match read_regular_bounded(&path, MAX_CHECKPOINTS_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("checkpoints file '{}' is not valid UTF-8: {e}", path.display()),
+            )
+        })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => {
             return Err(ToolError::new(
                 ErrorKind::Internal,
@@ -273,9 +642,14 @@ pub fn append_checkpoint(ws_dir: &Path, entry: &CheckpointEntry) -> Result<(), T
 /// Returns an empty vector if the checkpoint file does not exist yet.
 pub fn load_checkpoints(ws_dir: &Path) -> Result<Vec<CheckpointEntry>, ToolError> {
     let path = ws_dir.join("state/checkpoints.jsonl");
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    let raw = match read_regular_bounded(&path, MAX_CHECKPOINTS_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("checkpoints file '{}' is not valid UTF-8: {e}", path.display()),
+            )
+        })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             return Err(ToolError::new(
                 ErrorKind::Internal,
@@ -303,4 +677,145 @@ pub fn load_checkpoints(ws_dir: &Path) -> Result<Vec<CheckpointEntry>, ToolError
         entries.push(entry);
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    static UNIT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = UNIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cli-anything-safefile-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_regular_rejects_planted_symlink() {
+        let dir = temp_dir("symlink");
+        let real_file = dir.join("real.txt");
+        fs::write(&real_file, b"hello regular").unwrap();
+
+        let link = dir.join("planted_link.txt");
+        std::os::unix::fs::symlink(&real_file, &link).unwrap();
+
+        // Regular file succeeds
+        let data = read_regular_bounded(&real_file, 1024).unwrap();
+        assert_eq!(data, b"hello regular");
+
+        // Planted symlink is rejected atomically via O_NOFOLLOW
+        let err = open_read_regular(&link).unwrap_err();
+        assert!(
+            err.kind() != io::ErrorKind::NotFound,
+            "expected symlink refusal, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_read_regular_rejects_planted_fifo_without_hanging() {
+        let dir = temp_dir("fifo");
+        let fifo_path = dir.join("planted.fifo");
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo binary must be available on Unix");
+        assert!(status.success(), "mkfifo failed with status: {status}");
+
+        let start = Instant::now();
+        let err = open_read_regular(&fifo_path).unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "FIFO rejection must not block (took {elapsed:?})"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_regular_bounded_enforces_size_limit_and_rejects_dir() {
+        let dir = temp_dir("bounded");
+        let file = dir.join("data.bin");
+        fs::write(&file, vec![0x42u8; 128]).unwrap();
+
+        assert_eq!(read_regular_bounded(&file, 128).unwrap().len(), 128);
+        let err = read_regular_bounded(&file, 64).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let dir_err = open_read_regular(&dir).unwrap_err();
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_private_sets_private_modes_and_rejects_symlinks() {
+        let dir = temp_dir("private");
+        let nested_dir = dir.join("vault");
+        let target = nested_dir.join("secret.json");
+
+        write_atomic_private(&target, b"{\"ok\":true}\n").unwrap();
+        assert_eq!(read_regular_bounded(&target, 1024).unwrap(), b"{\"ok\":true}\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "parent directory must be 0o700");
+
+            let file_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "private file must be 0o600");
+
+            let link = nested_dir.join("evil-link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = write_atomic_private(&link, b"overwrite").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_lock_rejects_concurrent_acquisition_and_releases_on_drop() {
+        let dir = temp_dir("lock");
+        let ws = dir.join("ws");
+
+        {
+            let lock = WorkspaceLock::acquire(&ws).unwrap();
+            assert!(lock.lock_path().is_file());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(lock.lock_path()).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "lockfile must be 0o600");
+            }
+
+            let err = WorkspaceLock::acquire(&ws).unwrap_err();
+            assert_eq!(err.exit_code(), EX_TEMPFAIL);
+            assert!(matches!(err, LockError::Busy { .. }));
+        }
+
+        assert!(!ws.join(".cli-anything.lock").exists());
+        let lock2 = WorkspaceLock::acquire(&ws).unwrap();
+        assert!(lock2.lock_path().is_file());
+        drop(lock2);
+        assert!(!ws.join(".cli-anything.lock").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

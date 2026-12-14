@@ -96,6 +96,9 @@ const ENV_SURFACE_ALLOWLIST: &[&str] = &[
     "CLI_ANYTHING_WORKSPACE",
     "CLI_ANYTHING_TASK_MD",
     "NO_COLOR",
+    "NO_TUI",
+    "NO_MOTION",
+    "REDUCED_MOTION",
     "CLICOLOR",
     "CLICOLOR_FORCE",
     "TERM",
@@ -104,6 +107,21 @@ const ENV_SURFACE_ALLOWLIST: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR",
+];
+
+/// Allowlisted SPDX license expressions for workspace and member Cargo manifests.
+const LICENSE_ALLOWLIST: &[&str] = &[
+    "MIT",
+    "Apache-2.0",
+    "MIT OR Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "MPL-2.0",
+    "0BSD",
 ];
 
 fn main() -> ExitCode {
@@ -123,6 +141,8 @@ fn main() -> ExitCode {
         "layers" => run_layers(&root),
         "secrets" => run_secrets(&root),
         "env-surface" => run_env_surface(&root),
+        "deps" => run_deps(&root),
+        "docs-check" => run_docs_check(&root),
         "schemas" => run_schemas(&root),
         "contracts" => run_contracts(&root),
         "repro-check" => run_repro_check(&root),
@@ -154,11 +174,13 @@ fn print_usage() {
     println!("    layers       Enforce strict downward crate layering (L0a < L0b < L1a < L1b < L2 < L3 < L4 < L5)");
     println!("    secrets      Scan workspace files for unredacted JWTs, API keys, and PEM private keys");
     println!("    env-surface  Audit crates/ and apps/ for undocumented env::var/env::var_os reads");
+    println!("    deps         Verify 40-char SHA-pinned GitHub Actions, SPDX licenses, and zero unused workspace deps");
+    println!("    docs-check   Verify CLAUDE.md symlink, threat-model pointers, CLI/env docs parity, and CHANGELOG.md");
     println!("    schemas      Validate cli-anything's own clispec v0.3 schema and SKILL.md");
     println!("    contracts    Verify bidirectional parity between `cli-anything schema` and `--help`");
     println!("    repro-check  Verify two-tree byte-for-byte SHA-256 determinism across synthesize/generate/dist");
     println!("    sbom         Emit zero-dependency CycloneDX 1.5 SBOM to target/sbom.cdx.json");
-    println!("    ci           Run full verification pipeline (layers, secrets, env-surface, clippy, test, schemas, contracts, repro-check, selftest, score --binary)");
+    println!("    ci           Run full verification pipeline (layers, secrets, env-surface, deps, docs-check, clippy, test, schemas, contracts, repro-check, selftest, score --binary)");
 }
 
 fn repo_root() -> PathBuf {
@@ -1542,11 +1564,555 @@ fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
+fn run_deps(root: &Path) -> Result<(), String> {
+    println!(
+        "==> [xtask deps] Verifying SHA-pinned GitHub Actions, SPDX licenses, and workspace dep hygiene"
+    );
+    let mut violations = Vec::new();
+
+    // 1. Verify every GitHub Action `uses:` in `.github/workflows/*.yml` is pinned to a 40-char hex SHA.
+    let workflows_dir = root.join(".github/workflows");
+    if !workflows_dir.is_dir() {
+        violations.push("missing .github/workflows directory".to_string());
+    } else {
+        let mut workflow_files = Vec::new();
+        let entries = fs::read_dir(&workflows_dir)
+            .map_err(|e| format!("failed to read '{}': {e}", workflows_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("failed to inspect workflow entry: {e}"))?;
+            let path = entry.path();
+            if path.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("yml" | "yaml")
+                )
+            {
+                workflow_files.push(path);
+            }
+        }
+        workflow_files.sort();
+        if workflow_files.is_empty() {
+            violations.push("no workflow files found under .github/workflows/".to_string());
+        }
+        for wf in &workflow_files {
+            let content = fs::read_to_string(wf)
+                .map_err(|e| format!("failed to read '{}': {e}", wf.display()))?;
+            let rel = rel_display(root, wf);
+            violations.extend(check_workflow_action_pins(&content, &rel));
+        }
+    }
+
+    // 2. Verify root Cargo.toml & member manifests declare allowlisted SPDX licenses
+    //    and every `[workspace.dependencies]` key is referenced by at least one member.
+    let root_manifest_path = root.join("Cargo.toml");
+    let root_content = fs::read_to_string(&root_manifest_path)
+        .map_err(|e| format!("failed to read '{}': {e}", root_manifest_path.display()))?;
+    let root_info = parse_workspace_root_manifest(&root_content);
+
+    let workspace_license_valid = match &root_info.workspace_license {
+        Some(lic) if LICENSE_ALLOWLIST.contains(&lic.as_str()) => true,
+        Some(lic) => {
+            violations.push(format!(
+                "Cargo.toml: [workspace.package].license '{lic}' is not in LICENSE_ALLOWLIST"
+            ));
+            false
+        }
+        None => false,
+    };
+
+    let member_manifests = collect_member_manifests(root)?;
+    if member_manifests.is_empty() {
+        violations.push("no workspace member Cargo.toml manifests found".to_string());
+    }
+
+    let mut all_referenced_deps = std::collections::BTreeSet::new();
+    for manifest in &member_manifests {
+        let content = fs::read_to_string(manifest)
+            .map_err(|e| format!("failed to read '{}': {e}", manifest.display()))?;
+        let rel = rel_display(root, manifest);
+        let member_info = parse_member_manifest_governance(&content);
+
+        match member_info.license {
+            MemberLicense::Workspace => {
+                if !workspace_license_valid {
+                    violations.push(format!(
+                        "{rel}: inherits license.workspace = true, but root [workspace.package].license is missing or not allowlisted"
+                    ));
+                }
+            }
+            MemberLicense::Explicit(lic) => {
+                if !LICENSE_ALLOWLIST.contains(&lic.as_str()) {
+                    violations.push(format!(
+                        "{rel}: license '{lic}' is not in LICENSE_ALLOWLIST"
+                    ));
+                }
+            }
+            MemberLicense::Missing => {
+                violations.push(format!("{rel}: missing [package].license declaration"));
+            }
+        }
+
+        all_referenced_deps.extend(member_info.referenced_deps);
+    }
+
+    for ws_dep in &root_info.workspace_deps {
+        if !all_referenced_deps.contains(ws_dep) {
+            violations.push(format!(
+                "Cargo.toml: unreferenced [workspace.dependencies] entry '{ws_dep}' (not used by any member manifest)"
+            ));
+        }
+    }
+
+    if !violations.is_empty() {
+        for v in &violations {
+            eprintln!("  FAIL: {v}");
+        }
+        return Err(format!(
+            "deps governance check failed with {} violation(s)",
+            violations.len()
+        ));
+    }
+
+    println!(
+        "deps: OK (all workflow actions 40-char SHA-pinned, {} member manifests allowlisted SPDX, {} workspace deps referenced)",
+        member_manifests.len(),
+        root_info.workspace_deps.len()
+    );
+    Ok(())
+}
+
+fn check_workflow_action_pins(content: &str, rel_path: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let uncommented = strip_toml_comment(raw_line).trim();
+        let after_uses = uncommented
+            .strip_prefix("uses:")
+            .or_else(|| uncommented.strip_prefix("- uses:"));
+
+        let Some(raw_target) = after_uses else {
+            continue;
+        };
+        let target = unquote_toml_string(raw_target.trim());
+        if target.is_empty() || target.starts_with("./") || target.starts_with("docker://") {
+            continue;
+        }
+
+        match target.rsplit_once('@') {
+            Some((_action, reference))
+                if reference.len() == 40
+                    && reference.bytes().all(|b| b.is_ascii_hexdigit()) => {}
+            _ => {
+                violations.push(format!(
+                    "{rel_path}:{}: GitHub Action '{target}' is not pinned to a full 40-char hex commit SHA",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[derive(Debug, Default)]
+struct WorkspaceRootInfo {
+    workspace_license: Option<String>,
+    workspace_deps: Vec<String>,
+}
+
+fn parse_workspace_root_manifest(content: &str) -> WorkspaceRootInfo {
+    let mut info = WorkspaceRootInfo::default();
+    let mut section = String::new();
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            if let Some(sub) = section.strip_prefix("workspace.dependencies.") {
+                let dep_key = unquote_toml_string(sub.trim());
+                if !dep_key.is_empty() && !info.workspace_deps.contains(&dep_key) {
+                    info.workspace_deps.push(dep_key);
+                }
+            }
+            continue;
+        }
+
+        if section == "workspace.package" {
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim() == "license"
+            {
+                let lic = unquote_toml_string(v.trim());
+                if !lic.is_empty() {
+                    info.workspace_license = Some(lic);
+                }
+            }
+        } else if section == "workspace.dependencies"
+            && let Some((raw_key, _)) = line.split_once('=')
+        {
+            let dep_key = normalize_dep_key(raw_key.trim());
+            if !dep_key.is_empty() && !info.workspace_deps.contains(&dep_key) {
+                info.workspace_deps.push(dep_key);
+            }
+        }
+    }
+
+    info
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MemberLicense {
+    Workspace,
+    Explicit(String),
+    Missing,
+}
+
+#[derive(Debug)]
+struct MemberGovernanceInfo {
+    license: MemberLicense,
+    referenced_deps: std::collections::BTreeSet<String>,
+}
+
+fn parse_member_manifest_governance(content: &str) -> MemberGovernanceInfo {
+    let mut license = MemberLicense::Missing;
+    let mut referenced_deps = std::collections::BTreeSet::new();
+    let mut section = String::new();
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            if let Some(sub) = section
+                .strip_prefix("dependencies.")
+                .or_else(|| section.strip_prefix("dev-dependencies."))
+                .or_else(|| section.strip_prefix("build-dependencies."))
+            {
+                let dep_key = unquote_toml_string(sub.trim());
+                if !dep_key.is_empty() {
+                    referenced_deps.insert(dep_key);
+                }
+            }
+            continue;
+        }
+
+        if section == "package" {
+            if let Some((raw_k, raw_v)) = line.split_once('=') {
+                let k = raw_k.trim();
+                let v = raw_v.trim();
+                if k == "license.workspace" && v == "true" {
+                    license = MemberLicense::Workspace;
+                } else if k == "license" {
+                    if v.starts_with('{') && v.contains("workspace") && v.contains("true") {
+                        license = MemberLicense::Workspace;
+                    } else {
+                        let lic = unquote_toml_string(v);
+                        if !lic.is_empty() {
+                            license = MemberLicense::Explicit(lic);
+                        }
+                    }
+                }
+            }
+        } else if section == "dependencies"
+            || section == "dev-dependencies"
+            || section == "build-dependencies"
+            || section.ends_with(".dependencies")
+            || section.ends_with(".dev-dependencies")
+            || section.ends_with(".build-dependencies")
+        {
+            if let Some((raw_key, raw_val)) = line.split_once('=') {
+                let dep_key = normalize_dep_key(raw_key.trim());
+                if !dep_key.is_empty() {
+                    referenced_deps.insert(dep_key);
+                }
+                if let Some(actual_pkg) = extract_inline_package_override(raw_val) {
+                    referenced_deps.insert(actual_pkg);
+                }
+            }
+        } else if (section.starts_with("dependencies.")
+            || section.starts_with("dev-dependencies.")
+            || section.starts_with("build-dependencies."))
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "package"
+        {
+            let actual = unquote_toml_string(v.trim());
+            if !actual.is_empty() {
+                referenced_deps.insert(actual);
+            }
+        }
+    }
+
+    MemberGovernanceInfo {
+        license,
+        referenced_deps,
+    }
+}
+
+fn collect_member_manifests(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut manifests = Vec::new();
+    for dir_name in ["crates", "apps"] {
+        let dir = root.join(dir_name);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read '{}': {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("failed to inspect dir entry: {e}"))?;
+            let manifest = entry.path().join("Cargo.toml");
+            if manifest.is_file() {
+                manifests.push(manifest);
+            }
+        }
+    }
+    let xtask_manifest = root.join("xtask/Cargo.toml");
+    if xtask_manifest.is_file() {
+        manifests.push(xtask_manifest);
+    }
+    manifests.sort();
+    Ok(manifests)
+}
+
+fn run_docs_check(root: &Path) -> Result<(), String> {
+    println!(
+        "==> [xtask docs-check] Verifying CLAUDE.md symlink, threat-model pointers, CLI/env docs, and CHANGELOG.md"
+    );
+    let mut violations = Vec::new();
+
+    // 1. Verify CLAUDE.md is a symlink pointing to AGENTS.md.
+    let claude_path = root.join("CLAUDE.md");
+    match fs::symlink_metadata(&claude_path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(&claude_path) {
+            Ok(target) if target == Path::new("AGENTS.md") => {}
+            Ok(other) => violations.push(format!(
+                "CLAUDE.md symlink points to '{}' instead of 'AGENTS.md'",
+                other.display()
+            )),
+            Err(e) => violations.push(format!("failed to read CLAUDE.md symlink target: {e}")),
+        },
+        Ok(_) => violations.push("CLAUDE.md exists but is not a symlink to AGENTS.md".to_string()),
+        Err(_) => violations.push("CLAUDE.md symlink is missing".to_string()),
+    }
+
+    // 2. Verify required governance documents exist.
+    let required_files = [
+        "docs/THREAT_MODEL.md",
+        "docs/CLI.md",
+        ".env.example",
+        "CHANGELOG.md",
+        ".github/dependabot.yml",
+    ];
+    for rel in required_files {
+        if !root.join(rel).is_file() {
+            violations.push(format!("required governance file '{rel}' is missing"));
+        }
+    }
+
+    // 3. Verify every backticked repo file path in docs/THREAT_MODEL.md exists on disk.
+    let mut verified_pointers = 0usize;
+    let threat_model_path = root.join("docs/THREAT_MODEL.md");
+    if threat_model_path.is_file() {
+        let tm_content = fs::read_to_string(&threat_model_path)
+            .map_err(|e| format!("failed to read '{}': {e}", threat_model_path.display()))?;
+        match validate_threat_model_pointers(root, &tm_content) {
+            Ok(count) => verified_pointers = count,
+            Err(errs) => violations.extend(errs),
+        }
+    }
+
+    // 4. Verify every CLI_ANYTHING_*, NO_*, REDUCED_MOTION, and CLICOLOR* var in
+    //    ENV_SURFACE_ALLOWLIST appears in both docs/CLI.md and .env.example.
+    let cli_md_path = root.join("docs/CLI.md");
+    let env_example_path = root.join(".env.example");
+    if cli_md_path.is_file() && env_example_path.is_file() {
+        let cli_md = fs::read_to_string(&cli_md_path)
+            .map_err(|e| format!("failed to read '{}': {e}", cli_md_path.display()))?;
+        let env_example = fs::read_to_string(&env_example_path)
+            .map_err(|e| format!("failed to read '{}': {e}", env_example_path.display()))?;
+
+        for &var in ENV_SURFACE_ALLOWLIST {
+            if !is_cli_contract_env_var(var) {
+                continue;
+            }
+            if !contains_identifier(&cli_md, var) {
+                violations.push(format!(
+                    "docs/CLI.md is missing allowlisted environment variable '{var}'"
+                ));
+            }
+            if !contains_identifier(&env_example, var) {
+                violations.push(format!(
+                    ".env.example is missing allowlisted environment variable '{var}'"
+                ));
+            }
+        }
+    }
+
+    // 5. Verify CHANGELOG.md has `## [Unreleased]` and no `### Removed` under `Unreleased`.
+    let changelog_path = root.join("CHANGELOG.md");
+    if changelog_path.is_file() {
+        let changelog = fs::read_to_string(&changelog_path)
+            .map_err(|e| format!("failed to read '{}': {e}", changelog_path.display()))?;
+        if let Err(errs) = validate_changelog(&changelog) {
+            violations.extend(errs);
+        }
+    }
+
+    if !violations.is_empty() {
+        for v in &violations {
+            eprintln!("  FAIL: {v}");
+        }
+        return Err(format!(
+            "docs-check failed with {} violation(s)",
+            violations.len()
+        ));
+    }
+
+    println!(
+        "docs-check: OK (CLAUDE.md -> AGENTS.md, {verified_pointers} THREAT_MODEL.md pointers verified, CLI/env parity and CHANGELOG.md valid)"
+    );
+    Ok(())
+}
+
+fn is_cli_contract_env_var(var: &str) -> bool {
+    var.starts_with("CLI_ANYTHING_")
+        || var.starts_with("NO_")
+        || var == "REDUCED_MOTION"
+        || var.starts_with("CLICOLOR")
+}
+
+fn contains_identifier(haystack: &str, ident: &str) -> bool {
+    let h = haystack.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || needle.len() > h.len() {
+        return false;
+    }
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(ident) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !is_ident_byte(h[abs - 1]);
+        let after_idx = abs + needle.len();
+        let after_ok = after_idx == h.len() || !is_ident_byte(h[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn extract_backticked_repo_paths(markdown: &str) -> Vec<String> {
+    const PREFIXES: &[&str] = &["crates/", "apps/", "xtask/", "docs/", "skills/"];
+    let mut paths = Vec::new();
+    let mut in_fence = false;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != b'`' {
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    let span = line[start..j].trim();
+                    if !span.contains(char::is_whitespace)
+                        && PREFIXES.iter().any(|p| span.starts_with(p))
+                    {
+                        let clean = span.split('#').next().unwrap_or(span);
+                        if !clean.is_empty() {
+                            paths.push(clean.to_string());
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    paths
+}
+
+fn validate_threat_model_pointers(root: &Path, markdown: &str) -> Result<usize, Vec<String>> {
+    let paths = extract_backticked_repo_paths(markdown);
+    if paths.is_empty() {
+        return Err(vec![
+            "docs/THREAT_MODEL.md contains no backticked repo file pointers".to_string(),
+        ]);
+    }
+    let mut violations = Vec::new();
+    for rel in &paths {
+        if !root.join(rel).exists() {
+            violations.push(format!(
+                "docs/THREAT_MODEL.md references missing repo path '{rel}'"
+            ));
+        }
+    }
+    if violations.is_empty() {
+        Ok(paths.len())
+    } else {
+        Err(violations)
+    }
+}
+
+fn validate_changelog(content: &str) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    let mut found_unreleased = false;
+    let mut in_unreleased = false;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed == "## [Unreleased]" {
+            found_unreleased = true;
+            in_unreleased = true;
+            continue;
+        }
+        if in_unreleased {
+            if trimmed.starts_with("## ") {
+                in_unreleased = false;
+                continue;
+            }
+            if trimmed == "### Removed" || trimmed.starts_with("### Removed ") {
+                violations.push(format!(
+                    "CHANGELOG.md:{}: '### Removed' is forbidden under '## [Unreleased]'",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    if !found_unreleased {
+        violations.push("CHANGELOG.md is missing a '## [Unreleased]' section".to_string());
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
 fn run_ci(root: &Path) -> Result<(), String> {
     println!("==> [xtask ci] Running full workspace verification pipeline");
     run_layers(root)?;
     run_secrets(root)?;
     run_env_surface(root)?;
+    run_deps(root)?;
+    run_docs_check(root)?;
 
     let cargo = cargo_bin();
     println!("==> [xtask ci] Running cargo clippy --workspace --all-targets -- -D warnings");
@@ -1845,5 +2411,126 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
+
+    #[test]
+    fn workflow_action_sha_pinning_validator_enforces_40_hex_sha() {
+        let good = r#"
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  - uses: ./local-action
+  - uses: docker://alpine:3.20
+"#;
+        assert!(check_workflow_action_pins(good, ".github/workflows/ci.yml").is_empty());
+
+        let bad = r#"
+steps:
+  - uses: actions/checkout@v4
+  - uses: dtolnay/rust-toolchain@main
+  - uses: Swatinem/rust-cache@d1527c8f67ef
+"#;
+        let errs = check_workflow_action_pins(bad, ".github/workflows/bad.yml");
+        assert_eq!(errs.len(), 3);
+        assert!(errs[0].contains("actions/checkout@v4"));
+        assert!(errs[1].contains("dtolnay/rust-toolchain@main"));
+        assert!(errs[2].contains("Swatinem/rust-cache@d1527c8f67ef"));
+    }
+
+    #[test]
+    fn changelog_validator_requires_unreleased_and_forbids_removed() {
+        let valid = r#"
+# Changelog
+
+## [Unreleased]
+
+### Added
+- New feature.
+
+### Security
+- Hardened parser.
+
+## [0.1.0] - 2026-12-13
+
+### Removed
+- Legacy prototype.
+"#;
+        assert!(validate_changelog(valid).is_ok());
+
+        let missing_unreleased = "# Changelog\n\n## [0.1.0] - 2026-12-13\n";
+        let errs = validate_changelog(missing_unreleased).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("missing")));
+
+        let has_removed = r#"
+## [Unreleased]
+
+### Added
+- Something.
+
+### Removed
+- Breaking removal.
+"#;
+        let errs = validate_changelog(has_removed).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("### Removed")));
+    }
+
+    #[test]
+    fn threat_model_pointer_checker_validates_repo_paths() {
+        let md = r#"
+# Threat Model
+- Redaction: `crates/cli-anything-wire/src/redact.rs`
+- Governance: `xtask/src/main.rs`
+- Ignore code fence:
+```
+`crates/does-not-exist/src/fake.rs`
+```
+"#;
+        let extracted = extract_backticked_repo_paths(md);
+        assert_eq!(
+            extracted,
+            vec![
+                "crates/cli-anything-wire/src/redact.rs".to_string(),
+                "xtask/src/main.rs".to_string(),
+            ]
+        );
+
+        let root = repo_root();
+        assert_eq!(validate_threat_model_pointers(&root, md).unwrap(), 2);
+
+        let broken = "Missing file: `crates/cli-anything-wire/src/does_not_exist.rs`";
+        let errs = validate_threat_model_pointers(&root, broken).unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("does_not_exist.rs"));
+    }
+
+    #[test]
+    fn workspace_manifest_governance_checks_licenses_and_refs() {
+        let root_toml = r#"
+[workspace.package]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = "1"
+unused_dep = "0.1"
+"#;
+        let root_info = parse_workspace_root_manifest(root_toml);
+        assert_eq!(
+            root_info.workspace_license.as_deref(),
+            Some("MIT OR Apache-2.0")
+        );
+        assert_eq!(root_info.workspace_deps, vec!["serde", "unused_dep"]);
+
+        let member_toml = r#"
+[package]
+name = "demo"
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+"#;
+        let member_info = parse_member_manifest_governance(member_toml);
+        assert_eq!(member_info.license, MemberLicense::Workspace);
+        assert!(member_info.referenced_deps.contains("serde"));
+        assert!(!member_info.referenced_deps.contains("unused_dep"));
+    }
 }
+
 

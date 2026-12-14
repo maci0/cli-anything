@@ -20,6 +20,7 @@ pub fn own_clispec() -> CliSpecDocument {
         global_args: CliSpecDocument::standard_global_args(),
         commands: vec![
             schema_command(),
+            version_command(),
             doctor_command(),
             inspect_command(),
             synthesize_command(),
@@ -152,6 +153,22 @@ fn schema_command() -> CommandSpec {
         Vec::new(),
         Some(serde_json::json!({"type": "object"})),
         &["usage", "not_found"],
+    )
+}
+
+fn version_command() -> CommandSpec {
+    data_cmd(
+        "version",
+        "Print cli-anything version and compile build_mode (offline, zero auth)",
+        Effects::ReadOnly,
+        Vec::new(),
+        vec![
+            scalar_field("name", FieldType::String),
+            scalar_field("version", FieldType::String),
+            scalar_field("build_mode", FieldType::String),
+        ],
+        None,
+        &["internal"],
     )
 }
 
@@ -1460,6 +1477,7 @@ mod tests {
         let doc = own_clispec();
         let expected = [
             "schema",
+            "version",
             "doctor",
             "inspect",
             "synthesize",
