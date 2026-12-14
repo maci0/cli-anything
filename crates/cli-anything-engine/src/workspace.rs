@@ -1245,12 +1245,23 @@ fn build_obligations_file(bundle: &SynthesisBundle) -> ObligationsFile {
 /// Loads `specs/target-ir.json` from a synthesized workspace and invokes deterministic codegen.
 pub fn generate_for_workspace(ws_dir: &Path) -> Result<GeneratedArtifacts, ToolError> {
     let ir_path = ws_dir.join("specs/target-ir.json");
-    let raw = fs::read_to_string(&ir_path).map_err(|e| {
+    let raw_bytes = crate::safefile::read_regular_bounded(&ir_path, 32 * 1024 * 1024).map_err(|e| {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::PolicyDenied
+        };
         ToolError::new(
-            ErrorKind::NotFound,
-            format!("cannot read workspace TargetSpec '{}': {e}", ir_path.display()),
+            kind,
+            format!("cannot safely read workspace TargetSpec '{}': {e}", ir_path.display()),
         )
         .with_hint("Run 'cli-anything synthesize <input> --name <cli> --out <ws>' first")
+    })?;
+    let raw = String::from_utf8(raw_bytes).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("workspace TargetSpec '{}' is not valid UTF-8: {e}", ir_path.display()),
+        )
     })?;
 
     let secret_hits = scan_for_unredacted_secrets(&raw);
@@ -1277,12 +1288,23 @@ pub fn generate_for_workspace(ws_dir: &Path) -> Result<GeneratedArtifacts, ToolE
 /// Reads `<ws>/obligations.toml` and computes pending vs satisfied obligation counts.
 pub fn workspace_obligations(ws_dir: &Path) -> Result<ObligationsReport, ToolError> {
     let path = ws_dir.join("obligations.toml");
-    let raw = fs::read_to_string(&path).map_err(|e| {
+    let raw_bytes = crate::safefile::read_regular_bounded(&path, 8 * 1024 * 1024).map_err(|e| {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::PolicyDenied
+        };
         ToolError::new(
-            ErrorKind::NotFound,
-            format!("cannot read workspace obligations '{}': {e}", path.display()),
+            kind,
+            format!("cannot safely read workspace obligations '{}': {e}", path.display()),
         )
         .with_hint("Synthesize a workspace first so obligations.toml is initialized")
+    })?;
+    let raw = String::from_utf8(raw_bytes).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("workspace obligations '{}' is not valid UTF-8: {e}", path.display()),
+        )
     })?;
 
     let file: ObligationsFile = toml::from_str(&raw).map_err(|e| {

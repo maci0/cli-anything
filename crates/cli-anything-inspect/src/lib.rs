@@ -3316,9 +3316,37 @@ impl<'a> YamlParser<'a> {
 
     fn consume_plain_scalar_continuations(&mut self, first: &str, parent_indent: usize) -> String {
         let trimmed = first.trim();
-        if trimmed.starts_with('"')
-            || trimmed.starts_with('\'')
-            || trimmed.starts_with('*')
+        if trimmed.starts_with('"') {
+            let mut out = trimmed.to_string();
+            while !yaml_double_quote_closed(&out) && self.idx < self.lines.len() {
+                let line = self.lines[self.idx];
+                self.idx += 1;
+                let t = line.trim();
+                if t.is_empty() {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                    out.push_str(t);
+                }
+            }
+            return out;
+        }
+        if trimmed.starts_with('\'') {
+            let mut out = trimmed.to_string();
+            while !yaml_single_quote_closed(&out) && self.idx < self.lines.len() {
+                let line = self.lines[self.idx];
+                self.idx += 1;
+                let t = line.trim();
+                if t.is_empty() {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                    out.push_str(t);
+                }
+            }
+            return out;
+        }
+        if trimmed.starts_with('*')
             || trimmed.starts_with('{')
             || trimmed.starts_with('[')
         {
@@ -3345,6 +3373,44 @@ impl<'a> YamlParser<'a> {
         }
         out
     }
+}
+
+fn yaml_double_quote_closed(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn yaml_single_quote_closed(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_block_scalar_header(s: &str) -> bool {

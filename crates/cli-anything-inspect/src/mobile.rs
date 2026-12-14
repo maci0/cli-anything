@@ -961,6 +961,9 @@ fn extract_macho_api_endpoints_inner(
     }
     let bounded = &bytes[..bytes.len().min(MAX_MACHO_SCAN_BYTES)];
     scan_native_binary_ascii_endpoints(bounded, filter_dart_noise, out, auth_hints);
+    // Also scan UTF-16LE string literals (used by Kotlin/Native KMP iOS binaries such as Spotube).
+    let utf16_bounded = &bounded[..bounded.len().min(32 * 1024 * 1024)];
+    scan_utf16le_ascii_endpoints(utf16_bounded, out, auth_hints);
 }
 
 /// Inspects raw iOS IPA bytes (ZIP archive) under `AuthorizedDeep` policy.
