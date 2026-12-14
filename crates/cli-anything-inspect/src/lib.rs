@@ -655,9 +655,13 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                     }],
                 });
             }
-            if detect_native_binary_format(&bytes).is_some() {
+            let scan_bytes = match desktop::maybe_decompress_single_stream(&path_str, &bytes)? {
+                Some(decompressed) => decompressed,
+                None => bytes,
+            };
+            if detect_native_binary_format(&scan_bytes).is_some() {
                 enforce_policy("native-binary", policy)?;
-                let report = inspect_native_binary_bytes(&path_str, &bytes, policy)?;
+                let report = inspect_native_binary_bytes(&path_str, &scan_bytes, policy)?;
                 return Ok(InspectionSummary {
                     input: path_str,
                     detected_kind: kind,

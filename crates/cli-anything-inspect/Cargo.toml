@@ -6,15 +6,18 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bzip2-rs.workspace = true
 cli-anything-evidence.workspace = true
 cli-anything-ir.workspace = true
 cli-anything-wire.workspace = true
 flate2.workspace = true
+lzma-rs.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
 oxc_parser.workspace = true
 oxc_span.workspace = true
 regex.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true

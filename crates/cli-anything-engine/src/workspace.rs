@@ -360,7 +360,14 @@ pub fn synthesize_workspace_with_probe_get(
             )
         }
         "local-path" => {
-            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
+            let raw_bytes = read_synthesis_bytes(input_path, "synthesis input")?;
+            let bytes = match cli_anything_inspect::desktop::maybe_decompress_single_stream(
+                &source_name,
+                &raw_bytes,
+            )? {
+                Some(decompressed) => decompressed,
+                None => raw_bytes,
+            };
             if let Some(native_fmt) = detect_native_binary_format(&bytes) {
                 enforce_policy("native-binary", policy)?;
                 let resolved = match native_fmt {

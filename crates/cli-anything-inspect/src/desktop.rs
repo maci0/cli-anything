@@ -6601,6 +6601,9 @@ pub fn inspect_deb_bytes(
     }
 
     let mut data_gz: Option<&[u8]> = None;
+    let mut data_zst: Option<&[u8]> = None;
+    let mut data_xz: Option<&[u8]> = None;
+    let mut data_bz2: Option<&[u8]> = None;
     let mut data_raw: Option<&[u8]> = None;
     let mut data_unsupported: Option<(String, &[u8])> = None;
     let mut control_gz: Option<&[u8]> = None;
@@ -6641,6 +6644,12 @@ pub fn inspect_deb_bytes(
         let lower = name.to_ascii_lowercase();
         if lower == "data.tar.gz" {
             data_gz = Some(member_bytes);
+        } else if lower == "data.tar.zst" {
+            data_zst = Some(member_bytes);
+        } else if lower == "data.tar.xz" {
+            data_xz = Some(member_bytes);
+        } else if lower == "data.tar.bz2" {
+            data_bz2 = Some(member_bytes);
         } else if lower == "data.tar" {
             data_raw = Some(member_bytes);
         } else if lower.starts_with("data.tar.") {
@@ -6676,6 +6685,12 @@ pub fn inspect_deb_bytes(
 
     let tar_result = if let Some(gz_bytes) = data_gz {
         Some(scan_tar_gz_archive(source_name, gz_bytes, policy))
+    } else if let Some(zst_bytes) = data_zst {
+        Some(scan_tar_zst_archive(source_name, zst_bytes, policy))
+    } else if let Some(xz_bytes) = data_xz {
+        Some(scan_tar_xz_archive(source_name, xz_bytes, policy))
+    } else if let Some(bz2_bytes) = data_bz2 {
+        Some(scan_tar_bz2_archive(source_name, bz2_bytes, policy))
     } else if let Some(raw_bytes) = data_raw {
         let mut cursor = std::io::Cursor::new(raw_bytes);
         Some(scan_tar_reader(source_name, &mut cursor, policy))
@@ -6873,6 +6888,21 @@ pub fn inspect_rpm_bytes(
     if payload.len() >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
         let mut gz = GzDecoder::new(payload);
         scan_newc_cpio_reader(source_name, &mut gz, policy)
+    } else if payload.len() >= 4 && payload[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(payload).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' has invalid zstd RPM payload: {e}"),
+            )
+        })?;
+        scan_newc_cpio_reader(source_name, &mut dec, policy)
+    } else if payload.len() >= 6 && payload[0..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
+        let decompressed = decompress_xz_bounded(source_name, payload, MAX_TAR_STREAM_BYTES)?;
+        let mut cursor = std::io::Cursor::new(decompressed);
+        scan_newc_cpio_reader(source_name, &mut cursor, policy)
+    } else if payload.len() >= 3 && &payload[0..3] == b"BZh" {
+        let mut dec = bzip2_rs::DecoderReader::new(payload);
+        scan_newc_cpio_reader(source_name, &mut dec, policy)
     } else if payload.len() >= 6 && (&payload[0..6] == b"070701" || &payload[0..6] == b"070702") {
         let mut cursor = std::io::Cursor::new(payload);
         scan_newc_cpio_reader(source_name, &mut cursor, policy)
@@ -6880,13 +6910,151 @@ pub fn inspect_rpm_bytes(
         Err(ToolError::new(
             ErrorKind::Usage,
             format!(
-                "'{source_name}' uses an unsupported RPM payload compression (only gzip or uncompressed newc CPIO is supported in zero-dependency mode)"
+                "'{source_name}' uses an unsupported RPM payload compression (expected gzip, zstd, xz, bzip2, or uncompressed newc CPIO)"
             ),
         )
         .with_hint(
             "Extract the RPM with `rpm2cpio <file.rpm> | cpio -idmv` and inspect the extracted binary directly",
         ))
     }
+}
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.max_bytes.saturating_sub(self.buf.len());
+        if remaining == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed stream exceeds maximum allowed size",
+            ));
+        }
+        let take = data.len().min(remaining);
+        self.buf.extend_from_slice(&data[..take]);
+        if take < data.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed stream exceeds maximum allowed size",
+            ));
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn decompress_xz_bounded(
+    source_name: &str,
+    xz_bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, ToolError> {
+    let mut reader = std::io::Cursor::new(xz_bytes);
+    let mut writer = BoundedVecWriter {
+        buf: Vec::new(),
+        max_bytes,
+    };
+    lzma_rs::xz_decompress(&mut reader, &mut writer).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("failed to decompress XZ payload in '{source_name}': {e}"),
+        )
+    })?;
+    Ok(writer.buf)
+}
+
+fn scan_tar_zst_archive(
+    source_name: &str,
+    zst_bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<TarScanResult, ToolError> {
+    let mut dec = ruzstd::decoding::StreamingDecoder::new(zst_bytes).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("failed to decode zstd tar archive '{source_name}': {e}"),
+        )
+    })?;
+    scan_tar_reader(source_name, &mut dec, policy)
+}
+
+fn scan_tar_xz_archive(
+    source_name: &str,
+    xz_bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<TarScanResult, ToolError> {
+    let tar_bytes = decompress_xz_bounded(source_name, xz_bytes, MAX_TAR_STREAM_BYTES)?;
+    let mut cursor = std::io::Cursor::new(tar_bytes);
+    scan_tar_reader(source_name, &mut cursor, policy)
+}
+
+fn scan_tar_bz2_archive(
+    source_name: &str,
+    bz2_bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<TarScanResult, ToolError> {
+    let mut dec = bzip2_rs::DecoderReader::new(bz2_bytes);
+    scan_tar_reader(source_name, &mut dec, policy)
+}
+
+/// Decompresses a standalone bzip2 (`.bz2`), xz (`.xz`), or zstd (`.zst`) binary stream
+/// bounded to `MAX_MACOS_ZIP_BINARY_BYTES` so compressed release binaries (e.g. `restic_*.bz2`)
+/// can be inspected directly as native ELF/PE/Mach-O executables.
+pub fn maybe_decompress_single_stream(
+    source_name: &str,
+    bytes: &[u8],
+) -> Result<Option<Vec<u8>>, ToolError> {
+    use std::io::Read as _;
+    let max_bytes = MAX_MACOS_ZIP_BINARY_BYTES;
+    if bytes.len() >= 3 && &bytes[0..3] == b"BZh" {
+        let mut dec = bzip2_rs::DecoderReader::new(bytes).take((max_bytes as u64).saturating_add(1));
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("failed to decompress bzip2 stream '{source_name}': {e}"),
+            )
+        })?;
+        if out.len() > max_bytes {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("decompressed bzip2 stream '{source_name}' exceeds {max_bytes} bytes"),
+            ));
+        }
+        return Ok(Some(out));
+    }
+    if bytes.len() >= 6 && bytes[0..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
+        return Ok(Some(decompress_xz_bounded(source_name, bytes, max_bytes)?));
+    }
+    if bytes.len() >= 4 && bytes[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        let dec = ruzstd::decoding::StreamingDecoder::new(bytes).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("failed to decode zstd stream '{source_name}': {e}"),
+            )
+        })?;
+        let mut out = Vec::new();
+        dec.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(|e| {
+                ToolError::new(
+                    ErrorKind::Usage,
+                    format!("failed to decompress zstd stream '{source_name}': {e}"),
+                )
+            })?;
+        if out.len() > max_bytes {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("decompressed zstd stream '{source_name}' exceeds {max_bytes} bytes"),
+            ));
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
 }
 
 fn skip_rpm_header(

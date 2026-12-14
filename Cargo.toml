@@ -30,15 +30,18 @@ cli-anything-mcp = { path = "crates/cli-anything-mcp" }
 
 # Shared external dependencies
 base64 = "0.22"
+bzip2-rs = "0.1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 flate2 = "1"
+lzma-rs = "0.3"
 oxc_allocator = "0.61"
 oxc_ast = "0.61"
 oxc_parser = "0.61"
 oxc_span = "0.61"
 rcgen = "0.13"
 regex = "1"
+ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
