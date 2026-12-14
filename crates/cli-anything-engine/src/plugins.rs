@@ -38,12 +38,23 @@ pub struct PluginsReport {
 /// `<ws>/cli-anything.toml`.
 pub fn list_workspace_plugins(ws_dir: &Path) -> Result<PluginsReport, ToolError> {
     let config_path = ws_dir.join("cli-anything.toml");
-    let raw = fs::read_to_string(&config_path).map_err(|e| {
+    let raw_bytes = crate::safefile::read_regular_bounded(&config_path, 4 * 1024 * 1024).map_err(|e| {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::PolicyDenied
+        };
         ToolError::new(
-            ErrorKind::NotFound,
-            format!("cannot read workspace config '{}': {e}", config_path.display()),
+            kind,
+            format!("cannot safely read workspace config '{}': {e}", config_path.display()),
         )
         .with_hint("Run 'cli-anything synthesize' first to initialize cli-anything.toml")
+    })?;
+    let raw = String::from_utf8(raw_bytes).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("workspace config '{}' is not valid UTF-8: {e}", config_path.display()),
+        )
     })?;
 
     let root: toml::Value = raw.parse().map_err(|e| {
@@ -131,7 +142,7 @@ fn parse_plugin_table(
 
 fn verify_local_sha256(ws_dir: &Path, target: &str, expected_hex: &str) -> bool {
     let resolved = resolve_plugin_path(ws_dir, target);
-    let Ok(bytes) = fs::read(&resolved) else {
+    let Ok(bytes) = crate::safefile::read_regular_bounded(&resolved, 64 * 1024 * 1024) else {
         return false;
     };
     let actual = sha256_hex(&bytes);
@@ -201,7 +212,7 @@ pub fn verify_workspace_plugins(ws_dir: &Path) -> Result<PluginVerifyReport, Too
 
         if is_wasm && !plugin.target.is_empty() {
             let resolved = resolve_plugin_path(ws_dir, &plugin.target);
-            match fs::read(&resolved) {
+            match crate::safefile::read_regular_bounded(&resolved, 64 * 1024 * 1024) {
                 Ok(bytes) => {
                     if !bytes.starts_with(WASM_MAGIC) {
                         plugin_ok = false;

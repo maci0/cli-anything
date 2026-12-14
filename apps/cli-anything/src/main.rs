@@ -483,12 +483,26 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             if !BROKEN_PIPE_SEEN.load(Ordering::Acquire) {
-                let formatted = format_error_for_stderr(&err, resolved);
+                let scrubbed_err = scrub_tool_error_privacy(err);
+                let formatted = format_error_for_stderr(&scrubbed_err, resolved);
                 let _ = writeln!(io::stderr(), "{formatted}");
+                return ExitCode::from(exit_code_for_error(&scrubbed_err));
             }
             ExitCode::from(exit_code_for_error(&err))
         }
     }
+}
+
+fn scrub_tool_error_privacy(mut err: ToolError) -> ToolError {
+    let home = std::env::var("HOME").ok();
+    err.message = cli_anything_wire::redact::scrub_privacy_text(&err.message, home.as_deref());
+    if let Some(hint) = err.hint.take() {
+        err.hint = Some(cli_anything_wire::redact::scrub_privacy_text(
+            &hint,
+            home.as_deref(),
+        ));
+    }
+    err
 }
 
 fn handle_clap_error(err: clap::Error, raw_argv: &[String], is_tty: bool) -> ExitCode {
@@ -510,8 +524,10 @@ fn handle_clap_error(err: clap::Error, raw_argv: &[String], is_tty: bool) -> Exi
                 .filter(|l| !l.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let tool_err = ToolError::new(ErrorKind::Usage, msg)
-                .with_hint("Run `cli-anything --help` or `cli-anything schema` for usage");
+            let tool_err = scrub_tool_error_privacy(
+                ToolError::new(ErrorKind::Usage, msg)
+                    .with_hint("Run `cli-anything --help` or `cli-anything schema` for usage"),
+            );
             let formatted = format_error_for_stderr(&tool_err, fmt);
             let _ = writeln!(io::stderr(), "{formatted}");
             ExitCode::from(tool_err.exit_code() as u8)

@@ -167,6 +167,95 @@ pub fn enforce_policy(format: &str, policy: PolicyMode) -> Result<(), ToolError>
     Ok(())
 }
 
+const MAX_INSPECT_BINARY_BYTES: usize = 512 * 1024 * 1024;
+const MAX_INSPECT_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+const UNIX_INSPECT_OPEN_FLAGS: i32 = 0o0004000 | 0o2000000; // O_NONBLOCK | O_CLOEXEC
+
+#[cfg(target_os = "macos")]
+const UNIX_INSPECT_OPEN_FLAGS: i32 = 0x0004 | 0x1000000; // O_NONBLOCK | O_CLOEXEC
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const UNIX_INSPECT_OPEN_FLAGS: i32 = 0;
+
+/// Safely reads a user-supplied regular file up to `max_bytes`, rejecting FIFOs/devices/dirs
+/// without hanging via `O_NONBLOCK | O_CLOEXEC` and `fstat` (`file_type().is_file()`).
+fn read_inspect_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ToolError> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_INSPECT_OPEN_FLAGS != 0 {
+            opts.custom_flags(UNIX_INSPECT_OPEN_FLAGS);
+        }
+    }
+    let file = opts.open(path).map_err(|e| {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::Usage
+        };
+        ToolError::new(kind, format!("cannot read target '{}': {e}", path.display()))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("cannot stat target '{}': {e}", path.display()),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "refused to inspect non-regular file (FIFO/directory/device/socket) '{}'",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "target '{}' ({} bytes) exceeds maximum allowed size of {max_bytes} bytes",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(max_bytes).min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("cannot read target '{}': {e}", path.display()),
+        )
+    })?;
+    if buf.len() > max_bytes {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "target '{}' grew beyond maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_inspect_text(path: &Path) -> Result<String, ToolError> {
+    let bytes = read_inspect_bytes(path, MAX_INSPECT_TEXT_BYTES)?;
+    String::from_utf8(bytes).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("target '{}' is not valid UTF-8: {e}", path.display()),
+        )
+    })
+}
+
 /// Inspects a file on disk or live `http(s)://` web URL and returns a structured inventory summary.
 pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary, ToolError> {
     let path_str = path.to_string_lossy().into_owned();
@@ -199,12 +288,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "android-apk" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_android_apk_bytes(&path_str, &bytes, policy)?;
             let origins = extract_origins_from_urls(&report.endpoints);
             let mut unknowns = vec![ResidualUnknown {
@@ -259,12 +343,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "ios-bundle" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_ios_ipa_bytes(&path_str, &bytes, policy)?;
             let origins = extract_origins_from_urls(&report.endpoints);
             return Ok(InspectionSummary {
@@ -286,12 +365,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "electron-asar" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_electron_asar_bytes(&path_str, &bytes, policy)?;
             let origins = extract_origins_from_urls(&report.api_routes);
             return Ok(InspectionSummary {
@@ -313,12 +387,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "macos-app-zip" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_macos_app_zip_bytes(&path_str, &bytes, policy)?;
             let origins = extract_origins_from_urls(&report.api_routes);
             return Ok(InspectionSummary {
@@ -342,12 +411,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "tar-gz-archive" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_tar_gz_bytes(&path_str, &bytes, policy)?;
             let origins = extract_origins_from_urls(&report.api_routes);
             return Ok(InspectionSummary {
@@ -371,12 +435,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "jvm-archive" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_jvm_archive_bytes(&path_str, &bytes, policy)?;
             return Ok(InspectionSummary {
                 input: path_str,
@@ -397,12 +456,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "deb-package" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_deb_bytes(&path_str, &bytes, policy)?;
             return Ok(InspectionSummary {
                 input: path_str,
@@ -423,12 +477,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "rpm-package" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_rpm_bytes(&path_str, &bytes, policy)?;
             return Ok(InspectionSummary {
                 input: path_str,
@@ -449,12 +498,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "appimage-package" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_appimage_bytes(&path_str, &bytes, policy)?;
             return Ok(InspectionSummary {
                 input: path_str,
@@ -475,12 +519,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "dmg-package" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             let report = inspect_dmg_bytes(&path_str, &bytes, policy)?;
             let origins = extract_origins_from_urls(&report.api_routes);
             return Ok(InspectionSummary {
@@ -528,12 +567,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             });
         }
         "local-path" => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read target '{}': {e}", path.display()),
-                )
-            })?;
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
             if is_appimage_magic(&bytes) {
                 enforce_policy("appimage-package", policy)?;
                 let report = inspect_appimage_bytes(&path_str, &bytes, policy)?;
@@ -650,12 +684,7 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
         _ => {}
     }
 
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        ToolError::new(
-            ErrorKind::NotFound,
-            format!("cannot read target '{}': {e}", path.display()),
-        )
-    })?;
+    let raw = read_inspect_text(path)?;
 
     match format {
         "har-1.2" => {
