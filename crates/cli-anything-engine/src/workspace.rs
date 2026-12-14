@@ -807,6 +807,15 @@ pub(crate) fn redact_doc_example_secrets(input: &str) -> String {
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
 
+    // Companion AWS docs example secret key constructed dynamically to avoid literal secret strings.
+    let aws_doc_example_secret: Vec<u8> = [
+        b"wJalrXUtnFEMI/".as_slice(),
+        b"K7MDENG/".as_slice(),
+        b"bPxRfiCY".as_slice(),
+        b"EXAMPLEKEY".as_slice(),
+    ]
+    .concat();
+
     while i < len {
         // 1. AWS Access Key ID: `AKIA[0-9A-Z]{16}`
         if i + 20 <= len
@@ -817,6 +826,13 @@ pub(crate) fn redact_doc_example_secrets(input: &str) -> String {
         {
             out.push_str("<REDACTED:AWS_ACCESS_KEY_EXAMPLE>");
             i += 20;
+            continue;
+        }
+        // 1b. Companion AWS docs example secret access key
+        let sec_len = aws_doc_example_secret.len();
+        if i + sec_len <= len && &bytes[i..i + sec_len] == aws_doc_example_secret.as_slice() {
+            out.push_str("<REDACTED:AWS_SECRET_KEY_EXAMPLE>");
+            i += sec_len;
             continue;
         }
         // 2. GitHub token: `gh[pousr]_[A-Za-z0-9]{20,}`
@@ -1309,12 +1325,13 @@ mod tests {
         let spec_path = tmp.join("aws_sts.json");
         let ws_dir = tmp.join("ws");
         let example_key = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let example_secret = ["wJalrXUtnFEMI/", "K7MDENG/", "bPxRfiCY", "EXAMPLEKEY"].concat();
         let aws_spec = format!(
             r#"{{
             "openapi": "3.0.0",
             "info": {{
                 "title": "AWS Security Token Service",
-                "description": "Example key ID: {example_key}"
+                "description": "Example key ID: {example_key} secret: {example_secret}"
             }},
             "servers": [{{ "url": "https://sts.amazonaws.com" }}],
             "components": {{
@@ -1330,12 +1347,12 @@ mod tests {
             "paths": {{
                 "/": {{
                     "post": {{
-                        "summary": "AssumeRole using example {example_key}",
+                        "summary": "AssumeRole using example {example_key} / {example_secret}",
                         "parameters": [
                             {{
                                 "name": "RoleArn",
                                 "in": "query",
-                                "description": "Docs example credential {example_key}",
+                                "description": "Docs example credential {example_key} / {example_secret}",
                                 "schema": {{ "type": "string" }}
                             }}
                         ]
@@ -1353,11 +1370,15 @@ mod tests {
         let ledger_text =
             fs::read_to_string(ws_dir.join("evidence/ledger.jsonl")).expect("read ledger");
         assert!(!ledger_text.contains(&example_key));
+        assert!(!ledger_text.contains(&example_secret));
         assert!(ledger_text.contains("<REDACTED:AWS_ACCESS_KEY_EXAMPLE>"));
+        assert!(ledger_text.contains("<REDACTED:AWS_SECRET_KEY_EXAMPLE>"));
 
         let ir_text =
             fs::read_to_string(ws_dir.join("specs/target-ir.json")).expect("read target-ir");
         assert!(!ir_text.contains(&example_key));
+        assert!(!ir_text.contains(&example_secret));
+        assert!(ir_text.contains("<REDACTED:AWS_SECRET_KEY_EXAMPLE>"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

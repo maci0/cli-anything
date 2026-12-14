@@ -78,8 +78,8 @@ const MAX_ASAR_SCANNED_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MACOS_ZIP_TEXT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum decompressed size for an embedded `app.asar` inside an archive (256 MiB).
 const MAX_MACOS_ZIP_ASAR_BYTES: usize = 256 * 1024 * 1024;
-/// Maximum decompressed size for an embedded native executable inside a `.zip`/`.tar.gz` (128 MiB).
-const MAX_MACOS_ZIP_BINARY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum decompressed size for an embedded native executable inside a `.zip`/`.tar.gz` (512 MiB).
+const MAX_MACOS_ZIP_BINARY_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum byte slice scanned in a native ELF/PE/Mach-O binary (512 MiB).
 const MAX_NATIVE_BINARY_SCAN_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of endpoints returned from a single native binary inspection.
@@ -2468,6 +2468,66 @@ fn is_jvm_zip_directory(dir: &[ZipEntryMeta]) -> bool {
     has_class
 }
 
+/// Returns `true` when a JVM `.class` `CONSTANT_Utf8` string is an internal Java class/package
+/// descriptor (e.g. `org/h2/api/ErrorCode`, `com/...`, `java/...`, `javax/...`, `(L...;)V`) or
+/// a path whose final segment after `/api/` is a PascalCase class name without lowercase REST
+/// segments.
+fn is_jvm_internal_class_descriptor(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("ws://")
+        || trimmed.starts_with("wss://")
+        || trimmed.contains("://")
+    {
+        return false;
+    }
+    if !trimmed.contains('/') {
+        return false;
+    }
+    // JVM method descriptors like `(Ljava/lang/String;)Lorg/foo/Bar;`
+    if trimmed.starts_with('(') && trimmed.contains(")L") {
+        return true;
+    }
+    // Internal JVM package prefixes (plain or array/object descriptor `[L...;`)
+    let stripped = trimmed
+        .trim_start_matches('[')
+        .trim_start_matches('L');
+    if !trimmed.contains(' ')
+        && !trimmed.contains('?')
+        && (stripped.starts_with("org/")
+            || stripped.starts_with("com/")
+            || stripped.starts_with("java/")
+            || stripped.starts_with("javax/"))
+    {
+        return true;
+    }
+    // Reject paths whose final segment after `/api/` is a PascalCase class name with no lowercase
+    // REST segments after `/api/` (e.g. `foo/api/ErrorCode` or `/api/ErrorCode`).
+    if let Some((_, after_api)) = trimmed.split_once("/api/") {
+        let clean_tail = after_api.trim_end_matches(';').trim_end_matches('/');
+        let segs: Vec<&str> = clean_tail.split('/').filter(|seg| !seg.is_empty()).collect();
+        if let Some(last) = segs.last() {
+            let is_pascal_class = last.len() >= 2
+                && last.as_bytes()[0].is_ascii_uppercase()
+                && last
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                && last.bytes().any(|b| b.is_ascii_lowercase());
+            let has_lowercase_rest_seg = segs.iter().any(|seg| {
+                seg.as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_lowercase)
+            });
+            if is_pascal_class && !has_lowercase_rest_seg {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn inspect_jvm_zip_directory(
     source_name: &str,
     bytes: &[u8],
@@ -2510,7 +2570,7 @@ fn inspect_jvm_zip_directory(
             continue;
         };
         for s in parse_jvm_class_utf8_strings(&payload) {
-            if s.len() >= 4 {
+            if s.len() >= 4 && !is_jvm_internal_class_descriptor(&s) {
                 scan_native_binary_ascii_run(&s, &mut origins, &mut endpoints);
                 scan_native_auth_hints(&s, &mut auth_hints);
             }
@@ -7193,6 +7253,102 @@ fn is_dmg_image(bytes: &[u8]) -> bool {
         || find_subslice(head, b"bplist00").is_some()
 }
 
+/// Returns `true` when a macOS `CFBundleIdentifier` belongs to a helper/agent/XPC sub-bundle
+/// (e.g. `com.example.App.Helper`, `com.example.App.Helper.Renderer`, `com.example.App.Agent`,
+/// `com.example.App.XPCService`) rather than the main application bundle.
+fn is_dmg_sub_bundle_id(bundle_id: &str) -> bool {
+    bundle_id.split('.').any(|seg| {
+        let low = seg.to_ascii_lowercase();
+        low == "helper"
+            || low == "agent"
+            || low == "xpc"
+            || low == "xpcservice"
+            || low.ends_with("helper")
+            || low.ends_with("agent")
+            || low.ends_with("xpc")
+            || low.starts_with("xpc")
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_dmg_plist_candidate(
+    cand_name: Option<String>,
+    cand_bundle_id: Option<String>,
+    cand_version: Option<String>,
+    cand_executable: Option<String>,
+    app_name: &mut Option<String>,
+    bundle_id: &mut Option<String>,
+    version: &mut Option<String>,
+    executable: &mut Option<String>,
+) {
+    let upgrade_from_sub_bundle = match (bundle_id.as_deref(), cand_bundle_id.as_deref()) {
+        (Some(existing), Some(cand)) => {
+            is_dmg_sub_bundle_id(existing) && !is_dmg_sub_bundle_id(cand)
+        }
+        _ => false,
+    };
+
+    if upgrade_from_sub_bundle {
+        *bundle_id = cand_bundle_id;
+        if cand_name.is_some() {
+            *app_name = cand_name;
+        }
+        if cand_version.is_some() {
+            *version = cand_version;
+        }
+        if cand_executable.is_some() {
+            *executable = cand_executable;
+        }
+        return;
+    }
+
+    if bundle_id.is_none() && cand_bundle_id.is_some() {
+        *bundle_id = cand_bundle_id;
+    }
+    if app_name.is_none() && cand_name.is_some() {
+        *app_name = cand_name;
+    }
+    if version.is_none() && cand_version.is_some() {
+        *version = cand_version;
+    }
+    if executable.is_none() && cand_executable.is_some() {
+        *executable = cand_executable;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_xml_plist_text(
+    xml: &str,
+    app_name: &mut Option<String>,
+    bundle_id: &mut Option<String>,
+    version: &mut Option<String>,
+    executable: &mut Option<String>,
+    url_schemes: &mut BTreeSet<String>,
+) {
+    if !(xml.contains("CFBundleIdentifier") || xml.contains("CFBundleExecutable")) {
+        return;
+    }
+    let cand_name = extract_xml_plist_string(xml, "CFBundleDisplayName")
+        .or_else(|| extract_xml_plist_string(xml, "CFBundleName"));
+    let cand_bundle_id = extract_xml_plist_string(xml, "CFBundleIdentifier");
+    let cand_version = extract_xml_plist_string(xml, "CFBundleShortVersionString")
+        .or_else(|| extract_xml_plist_string(xml, "CFBundleVersion"));
+    let cand_executable = extract_xml_plist_string(xml, "CFBundleExecutable");
+    merge_dmg_plist_candidate(
+        cand_name,
+        cand_bundle_id,
+        cand_version,
+        cand_executable,
+        app_name,
+        bundle_id,
+        version,
+        executable,
+    );
+    for scheme in extract_xml_plist_string_array(xml, "CFBundleURLSchemes") {
+        url_schemes.insert(scheme);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_dmg_chunk_for_plist(
     chunk: &[u8],
@@ -7203,67 +7359,43 @@ fn scan_dmg_chunk_for_plist(
     url_schemes: &mut BTreeSet<String>,
     api_routes: &mut BTreeSet<String>,
 ) {
-    // Check for XML Info.plist (skip UDIF partition-map plists that lack CFBundle* keys).
-    if let Ok(text) = std::str::from_utf8(chunk) {
-        if text.contains("CFBundleIdentifier") || text.contains("CFBundleExecutable") {
-            if app_name.is_none()
-                && let Some(v) = extract_xml_plist_string(text, "CFBundleDisplayName")
-                    .or_else(|| extract_xml_plist_string(text, "CFBundleName"))
-            {
-                *app_name = Some(v);
-            }
-            if bundle_id.is_none() {
-                *bundle_id = extract_xml_plist_string(text, "CFBundleIdentifier");
-            }
-            if version.is_none() {
-                *version = extract_xml_plist_string(text, "CFBundleShortVersionString")
-                    .or_else(|| extract_xml_plist_string(text, "CFBundleVersion"));
-            }
-            if executable.is_none() {
-                *executable = extract_xml_plist_string(text, "CFBundleExecutable");
-            }
-            for scheme in extract_xml_plist_string_array(text, "CFBundleURLSchemes") {
-                url_schemes.insert(scheme);
-            }
+    // Scan all XML Info.plist blocks in the chunk (skip UDIF partition-map plists lacking CFBundle* keys).
+    let mut found_xml_block = false;
+    let mut offset = 0usize;
+    while offset < chunk.len() {
+        let Some(rel_start) = find_subslice(&chunk[offset..], b"<?xml") else {
+            break;
+        };
+        let plist_pos = offset + rel_start;
+        let Some(end_rel) = find_subslice(&chunk[plist_pos..], b"</plist>") else {
+            break;
+        };
+        let end_pos = plist_pos + end_rel + 8;
+        if let Ok(xml) = std::str::from_utf8(&chunk[plist_pos..end_pos]) {
+            found_xml_block = true;
+            apply_xml_plist_text(xml, app_name, bundle_id, version, executable, url_schemes);
         }
-    } else if let Some(plist_pos) = find_subslice(chunk, b"<?xml")
-        && let Some(end_rel) = find_subslice(&chunk[plist_pos..], b"</plist>")
+        offset = end_pos;
+    }
+    if !found_xml_block
+        && let Ok(text) = std::str::from_utf8(chunk)
     {
-        let plist_slice = &chunk[plist_pos..plist_pos + end_rel + 8];
-        if let Ok(xml) = std::str::from_utf8(plist_slice)
-            && (xml.contains("CFBundleIdentifier") || xml.contains("CFBundleExecutable"))
-        {
-            if app_name.is_none()
-                && let Some(v) = extract_xml_plist_string(xml, "CFBundleDisplayName")
-                    .or_else(|| extract_xml_plist_string(xml, "CFBundleName"))
-            {
-                *app_name = Some(v);
-            }
-            if bundle_id.is_none() {
-                *bundle_id = extract_xml_plist_string(xml, "CFBundleIdentifier");
-            }
-            if version.is_none() {
-                *version = extract_xml_plist_string(xml, "CFBundleShortVersionString")
-                    .or_else(|| extract_xml_plist_string(xml, "CFBundleVersion"));
-            }
-            if executable.is_none() {
-                *executable = extract_xml_plist_string(xml, "CFBundleExecutable");
-            }
-            for scheme in extract_xml_plist_string_array(xml, "CFBundleURLSchemes") {
-                url_schemes.insert(scheme);
-            }
-        }
+        apply_xml_plist_text(text, app_name, bundle_id, version, executable, url_schemes);
     }
 
     // Check for embedded binary plist (`bplist00`).
     if let Some(bp_pos) = find_subslice(chunk, b"bplist00") {
         let bp_slice = &chunk[bp_pos..chunk.len().min(bp_pos.saturating_add(256 * 1024))];
+        let mut cand_name = None;
+        let mut cand_bundle_id = None;
+        let mut cand_version = None;
+        let mut cand_executable = None;
         let parsed = extract_bplist00_dict_macos_metadata(
             bp_slice,
-            app_name,
-            bundle_id,
-            version,
-            executable,
+            &mut cand_name,
+            &mut cand_bundle_id,
+            &mut cand_version,
+            &mut cand_executable,
             url_schemes,
             api_routes,
         );
@@ -7272,14 +7404,24 @@ fn scan_dmg_chunk_for_plist(
         {
             extract_bplist_macos_metadata(
                 &strings,
-                app_name,
-                bundle_id,
-                version,
-                executable,
+                &mut cand_name,
+                &mut cand_bundle_id,
+                &mut cand_version,
+                &mut cand_executable,
                 url_schemes,
                 api_routes,
             );
         }
+        merge_dmg_plist_candidate(
+            cand_name,
+            cand_bundle_id,
+            cand_version,
+            cand_executable,
+            app_name,
+            bundle_id,
+            version,
+            executable,
+        );
     }
 }
 
@@ -9365,5 +9507,94 @@ mod tests {
             .find(|e| e.command_path == "tauri delete-item")
             .unwrap();
         assert!(del_ep.destructive);
+    }
+
+    #[test]
+    fn jvm_class_utf8_rejects_internal_java_class_and_pascalcase_api_descriptors() {
+        assert_eq!(MAX_MACOS_ZIP_BINARY_BYTES, 512 * 1024 * 1024);
+
+        let class_bytes = build_minimal_jvm_class(&[
+            "org/h2/api/ErrorCode",
+            "com/acme/api/UserService",
+            "java/lang/Object",
+            "javax/servlet/http/HttpServlet",
+            "custom/pkg/api/QueryBuilder",
+            "(Ljava/lang/String;)Lorg/h2/api/ErrorCode;",
+            "https://api.acme-jvm.example/api/v1/datasets",
+            "/api/v1/queries",
+        ]);
+        let jar = build_stored_zip(&[
+            ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMain-Class: com.acme.Main\r\n"),
+            ("com/acme/Main.class", &class_bytes),
+        ]);
+
+        let report =
+            inspect_jvm_archive_bytes("acme.jar", &jar, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(
+            report.endpoints.contains(&"/api/v1/queries".to_string()),
+            "real REST route must be kept: {:?}",
+            report.endpoints
+        );
+        assert!(
+            !report.endpoints.iter().any(|e| {
+                e.contains("ErrorCode")
+                    || e.contains("UserService")
+                    || e.contains("QueryBuilder")
+                    || e.contains("HttpServlet")
+            }),
+            "JVM class descriptors must be rejected: {:?}",
+            report.endpoints
+        );
+    }
+
+    #[test]
+    fn dmg_prefers_main_app_bundle_id_over_helper_agent_xpc_sub_bundles() {
+        let helper_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>StudioMac Helper (Renderer)</string>
+  <key>CFBundleIdentifier</key><string>io.studiomac.desktop.Helper.Renderer</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleExecutable</key><string>StudioMac Helper</string>
+</dict></plist>"#;
+        let agent_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>StudioMac Agent</string>
+  <key>CFBundleIdentifier</key><string>io.studiomac.desktop.Agent</string>
+</dict></plist>"#;
+        let xpc_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>StudioMac XPC</string>
+  <key>CFBundleIdentifier</key><string>io.studiomac.desktop.XPC</string>
+</dict></plist>"#;
+        let main_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>StudioMac</string>
+  <key>CFBundleIdentifier</key><string>io.studiomac.desktop</string>
+  <key>CFBundleShortVersionString</key><string>3.1.0</string>
+  <key>CFBundleExecutable</key><string>StudioMac</string>
+</dict></plist>"#;
+
+        // Place Helper, Agent, and XPC plists BEFORE the main app Info.plist in the DMG stream.
+        let mut dmg = Vec::new();
+        dmg.extend_from_slice(helper_plist);
+        dmg.extend_from_slice(b"\0\0");
+        dmg.extend_from_slice(agent_plist);
+        dmg.extend_from_slice(b"\0\0");
+        dmg.extend_from_slice(xpc_plist);
+        dmg.extend_from_slice(b"\0\0");
+        dmg.extend_from_slice(main_plist);
+        dmg.extend_from_slice(b"\0/api/v1/projects\0");
+        let mut trailer = vec![0u8; 512];
+        trailer[0..4].copy_from_slice(b"koly");
+        dmg.extend_from_slice(&trailer);
+
+        let report =
+            inspect_dmg_bytes("StudioMac.dmg", &dmg, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.bundle_id.as_deref(), Some("io.studiomac.desktop"));
+        assert_eq!(report.app_name.as_deref(), Some("StudioMac"));
+        assert_eq!(report.version.as_deref(), Some("3.1.0"));
+        assert_eq!(report.executable.as_deref(), Some("StudioMac"));
     }
 }

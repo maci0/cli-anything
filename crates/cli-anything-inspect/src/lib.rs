@@ -3098,7 +3098,8 @@ impl<'a> YamlParser<'a> {
                         serde_json::Value::Null
                     }
                 } else {
-                    self.parse_inline_value(val_str)?
+                    let full_val = self.consume_plain_scalar_continuations(val_str, seq_indent);
+                    self.parse_inline_value(&full_val)?
                 };
                 if let Some(a) = anchor {
                     self.anchors.insert(a, val.clone());
@@ -3180,7 +3181,8 @@ impl<'a> YamlParser<'a> {
         } else if val_str.starts_with('{') || val_str.starts_with('[') {
             self.parse_flow_starting_with(val_str)?
         } else {
-            self.parse_inline_value(val_str)?
+            let full_val = self.consume_plain_scalar_continuations(val_str, parent_indent);
+            self.parse_inline_value(&full_val)?
         };
 
         if let Some(a) = anchor {
@@ -3310,6 +3312,38 @@ impl<'a> YamlParser<'a> {
             return cursor.parse_value();
         }
         Ok(parse_yaml_scalar(t))
+    }
+
+    fn consume_plain_scalar_continuations(&mut self, first: &str, parent_indent: usize) -> String {
+        let trimmed = first.trim();
+        if trimmed.starts_with('"')
+            || trimmed.starts_with('\'')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('[')
+        {
+            return trimmed.to_string();
+        }
+        let mut out = trimmed.to_string();
+        while self.idx < self.lines.len() {
+            let line = self.lines[self.idx];
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t == "---" || t == "..." {
+                break;
+            }
+            let ind = yaml_indent(line);
+            if ind <= parent_indent {
+                break;
+            }
+            let cont = strip_yaml_comment(&line[ind..]).trim();
+            if cont.is_empty() {
+                break;
+            }
+            out.push(' ');
+            out.push_str(cont);
+            self.idx += 1;
+        }
+        out
     }
 }
 
@@ -8721,6 +8755,64 @@ operations:
 
         assert!(is_deb_magic(b"!<arch>\ndebian-binary   "));
         assert!(is_rpm_magic(b"\xed\xab\xee\xdb\x03\x00"));
+    }
+
+    #[test]
+    fn yaml_multiline_plain_scalar_in_info_description_synthesizes_paths() {
+        let yaml = r#"openapi: 3.0.0
+info:
+  title: OpenAI API
+  description: The OpenAI REST API. Please see https://platform.openai.com/docs/api-reference
+    for more details.
+  version: 2.3.0
+servers:
+  - url: https://api.openai.com/v1
+tags:
+  - First line of a wrapped tag
+    continuation line
+paths:
+  /models:
+    get:
+      operationId: listModels
+      summary: Lists the currently available models
+      responses:
+        '200':
+          description: OK
+  /chat/completions:
+    post:
+      operationId: createChatCompletion
+      summary: Creates a model response for the given chat conversation
+      responses:
+        '200':
+          description: OK
+"#;
+        let parsed = parse_yaml_to_json(yaml).expect("parse YAML with multiline plain scalar");
+        assert_eq!(
+            parsed["info"]["description"].as_str(),
+            Some("The OpenAI REST API. Please see https://platform.openai.com/docs/api-reference for more details.")
+        );
+        assert_eq!(
+            parsed["tags"][0].as_str(),
+            Some("First line of a wrapped tag continuation line")
+        );
+
+        let bundle = synthesize_from_openapi("openai", "openapi.yaml", yaml, PolicyMode::CleanRoom)
+            .expect("synthesize_from_openapi must succeed through paths:");
+        assert_eq!(bundle.target.endpoints.len(), 2);
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.path_template == "/models")
+        );
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.path_template == "/chat/completions" && e.method == "POST")
+        );
     }
 }
 

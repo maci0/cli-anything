@@ -249,7 +249,8 @@ pub fn synthesize_from_apk_bytes(
         ));
     }
 
-    let (base_url, extra_origins) = extract_distinct_api_origins(&report.endpoints);
+    let (base_url, extra_origins) =
+        extract_distinct_api_origins(&report.endpoints, &[cli_name, source_name]);
 
     let mut path_templates = BTreeSet::new();
     for raw in &report.endpoints {
@@ -615,29 +616,85 @@ fn infer_mobile_auth_flow(
     AuthFlow::None
 }
 
-fn extract_distinct_api_origins(endpoints: &[String]) -> (String, Vec<String>) {
-    let mut https_origins = BTreeSet::new();
-    let mut http_origins = BTreeSet::new();
+fn extract_mobile_app_hint_tokens(app_hints: &[&str]) -> Vec<String> {
+    const GENERIC_TOKENS: &[&str] = &[
+        "apk", "ipa", "app", "com", "org", "net", "io", "dev", "xyz", "android", "ios", "mobile",
+        "release", "debug", "universal", "arm64", "v8a", "armeabi", "v7a", "x86", "signed",
+        "unsigned", "cli", "bin", "zip", "bundle", "client", "main", "prod", "production",
+        "staging", "beta", "alpha", "nightly", "foss", "fdroid", "google", "play",
+    ];
+    let mut tokens = BTreeSet::new();
+    for hint in app_hints {
+        for raw_tok in hint.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let low = raw_tok.to_ascii_lowercase();
+            if low.len() >= 3
+                && !low.chars().all(|c| c.is_ascii_digit())
+                && !GENERIC_TOKENS.contains(&low.as_str())
+            {
+                tokens.insert(low);
+            }
+        }
+    }
+    tokens.into_iter().collect()
+}
+
+fn score_mobile_origin(origin: &str, hint_tokens: &[String]) -> i32 {
+    let Ok(u) = url::Url::parse(origin) else {
+        return 0;
+    };
+    let mut score = if u.scheme() == "https" { 100 } else { 0 };
+    let Some(host) = u.host_str() else {
+        return score;
+    };
+    let h = host.to_ascii_lowercase();
+    let labels: Vec<&str> = h.split('.').collect();
+
+    // Strong boost when the host matches the app/package name.
+    let mut best_hint_boost = 0;
+    for tok in hint_tokens {
+        if labels.contains(&tok.as_str()) {
+            best_hint_boost = best_hint_boost.max(60);
+        } else if tok.len() >= 4 && labels.iter().any(|l| l.contains(tok.as_str())) {
+            best_hint_boost = best_hint_boost.max(45);
+        }
+    }
+    score += best_hint_boost;
+
+    // Prefer dedicated API subdomains over generic third-party domains.
+    if let Some(first) = labels.first().copied() {
+        if first == "api" || first.starts_with("api-") || first.ends_with("-api") {
+            score += 25;
+        } else if matches!(
+            first,
+            "gateway" | "backend" | "rpc" | "graphql" | "sync" | "vault" | "identity" | "auth"
+        ) {
+            score += 12;
+        }
+    }
+
+    score
+}
+
+fn extract_distinct_api_origins(endpoints: &[String], app_hints: &[&str]) -> (String, Vec<String>) {
+    let mut origins = BTreeSet::new();
     for raw in endpoints {
         if is_ignored_url(raw) {
             continue;
         }
         if let Ok(u) = url::Url::parse(raw)
             && u.host_str().is_some()
+            && matches!(u.scheme(), "https" | "http")
         {
-            match u.scheme() {
-                "https" => {
-                    https_origins.insert(u.origin().ascii_serialization());
-                }
-                "http" => {
-                    http_origins.insert(u.origin().ascii_serialization());
-                }
-                _ => {}
-            }
+            origins.insert(u.origin().ascii_serialization());
         }
     }
-    let mut ordered: Vec<String> = https_origins.into_iter().collect();
-    ordered.extend(http_origins);
+    let hint_tokens = extract_mobile_app_hint_tokens(app_hints);
+    let mut ordered: Vec<String> = origins.into_iter().collect();
+    ordered.sort_by(|a, b| {
+        let sa = score_mobile_origin(a, &hint_tokens);
+        let sb = score_mobile_origin(b, &hint_tokens);
+        sb.cmp(&sa).then_with(|| a.cmp(b))
+    });
     let mut iter = ordered.into_iter();
     let base_url = iter
         .next()
@@ -646,7 +703,14 @@ fn extract_distinct_api_origins(endpoints: &[String]) -> (String, Vec<String>) {
     (base_url, extra_origins)
 }
 
+fn contains_path_whitespace(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t' | b' '))
+}
+
 fn normalize_apk_endpoint_path(raw: &str) -> Option<String> {
+    if contains_path_whitespace(raw) {
+        return None;
+    }
     let path_raw = if raw.starts_with("http://") || raw.starts_with("https://") {
         if is_ignored_url(raw) {
             return None;
@@ -665,6 +729,9 @@ fn normalize_apk_endpoint_path(raw: &str) -> Option<String> {
     } else {
         return None;
     };
+    if contains_path_whitespace(&path_raw) {
+        return None;
+    }
 
     let mut segs = Vec::new();
     for seg in path_raw.split('/').filter(|s| !s.is_empty()) {
@@ -1053,7 +1120,14 @@ pub fn synthesize_from_ipa_bytes(
         ));
     }
 
-    let (base_url, extra_origins) = extract_distinct_api_origins(&origin_candidates);
+    let (base_url, extra_origins) = extract_distinct_api_origins(
+        &origin_candidates,
+        &[
+            cli_name,
+            source_name,
+            report.bundle_id.as_deref().unwrap_or(""),
+        ],
+    );
 
     let mut path_templates = BTreeSet::new();
     for raw in &report.endpoints {
@@ -2492,77 +2566,255 @@ fn is_valid_api_host(host: &str) -> bool {
     if labels.len() == 4 && labels.iter().all(|l| l.parse::<u8>().is_ok()) {
         return true;
     }
+    // Reject 2-label `www.<word>` pseudo-hosts (e.g. `https://www.recent`, `https://www.world`,
+    // `http://www.wencodeuricomponent`) — real `www.` FQDNs have at least 3 labels.
+    if labels.len() == 2 && labels[0].eq_ignore_ascii_case("www") {
+        return false;
+    }
     let tld = labels[labels.len() - 1].to_ascii_lowercase();
-    let valid_tld_syntax = (tld.len() >= 2 && tld.len() <= 24 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
-        || (tld.starts_with("xn--") && tld.len() >= 6);
-    if !valid_tld_syntax {
+    if tld.starts_with("xn--") && tld.len() >= 6 {
+        return true;
+    }
+    if tld.len() < 2 || tld.len() > 24 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
         return false;
     }
-    if matches!(
-        tld.as_str(),
-        "css"
-            | "hortcut"
-            | "icon"
-            | "language"
-            | "style"
-            | "years"
-            | "deverror"
-            | "tld"
-            | "jpg"
-            | "jpeg"
-            | "png"
-            | "gif"
-            | "webp"
-            | "svg"
-            | "ico"
-            | "html"
-            | "htm"
-            | "xml"
-            | "json"
-            | "txt"
-            | "js"
-            | "ts"
-            | "kt"
-            | "java"
-            | "class"
-            | "dex"
-            | "apk"
-            | "zip"
-            | "pdf"
-            | "tar"
-            | "gz"
-            | "bz2"
-            | "tgz"
-            | "dmg"
-            | "xmlconstants"
-            | "placeholder"
-            | "local"
-            | "internal"
-            | "invalid"
-    ) {
-        return false;
+    // 2-letter ccTLDs: allow ASCII 2-letter codes except common code/archive file extensions.
+    if tld.len() == 2 {
+        return !matches!(
+            tld.as_str(),
+            "js" | "ts" | "kt" | "gz" | "go" | "py" | "rb" | "rs" | "so" | "xz" | "7z"
+        );
     }
-    if tld.starts_with("sock") || tld.starts_with("exe") || (tld.len() > 3 && tld.starts_with("dev"))
-    {
-        return false;
-    }
-    let real_longer_tlds = [
-        "community",
-        "company",
-        "computer",
-        "network",
-        "organic",
-        "compare",
-        "commerce",
-    ];
-    if !real_longer_tlds.contains(&tld.as_str()) {
-        for short_tld in ["com", "org", "net", "gov", "edu"] {
-            if tld.len() > short_tld.len() && tld.starts_with(short_tld) {
-                return false;
-            }
-        }
-    }
-    true
+    // 3+ letter TLDs: require a recognized gTLD / service TLD (rejects arbitrary concatenated
+    // English words / JS fragments like `.recent`, `.interpretation`, `.wencodeuricomponent`).
+    is_plausible_gtld(&tld)
+}
+
+fn is_plausible_gtld(tld: &str) -> bool {
+    matches!(
+        tld,
+        // Classic & infrastructure gTLDs
+        "com"
+            | "org"
+            | "net"
+            | "edu"
+            | "gov"
+            | "mil"
+            | "int"
+            | "info"
+            | "biz"
+            | "name"
+            | "pro"
+            | "mobi"
+            | "coop"
+            | "aero"
+            | "museum"
+            | "jobs"
+            | "travel"
+            | "tel"
+            | "cat"
+            | "asia"
+            | "post"
+            | "arpa"
+            | "onion"
+            // Test/RFC-2606 example TLD used in unit fixtures
+            | "example"
+            // Common tech, app, cloud, and service gTLDs
+            | "app"
+            | "dev"
+            | "cloud"
+            | "api"
+            | "tech"
+            | "xyz"
+            | "top"
+            | "site"
+            | "online"
+            | "store"
+            | "shop"
+            | "web"
+            | "page"
+            | "link"
+            | "live"
+            | "run"
+            | "pub"
+            | "fun"
+            | "one"
+            | "lol"
+            | "wtf"
+            | "ooo"
+            | "vip"
+            | "win"
+            | "world"
+            | "red"
+            | "blue"
+            | "pink"
+            | "black"
+            | "gold"
+            | "plus"
+            | "zone"
+            | "cool"
+            | "guru"
+            | "life"
+            | "news"
+            | "blog"
+            | "wiki"
+            | "chat"
+            | "mail"
+            | "host"
+            | "codes"
+            | "code"
+            | "tools"
+            | "works"
+            | "space"
+            | "media"
+            | "video"
+            | "audio"
+            | "music"
+            | "photo"
+            | "photos"
+            | "games"
+            | "game"
+            | "play"
+            | "stream"
+            | "watch"
+            | "show"
+            | "radio"
+            | "press"
+            | "today"
+            | "digital"
+            | "network"
+            | "systems"
+            | "solutions"
+            | "services"
+            | "software"
+            | "support"
+            | "security"
+            | "privacy"
+            | "finance"
+            | "money"
+            | "bank"
+            | "pay"
+            | "cash"
+            | "exchange"
+            | "market"
+            | "trade"
+            | "capital"
+            | "ventures"
+            | "fund"
+            | "credit"
+            | "insure"
+            | "health"
+            | "care"
+            | "clinic"
+            | "fitness"
+            | "social"
+            | "community"
+            | "forum"
+            | "club"
+            | "team"
+            | "group"
+            | "family"
+            | "house"
+            | "home"
+            | "land"
+            | "city"
+            | "town"
+            | "earth"
+            | "global"
+            | "center"
+            | "studio"
+            | "design"
+            | "art"
+            | "agency"
+            | "company"
+            | "computer"
+            | "commerce"
+            | "organic"
+            | "foundation"
+            | "institute"
+            | "academy"
+            | "school"
+            | "college"
+            | "university"
+            | "science"
+            | "research"
+            | "energy"
+            | "eco"
+            | "green"
+            | "bio"
+            | "farm"
+            | "food"
+            | "coffee"
+            | "cafe"
+            | "hotel"
+            | "flights"
+            | "tours"
+            | "guide"
+            | "tips"
+            | "help"
+            | "how"
+            | "fyi"
+            | "diy"
+            | "expert"
+            | "reviews"
+            | "report"
+            | "directory"
+            | "events"
+            | "tickets"
+            | "deals"
+            | "sale"
+            | "promo"
+            | "free"
+            | "direct"
+            | "express"
+            | "delivery"
+            | "auto"
+            | "cars"
+            | "car"
+            | "bike"
+            | "pet"
+            | "vet"
+            | "law"
+            | "legal"
+            | "tax"
+            | "consulting"
+            | "marketing"
+            | "email"
+            | "domains"
+            | "hosting"
+            | "bot"
+            | "box"
+            | "foo"
+            | "mov"
+            | "nexus"
+            | "meme"
+            | "ing"
+            | "phd"
+            | "prof"
+            | "rsvp"
+            | "channel"
+            | "search"
+            | "map"
+            | "new"
+            | "now"
+            | "day"
+            | "gle"
+            | "goog"
+            | "google"
+            | "android"
+            | "chrome"
+            | "youtube"
+            | "aws"
+            | "azure"
+            | "apple"
+            | "microsoft"
+            | "github"
+            | "gitlab"
+            | "mozilla"
+            | "ubuntu"
+            | "debian"
+            | "linux"
+    )
 }
 
 fn mobile_host_matches_domain(h: &str, domain: &str) -> bool {
@@ -2641,6 +2893,9 @@ fn is_ignored_url(url_str: &str) -> bool {
         "fcmregistrations.googleapis.com",
         "api.maptiler.com",
         "api.redgifs.com",
+        "axios-http.com",
+        "apps.apple.com",
+        "0x0.st",
     ];
     if matches!(
         h.as_str(),
@@ -2893,7 +3148,9 @@ fn collect_urls_from_text(text: &str, out: &mut BTreeSet<String>) {
 fn collect_endpoints_from_text(text: &str, out: &mut BTreeSet<String>) {
     collect_urls_from_text(text, out);
     for route in extract_js_routes(text) {
-        out.insert(route);
+        if !contains_path_whitespace(&route) {
+            out.insert(route);
+        }
     }
 }
 
@@ -5280,5 +5537,73 @@ mod tests {
                 refresh_url: None,
             }
         );
+    }
+
+    #[test]
+    fn mobile_rejects_whitespace_paths_pseudo_tlds_and_scores_app_matched_base_url() {
+        // 1. Whitespace path rejection (eliminates PDF.js PostScript CMap strings).
+        assert_eq!(
+            normalize_apk_endpoint_path("/CIDInit /ProcSet findresource begin\n12 dict begin"),
+            None
+        );
+        assert_eq!(normalize_apk_endpoint_path("/api/v1/notes\tfoo"), None);
+        assert_eq!(normalize_apk_endpoint_path("/api/v1/notes\r\nbar"), None);
+        assert_eq!(normalize_apk_endpoint_path("/api/v1/notes with spaces"), None);
+        assert_eq!(
+            normalize_apk_endpoint_path("/api/v1/notes"),
+            Some("/api/v1/notes".to_string())
+        );
+
+        // 2. Bogus pseudo-TLD and excluded third-party origin rejection.
+        for bad in [
+            "https://www.recent",
+            "https://www.world",
+            "https://www.interpretation",
+            "http://www.wencodeuricomponent",
+            "https://foo.recent/api/v1",
+            "https://bar.interpretation/v1",
+            "https://axios-http.com/docs/intro",
+            "https://apps.apple.com/app/id12345",
+            "https://0x0.st/upload",
+        ] {
+            assert!(
+                is_ignored_url(bad),
+                "bogus/excluded mobile URL must be rejected: {bad}"
+            );
+        }
+        assert!(!is_ignored_url("https://api.bitwarden.com/sync"));
+        assert!(!is_ignored_url("https://api.bsky.app/xrpc/app.bsky.feed.getTimeline"));
+        assert!(!is_ignored_url("https://audiobookshelf.org/api/libraries"));
+
+        // 3. App-matched & api.* subdomain base_url scoring beats lexicographically first third-party origins.
+        let (bw_base, _) = extract_distinct_api_origins(
+            &[
+                "https://advisorwebsites.com/foo".to_string(),
+                "https://anilineapps.com/bar".to_string(),
+                "https://bitwarden.com/help".to_string(),
+                "https://api.bitwarden.com/sync".to_string(),
+            ],
+            &["bitwarden", "com.x8bit.bitwarden.apk"],
+        );
+        assert_eq!(bw_base, "https://api.bitwarden.com");
+
+        let (bsky_base, _) = extract_distinct_api_origins(
+            &[
+                "https://advisorwebsites.com/foo".to_string(),
+                "https://anilineapps.com/bar".to_string(),
+                "https://api.bsky.app/xrpc/app.bsky.feed.getTimeline".to_string(),
+            ],
+            &["bluesky", "bluesky.apk"],
+        );
+        assert_eq!(bsky_base, "https://api.bsky.app");
+
+        let (abs_base, _) = extract_distinct_api_origins(
+            &[
+                "https://advisorwebsites.com/foo".to_string(),
+                "https://audiobookshelf.org/api/libraries".to_string(),
+            ],
+            &["audiobookshelf", "audiobookshelf-release.apk"],
+        );
+        assert_eq!(abs_base, "https://audiobookshelf.org");
     }
 }

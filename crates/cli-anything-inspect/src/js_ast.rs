@@ -490,6 +490,21 @@ impl AstEndpointExtractor {
             return;
         };
 
+        // 0. RxJS `webSocket(url)` / `webSocket({ url: ... })` (e.g. Angular apps like mempool.space)
+        if chain.last() == Some(&"webSocket") {
+            if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression) {
+                let url_opt = extract_url_or_path_expr(first_arg, &self.string_consts)
+                    .or_else(|| extract_object_string_prop(first_arg, "url", &self.string_consts));
+                if let Some(path) = url_opt {
+                    let trimmed = path.trim();
+                    if looks_like_url_or_path(trimmed) {
+                        self.record("WS".to_string(), path, chain.join("."));
+                    }
+                }
+            }
+            return;
+        }
+
         // 1. fetch(url, init?), window.fetch, globalThis.fetch, or member *.fetch(url, init?)
         let is_global_fetch = chain.as_slice() == ["fetch"]
             || chain.as_slice() == ["window", "fetch"]
@@ -1133,5 +1148,27 @@ mod tests {
         assert!(pairs.contains(&("POST", "/api/v1/items/{id}")), "pairs={pairs:?}");
         assert!(pairs.contains(&("GET", "/api/v1/overview")), "pairs={pairs:?}");
         assert!(pairs.contains(&("GET", "/api/v1/inner")), "pairs={pairs:?}");
+    }
+
+    #[test]
+    fn extracts_rxjs_websocket_string_and_config_object_calls() {
+        let js = r#"
+            import { webSocket } from "rxjs/webSocket";
+            const feed1 = webSocket("wss://mempool.space/api/v1/ws");
+            const feed2 = (net) => rxjs.webSocket({ url: `wss://mempool.space/${net}/api/v1/ws`, openObserver: {} });
+        "#;
+        let cands = extract_js_ast_endpoints(js, "websocket.service.ts").unwrap();
+        assert!(
+            cands.iter().any(|c| c.method == "WS"
+                && c.path == "wss://mempool.space/api/v1/ws"
+                && c.call_site == "webSocket"),
+            "cands={cands:?}"
+        );
+        assert!(
+            cands.iter().any(|c| c.method == "WS"
+                && c.path == "wss://mempool.space/{net}/api/v1/ws"
+                && c.call_site == "rxjs.webSocket"),
+            "cands={cands:?}"
+        );
     }
 }

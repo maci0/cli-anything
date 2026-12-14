@@ -1380,7 +1380,7 @@ fn extract_minified_bundle_endpoints(
             if let Some(m) = cap.get(1) {
                 let raw_path = m.as_str();
                 if raw_path.len() <= 220 {
-                    let method = if raw_path == "/graphql" { "POST" } else { "GET" };
+                    let method = infer_default_web_method(raw_path);
                     push_trpc_or_plain_candidate(
                         &mut out,
                         method,
@@ -1404,7 +1404,7 @@ fn extract_minified_bundle_endpoints(
                 let raw_m = m.as_str();
                 if raw_m.len() <= 220 {
                     let normalized = normalize_template_placeholders(raw_m);
-                    let method = if normalized == "/graphql" { "POST" } else { "GET" };
+                    let method = infer_default_web_method(&normalized);
                     push_trpc_or_plain_candidate(
                         &mut out,
                         method,
@@ -1455,7 +1455,7 @@ fn extract_minified_bundle_endpoints(
                 if raw_m.len() <= 240 {
                     let raw = normalize_template_placeholders(raw_m);
                     if is_plausible_api_origin_url(&raw, entry_origin, entry_host) {
-                        let method = if raw.ends_with("/graphql") { "POST" } else { "GET" };
+                        let method = infer_default_web_method(&raw);
                         out.push(JsEndpointCandidate {
                             method: method.to_string(),
                             path: raw,
@@ -1487,8 +1487,9 @@ fn extract_minified_bundle_endpoints(
                         && let Some(h) = u.host_str()
                         && host_matches_domain(&h.to_ascii_lowercase(), &base_domain)
                     {
+                        let method = infer_default_web_method(&raw);
                         out.push(JsEndpointCandidate {
-                            method: "GET".to_string(),
+                            method: method.to_string(),
                             path: raw,
                             call_site: "cross_origin_api".to_string(),
                         });
@@ -1798,6 +1799,33 @@ fn singularize_parent_noun(raw_seg: &str) -> String {
     }
 }
 
+/// Infers `POST` for GraphQL and mutating auth/action leaf paths when no explicit HTTP method
+/// was captured from a JS bundle literal.
+fn infer_default_web_method(path: &str) -> &'static str {
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    let lower = clean.trim_end_matches('/').to_ascii_lowercase();
+    if lower == "/graphql" || lower.ends_with("/graphql") {
+        return "POST";
+    }
+    let leaf = lower.rsplit('/').next().unwrap_or("");
+    if matches!(
+        leaf,
+        "logout" | "sign-out" | "subscribe" | "confirm" | "ingest" | "feedback" | "extend"
+    ) {
+        "POST"
+    } else {
+        "GET"
+    }
+}
+
+/// Returns `true` for 1-letter minified identifiers (`e`, `t`, `n`) and 2-char minified
+/// bundle identifiers matching `^[A-Z][0-9]$` (e.g. `C4`).
+fn is_minified_param_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (bytes.len() == 1 && bytes[0].is_ascii_alphabetic())
+        || (bytes.len() == 2 && bytes[0].is_ascii_uppercase() && bytes[1].is_ascii_digit())
+}
+
 fn semantic_param_name_for_minified(normalized_segments: &[String]) -> String {
     let parent = normalized_segments
         .iter()
@@ -1957,8 +1985,8 @@ fn normalize_and_filter_api_candidate(
     }
 
     // Normalize `:param` segments into `{param}`, ensure balanced braces, filter obvious docs
-    // placeholder segments (e.g. `/RECORD_ID`, `/api/myapp`), and replace 1-letter minified
-    // parameter names (`{e}`, `{t}`, `{n}`) with semantic `{<parent>_id}`.
+    // placeholder segments (e.g. `/RECORD_ID`, `/api/myapp`), and replace 1-letter (`{e}`, `{t}`)
+    // or 2-char `^[A-Z][0-9]$` (`{C4}`) minified parameter names with semantic `{<parent>_id}`.
     let mut normalized_segments = Vec::new();
     for seg in clean.split('/').filter(|s| !s.is_empty()) {
         if is_docs_placeholder_segment(seg) {
@@ -1970,9 +1998,7 @@ fn normalize_and_filter_api_candidate(
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            let param_name = if colon_param.len() == 1
-                && colon_param.chars().all(|c| c.is_ascii_alphabetic())
-            {
+            let param_name = if is_minified_param_name(colon_param) {
                 semantic_param_name_for_minified(&normalized_segments)
             } else {
                 colon_param.to_string()
@@ -1992,9 +2018,7 @@ fn normalize_and_filter_api_candidate(
                 if clean_param.is_empty() {
                     return None;
                 }
-                let param_name = if clean_param.len() == 1
-                    && clean_param.chars().all(|c| c.is_ascii_alphabetic())
-                {
+                let param_name = if is_minified_param_name(&clean_param) {
                     semantic_param_name_for_minified(&normalized_segments)
                 } else {
                     clean_param
@@ -3583,5 +3607,105 @@ const cross="https://api.acme.test/v1/status";
             "expected BearerToken when /oauth/authorize is present, got {:?}",
             oauth_report.auth_detected
         );
+    }
+
+    #[test]
+    fn web_spa_rxjs_websocket_c4_param_normalization_and_mutating_leaf_post_inference() {
+        let mut fetcher = MockWebFetcher::new();
+        fetcher.insert_ok(
+            "https://spa-polish.test/",
+            "text/html",
+            r#"<html><head><script src="/main.js"></script></head></html>"#,
+        );
+        fetcher.insert_ok(
+            "https://spa-polish.test/main.js",
+            "application/javascript",
+            r#"
+                import { webSocket } from "rxjs/webSocket";
+                export const connectBlocks = () => webSocket({ url: "wss://spa-polish.test/api/v1/ws" });
+                export const getCollection = (C4) => fetch(`/v3/collection/${C4}`);
+                const ROUTES = [
+                    "/api/v1/auth/logout",
+                    "/api/v1/auth/sign-out",
+                    "/api/v1/newsletter/subscribe",
+                    "/api/v1/email/confirm",
+                    "/api/v1/events/ingest",
+                    "/api/v1/user/feedback",
+                    "/api/v1/session/extend",
+                    "/api/v1/status",
+                ];
+            "#,
+        );
+
+        let bundle = synthesize_from_web_url_with(
+            "spa-polish",
+            "https://spa-polish.test/",
+            &WebFrontendOptions::default(),
+            PolicyMode::CleanRoom,
+            &fetcher,
+        )
+        .unwrap();
+
+        // 1. RxJS webSocket({ url }) -> WS / Stream (TransportProtocol::WebSocket)
+        let ws_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/api/v1/ws")
+            .expect("expected RxJS WebSocket endpoint /api/v1/ws");
+        assert_eq!(ws_ep.method, "WS");
+        assert_eq!(ws_ep.output_kind, OutputKind::Stream);
+
+        // 2. 2-char minified param `{C4}` normalized to `{collection_id}`
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.path_template == "/v3/collection/{collection_id}"),
+            "expected /v3/collection/{{collection_id}}, got {:?}",
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .map(|e| &e.path_template)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.path_template.contains("{C4}"))
+        );
+
+        // 3. Mutating leaf paths default to POST; read-only leaf paths remain GET.
+        for post_path in [
+            "/api/v1/auth/logout",
+            "/api/v1/auth/sign-out",
+            "/api/v1/newsletter/subscribe",
+            "/api/v1/email/confirm",
+            "/api/v1/events/ingest",
+            "/api/v1/user/feedback",
+            "/api/v1/session/extend",
+        ] {
+            let ep = bundle
+                .target
+                .endpoints
+                .iter()
+                .find(|e| e.path_template == post_path)
+                .unwrap_or_else(|| panic!("missing expected endpoint {post_path}"));
+            assert_eq!(
+                ep.method, "POST",
+                "expected POST for mutating leaf path {post_path}"
+            );
+        }
+        let status_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/api/v1/status")
+            .expect("missing /api/v1/status");
+        assert_eq!(status_ep.method, "GET");
     }
 }
