@@ -141,6 +141,8 @@ pub struct TargetSpec {
     pub extra_origins: Vec<String>,
     #[serde(default)]
     pub auth: AuthFlow,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_alternatives: Vec<AuthFlow>,
     #[serde(default)]
     pub endpoints: Vec<EndpointSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

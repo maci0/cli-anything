@@ -17,10 +17,39 @@ const RESERVED_GLOBAL_FLAGS: &[&str] = &[
     "version",
 ];
 
+/// Returns all active authentication flows in deterministic order: primary first,
+/// followed by deduplicated non-`None` alternatives.
+fn all_auth_flows(target: &TargetSpec) -> Vec<&AuthFlow> {
+    let mut flows: Vec<&AuthFlow> = Vec::new();
+    if !matches!(target.auth, AuthFlow::None) {
+        flows.push(&target.auth);
+    }
+    for alt in &target.auth_alternatives {
+        if !matches!(alt, AuthFlow::None) && !flows.contains(&alt) {
+            flows.push(alt);
+        }
+    }
+    flows
+}
+
+fn auth_scheme_name(auth: &AuthFlow) -> &'static str {
+    match auth {
+        AuthFlow::None => "none",
+        AuthFlow::ApiKey { .. } => "api_key",
+        AuthFlow::BearerToken { .. } => "bearer_token",
+        AuthFlow::BasicAuth { .. } => "basic_auth",
+        AuthFlow::OAuth2Pkce { .. } => "oauth2_pkce",
+        AuthFlow::OAuth2DeviceCode { .. } => "oauth2_device_code",
+        AuthFlow::BrowserSession { .. } => "browser_session",
+        AuthFlow::MutualTls { .. } => "mutual_tls",
+        AuthFlow::HmacSigning { .. } => "hmac_signing",
+    }
+}
+
 /// Enriches a [`CliSpecDocument`] with codegen-provided built-in flags (`--max-bytes`),
 /// embedded MCP stdio command (`mcp-serve`), and auth lifecycle commands (`auth login`,
 /// `auth logout`, `auth profiles`) while keeping 100/100 `clispec` v0.3 conformance.
-pub(crate) fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> CliSpecDocument {
+pub fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> CliSpecDocument {
     let mut spec = base.clone();
 
     if !spec.global_args.iter().any(|g| g.name == "--max-bytes") {
@@ -65,7 +94,44 @@ pub(crate) fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> Cli
         });
     }
 
-    if !matches!(target.auth, AuthFlow::None) {
+    if !all_auth_flows(target).is_empty() {
+        if !spec.commands.iter().any(|c| c.name == "auth status") {
+            spec.commands.push(CommandSpec {
+                name: "auth status".to_string(),
+                description: "Check active profile authentication state".to_string(),
+                effects: Effects::ReadOnly,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                fields_arg: None,
+                stream_format: None,
+                media_type: None,
+                confirmation_bypass_arg: None,
+                idempotency_key_arg: None,
+                requires_tty: false,
+                args: Vec::new(),
+                output_fields: vec![
+                    OutputField {
+                        name: "authenticated".to_string(),
+                        field_type: FieldType::Boolean,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: None,
+                        fields: None,
+                    },
+                    OutputField {
+                        name: "profile".to_string(),
+                        field_type: FieldType::String,
+                        nullable: false,
+                        enum_values: Vec::new(),
+                        items: None,
+                        fields: None,
+                    },
+                ],
+                stdout_schema: None,
+                errors: vec!["auth".to_string()],
+            });
+        }
         if !spec.commands.iter().any(|c| c.name == "auth login") {
             spec.commands.push(CommandSpec {
                 name: "auth login".to_string(),
@@ -341,7 +407,8 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         target.version.trim()
     };
     let env_prefix = env_var_prefix(cli_name);
-    let has_auth = !matches!(target.auth, AuthFlow::None);
+    let auth_flows = all_auth_flows(target);
+    let has_auth = !auth_flows.is_empty();
 
     let enriched_spec = enrich_clispec(target, spec);
     let spec_json = serde_json::to_string_pretty(&enriched_spec).unwrap_or_else(|_| "{}".to_string());
@@ -470,9 +537,16 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         ""
     };
 
-    let auth_check_body = render_auth_check_fn(&target.auth, &env_prefix);
-    let auth_apply_body = render_auth_apply_fn(&target.auth, &env_prefix);
-    let primary_auth_env = primary_auth_env_var(&target.auth, &env_prefix);
+    let primary_flow = auth_flows.first().copied().unwrap_or(&AuthFlow::None);
+    let alt_flows: &[&AuthFlow] = if auth_flows.len() > 1 {
+        &auth_flows[1..]
+    } else {
+        &[]
+    };
+    let auth_check_body = render_auth_check_fn(primary_flow, alt_flows, &env_prefix);
+    let auth_apply_body = render_auth_apply_fn(primary_flow, alt_flows, &env_prefix);
+    let primary_auth_env = primary_auth_env_var(primary_flow, &env_prefix);
+    let primary_auth_scheme = auth_scheme_name(primary_flow);
     let completion_slice = completion_cmds
         .iter()
         .map(|s| rust_str_lit(s))
@@ -489,71 +563,102 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let mut mtls_key_env = String::new();
     let mut hmac_algorithm = String::new();
     let mut hmac_signed_headers: Vec<String> = Vec::new();
-    match &target.auth {
-        AuthFlow::ApiKey {
-            placement: ParamLocation::Header,
-            name,
-            ..
-        } => {
-            redact_auth_headers.push(name.clone());
+
+    let push_unique = |list: &mut Vec<String>, item: String| {
+        if !item.is_empty() && !list.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+            list.push(item);
         }
-        AuthFlow::ApiKey {
-            placement: ParamLocation::Query,
-            name,
-            ..
-        } => {
-            redact_auth_query_params.push(name.clone());
+    };
+
+    for flow in &auth_flows {
+        match flow {
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Header,
+                name,
+                ..
+            } => {
+                push_unique(&mut redact_auth_headers, name.clone());
+            }
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Query,
+                name,
+                ..
+            } => {
+                push_unique(&mut redact_auth_query_params, name.clone());
+            }
+            AuthFlow::BrowserSession {
+                csrf_header: Some(csrf),
+                ..
+            } => {
+                push_unique(&mut redact_auth_headers, csrf.clone());
+            }
+            AuthFlow::BearerToken {
+                refresh_url: Some(refresh),
+                ..
+            } => {
+                if auth_refresh_url.is_empty() {
+                    auth_refresh_url = refresh.clone();
+                }
+            }
+            AuthFlow::OAuth2Pkce {
+                authorize_url,
+                token_url,
+                scopes,
+            } => {
+                if oauth_authorize_url.is_empty() {
+                    oauth_authorize_url = authorize_url.clone();
+                }
+                if oauth_token_url.is_empty() {
+                    oauth_token_url = token_url.clone();
+                }
+                if oauth_scopes.is_empty() {
+                    oauth_scopes = scopes.clone();
+                }
+            }
+            AuthFlow::OAuth2DeviceCode {
+                device_code_url,
+                token_url,
+                scopes,
+            } => {
+                if oauth_authorize_url.is_empty() {
+                    oauth_authorize_url = device_code_url.clone();
+                }
+                if oauth_token_url.is_empty() {
+                    oauth_token_url = token_url.clone();
+                }
+                if oauth_scopes.is_empty() {
+                    oauth_scopes = scopes.clone();
+                }
+            }
+            AuthFlow::MutualTls {
+                cert_env_var,
+                key_env_var,
+            } => {
+                if mtls_cert_env.is_empty() {
+                    mtls_cert_env = sanitize_env_var(cert_env_var);
+                }
+                if mtls_key_env.is_empty() {
+                    mtls_key_env = sanitize_env_var(key_env_var);
+                }
+                push_unique(&mut redact_auth_headers, "X-Mutual-Tls-Cert".to_string());
+                push_unique(&mut redact_auth_headers, "X-Mutual-Tls-Key".to_string());
+            }
+            AuthFlow::HmacSigning {
+                algorithm,
+                signed_headers,
+            } => {
+                if hmac_algorithm.is_empty() {
+                    hmac_algorithm = algorithm.clone();
+                }
+                if hmac_signed_headers.is_empty() {
+                    hmac_signed_headers = signed_headers.clone();
+                }
+                push_unique(&mut redact_auth_headers, "Authorization".to_string());
+                push_unique(&mut redact_auth_headers, "X-Amz-Security-Token".to_string());
+                push_unique(&mut redact_auth_headers, "X-Signature".to_string());
+            }
+            _ => {}
         }
-        AuthFlow::BrowserSession {
-            csrf_header: Some(csrf),
-            ..
-        } => {
-            redact_auth_headers.push(csrf.clone());
-        }
-        AuthFlow::BearerToken {
-            refresh_url: Some(refresh),
-            ..
-        } => {
-            auth_refresh_url = refresh.clone();
-        }
-        AuthFlow::OAuth2Pkce {
-            authorize_url,
-            token_url,
-            scopes,
-        } => {
-            oauth_authorize_url = authorize_url.clone();
-            oauth_token_url = token_url.clone();
-            oauth_scopes = scopes.clone();
-        }
-        AuthFlow::OAuth2DeviceCode {
-            device_code_url,
-            token_url,
-            scopes,
-        } => {
-            oauth_authorize_url = device_code_url.clone();
-            oauth_token_url = token_url.clone();
-            oauth_scopes = scopes.clone();
-        }
-        AuthFlow::MutualTls {
-            cert_env_var,
-            key_env_var,
-        } => {
-            mtls_cert_env = sanitize_env_var(cert_env_var);
-            mtls_key_env = sanitize_env_var(key_env_var);
-            redact_auth_headers.push("X-Mutual-Tls-Cert".to_string());
-            redact_auth_headers.push("X-Mutual-Tls-Key".to_string());
-        }
-        AuthFlow::HmacSigning {
-            algorithm,
-            signed_headers,
-        } => {
-            hmac_algorithm = algorithm.clone();
-            hmac_signed_headers = signed_headers.clone();
-            redact_auth_headers.push("Authorization".to_string());
-            redact_auth_headers.push("X-Amz-Security-Token".to_string());
-            redact_auth_headers.push("X-Signature".to_string());
-        }
-        _ => {}
     }
 
     let redact_headers_slice = redact_auth_headers
@@ -592,6 +697,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let test_clock_env_lit = rust_str_lit(&format!("{env_prefix}_TEST_CLOCK"));
     let test_rng_seed_env_lit = rust_str_lit(&format!("{env_prefix}_TEST_RNG_SEED"));
     let primary_auth_env_lit = rust_str_lit(&primary_auth_env);
+    let primary_auth_scheme_lit = rust_str_lit(primary_auth_scheme);
     let after_help_lit = rust_str_lit(&format!(
         "Run `{cli_name} schema` for machine-readable clispec v0.3 contract (offline, zero auth)."
     ));
@@ -612,6 +718,8 @@ const TEST_CLOCK_ENV: &str = {test_clock_env_lit};
 const TEST_RNG_SEED_ENV: &str = {test_rng_seed_env_lit};
 #[allow(dead_code)]
 const PRIMARY_AUTH_ENV: &str = {primary_auth_env_lit};
+#[allow(dead_code)]
+const PRIMARY_AUTH_SCHEME: &str = {primary_auth_scheme_lit};
 #[allow(dead_code)]
 const REDACT_AUTH_HEADERS: &[&str] = &[{redact_headers_slice}];
 #[allow(dead_code)]
@@ -864,6 +972,7 @@ fn auth_login_hint(auth_kind: &str) -> String {{
 #[allow(dead_code)]
 fn handle_auth_status(profile: Option<&str>) -> Result<runtime::CommandOutput, runtime::CliError> {{
     let (auth_kind, env_ok) = check_auth_env_state();
+    let (_, primary_env_ok) = check_primary_auth_env_state();
     let (active_profile, _) = runtime::auth_store_list(CLI_NAME);
     let target_profile = profile
         .map(str::to_string)
@@ -882,6 +991,10 @@ fn handle_auth_status(profile: Option<&str>) -> Result<runtime::CommandOutput, r
     payload.insert("profile".to_string(), json!(target_profile));
     payload.insert("auth_kind".to_string(), json!(auth_kind));
     payload.insert("source".to_string(), json!(source));
+    payload.insert("scheme".to_string(), json!(PRIMARY_AUTH_SCHEME));
+    payload.insert("env_var".to_string(), json!(PRIMARY_AUTH_ENV));
+    payload.insert("configured".to_string(), json!(primary_env_ok || stored_ok));
+    payload.insert("alternatives".to_string(), Value::Array(auth_alternatives_status()));
     if !OAUTH_AUTHORIZE_URL.is_empty() {{
         payload.insert("authorize_url".to_string(), json!(OAUTH_AUTHORIZE_URL));
     }}
@@ -3518,59 +3631,98 @@ fn primary_auth_env_var(auth: &AuthFlow, env_prefix: &str) -> String {
     sanitize_env_var(&raw)
 }
 
-fn render_auth_check_fn(auth: &AuthFlow, env_prefix: &str) -> String {
-    let env_fn = match auth {
-        AuthFlow::None => {
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {\n    (\"none\", true)\n}\n".to_string()
-        }
-        AuthFlow::BearerToken { env_var, .. } => format!(
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"bearer_token\", ok)\n}}\n",
+fn render_single_auth_env_check_expr(auth: &AuthFlow, env_prefix: &str) -> String {
+    match auth {
+        AuthFlow::None => "true".to_string(),
+        AuthFlow::BearerToken { env_var, .. }
+        | AuthFlow::BasicAuth { env_var }
+        | AuthFlow::ApiKey { env_var, .. } => format!(
+            "std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())",
             rust_str_lit(&sanitize_env_var(env_var))
         ),
-        AuthFlow::BasicAuth { env_var } => format!(
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"basic_auth\", ok)\n}}\n",
-            rust_str_lit(&sanitize_env_var(env_var))
-        ),
-        AuthFlow::ApiKey { env_var, .. } => format!(
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"api_key\", ok)\n}}\n",
-            rust_str_lit(&sanitize_env_var(env_var))
-        ),
-        AuthFlow::OAuth2Pkce { .. } => format!(
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"oauth2_pkce\", ok)\n}}\n",
-            rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_TOKEN")))
-        ),
-        AuthFlow::OAuth2DeviceCode { .. } => format!(
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"oauth2_device_code\", ok)\n}}\n",
+        AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => format!(
+            "std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())",
             rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_TOKEN")))
         ),
         AuthFlow::BrowserSession { .. } => format!(
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"browser_session\", ok)\n}}\n",
+            "std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())",
             rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_COOKIE")))
         ),
         AuthFlow::MutualTls {
             cert_env_var,
             key_env_var,
         } => format!(
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())\n        && std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"mutual_tls\", ok)\n}}\n",
+            "(std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty()) && std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty()))",
             rust_str_lit(&sanitize_env_var(cert_env_var)),
             rust_str_lit(&sanitize_env_var(key_env_var))
         ),
-        AuthFlow::HmacSigning { .. } => format!(
-            "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n    let ok = std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty());\n    (\"hmac_signing\", ok)\n}}\n",
-            rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_API_SECRET")))
-        ),
-    };
-    let combined = if matches!(auth, AuthFlow::None) {
+        AuthFlow::HmacSigning { algorithm, .. } => {
+            let secret_lit = rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_API_SECRET")));
+            let is_sigv4 = algorithm.to_ascii_uppercase().contains("AWS4")
+                || algorithm.to_ascii_lowercase().contains("sigv4");
+            if is_sigv4 {
+                format!(
+                    "(std::env::var({secret_lit}).ok().is_some_and(|v| !v.trim().is_empty()) || std::env::var(\"AWS_SECRET_ACCESS_KEY\").ok().is_some_and(|v| !v.trim().is_empty()))"
+                )
+            } else {
+                format!("std::env::var({secret_lit}).ok().is_some_and(|v| !v.trim().is_empty())")
+            }
+        }
+    }
+}
+
+fn render_auth_check_fn(primary: &AuthFlow, alternatives: &[&AuthFlow], env_prefix: &str) -> String {
+    let primary_scheme = auth_scheme_name(primary);
+    let primary_check_expr = render_single_auth_env_check_expr(primary, env_prefix);
+
+    let primary_fn = format!(
+        "#[allow(dead_code)]\nfn check_primary_auth_env_state() -> (&'static str, bool) {{\n    let ok = {primary_check_expr};\n    ({}, ok)\n}}\n",
+        rust_str_lit(primary_scheme)
+    );
+
+    let mut env_body = String::new();
+    if matches!(primary, AuthFlow::None) && alternatives.is_empty() {
+        env_body.push_str("    (\"none\", true)\n");
+    } else {
+        env_body.push_str(
+            "    let (primary_kind, primary_ok) = check_primary_auth_env_state();\n    if primary_ok {\n        return (primary_kind, true);\n    }\n",
+        );
+        for alt in alternatives {
+            let alt_scheme = rust_str_lit(auth_scheme_name(alt));
+            let alt_expr = render_single_auth_env_check_expr(alt, env_prefix);
+            env_body.push_str(&format!(
+                "    if {alt_expr} {{\n        return ({alt_scheme}, true);\n    }}\n"
+            ));
+        }
+        env_body.push_str("    (primary_kind, false)\n");
+    }
+    let env_fn = format!(
+        "#[allow(dead_code)]\nfn check_auth_env_state() -> (&'static str, bool) {{\n{env_body}}}\n"
+    );
+
+    let mut alt_entries = String::new();
+    for alt in alternatives {
+        let alt_scheme = rust_str_lit(auth_scheme_name(alt));
+        let alt_env = rust_str_lit(&primary_auth_env_var(alt, env_prefix));
+        let alt_expr = render_single_auth_env_check_expr(alt, env_prefix);
+        alt_entries.push_str(&format!(
+            "        json!({{\n            \"scheme\": {alt_scheme},\n            \"env_var\": {alt_env},\n            \"configured\": {alt_expr},\n        }}),\n"
+        ));
+    }
+    let alts_fn = format!(
+        "#[allow(dead_code)]\nfn auth_alternatives_status() -> Vec<Value> {{\n    vec![\n{alt_entries}    ]\n}}\n"
+    );
+
+    let combined = if matches!(primary, AuthFlow::None) && alternatives.is_empty() {
         "fn check_auth_state() -> (&'static str, bool) {\n    (\"none\", true)\n}\n"
     } else {
         "fn check_auth_state() -> (&'static str, bool) {\n    let (kind, env_ok) = check_auth_env_state();\n    let stored_ok = runtime::auth_store_get_token(CLI_NAME, None).is_some();\n    (kind, env_ok || stored_ok)\n}\n"
     };
-    format!("{env_fn}{combined}")
+    format!("{primary_fn}{env_fn}{alts_fn}{combined}")
 }
 
-fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
-    let sig = "#[allow(dead_code)]\nfn apply_auth_to_request(headers: &mut Vec<(String, String)>, query: &mut Vec<(String, String)>, cookies: &mut Vec<String>) {\n    let _ = (&headers, &query, &cookies);\n";
-    let body = match auth {
+fn render_single_auth_env_apply(auth: &AuthFlow, env_prefix: &str) -> String {
+    match auth {
         AuthFlow::None => String::new(),
         AuthFlow::MutualTls {
             cert_env_var,
@@ -3579,7 +3731,7 @@ fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
             let cert_lit = rust_str_lit(&sanitize_env_var(cert_env_var));
             let key_lit = rust_str_lit(&sanitize_env_var(key_env_var));
             format!(
-                "    if let Ok(cert_path) = std::env::var({cert_lit}) && !cert_path.trim().is_empty() {{\n        headers.push((\"X-Mutual-Tls-Cert\".to_string(), cert_path.trim().to_string()));\n    }}\n    if let Ok(key_path) = std::env::var({key_lit}) && !key_path.trim().is_empty() {{\n        headers.push((\"X-Mutual-Tls-Key\".to_string(), key_path.trim().to_string()));\n    }}\n"
+                "    if let (Some(cert_path), Some(key_path)) = (\n        std::env::var({cert_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),\n        std::env::var({key_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),\n    ) {{\n        headers.push((\"X-Mutual-Tls-Cert\".to_string(), cert_path));\n        headers.push((\"X-Mutual-Tls-Key\".to_string(), key_path));\n        return;\n    }}\n"
             )
         }
         AuthFlow::HmacSigning {
@@ -3602,26 +3754,26 @@ fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
                 || algorithm.to_ascii_lowercase().contains("sigv4");
             if is_sigv4 {
                 format!(
-                    "    let secret = std::env::var({secret_env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| std::env::var(\"AWS_SECRET_ACCESS_KEY\").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(secret) = secret {{\n        let access_key = std::env::var({access_key_env_lit}).ok().or_else(|| std::env::var(\"AWS_ACCESS_KEY_ID\").ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| \"UNSET_ACCESS_KEY\".to_string());\n        let amz_date = runtime::sigv4_amz_date();\n        let date_stamp = amz_date.get(..8).unwrap_or(\"19700101\");\n        headers.push((\"X-Amz-Date\".to_string(), amz_date.clone()));\n        if let Some(sess) = std::env::var({session_env_lit}).ok().or_else(|| std::env::var(\"AWS_SESSION_TOKEN\").ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n            headers.push((\"X-Amz-Security-Token\".to_string(), sess));\n        }}\n        let sig = runtime::hmac_signature_hex(&secret, &format!(\"{alg}:{{amz_date}}:{{access_key}}\"));\n        headers.push((\"Authorization\".to_string(), format!(\"{alg} Credential={{access_key}}/{{date_stamp}}/us-east-1/execute-api/aws4_request, SignedHeaders={sh}, Signature={{sig}}\")));\n    }}\n",
+                    "    if let Some(secret) = std::env::var({secret_env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| std::env::var(\"AWS_SECRET_ACCESS_KEY\").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())) {{\n        let access_key = std::env::var({access_key_env_lit}).ok().or_else(|| std::env::var(\"AWS_ACCESS_KEY_ID\").ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| \"UNSET_ACCESS_KEY\".to_string());\n        let amz_date = runtime::sigv4_amz_date();\n        let date_stamp = amz_date.get(..8).unwrap_or(\"19700101\");\n        headers.push((\"X-Amz-Date\".to_string(), amz_date.clone()));\n        if let Some(sess) = std::env::var({session_env_lit}).ok().or_else(|| std::env::var(\"AWS_SESSION_TOKEN\").ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n            headers.push((\"X-Amz-Security-Token\".to_string(), sess));\n        }}\n        let sig = runtime::hmac_signature_hex(&secret, &format!(\"{alg}:{{amz_date}}:{{access_key}}\"));\n        headers.push((\"Authorization\".to_string(), format!(\"{alg} Credential={{access_key}}/{{date_stamp}}/us-east-1/execute-api/aws4_request, SignedHeaders={sh}, Signature={{sig}}\")));\n        return;\n    }}\n",
                     alg = algorithm,
                     sh = signed_hdrs
                 )
             } else {
                 format!(
-                    "    let secret = std::env::var({secret_env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(secret) = secret {{\n        let ts = runtime::sigv4_amz_date();\n        let sig = runtime::hmac_signature_hex(&secret, &format!(\"{{}}:{{ts}}:{{}}\", {alg_lit}, {signed_hdrs_lit}));\n        headers.push((\"X-Signature-Algorithm\".to_string(), {alg_lit}.to_string()));\n        headers.push((\"X-Signature\".to_string(), sig));\n    }}\n"
+                    "    if let Some(secret) = std::env::var({secret_env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        let ts = runtime::sigv4_amz_date();\n        let sig = runtime::hmac_signature_hex(&secret, &format!(\"{{}}:{{ts}}:{{}}\", {alg_lit}, {signed_hdrs_lit}));\n        headers.push((\"X-Signature-Algorithm\".to_string(), {alg_lit}.to_string()));\n        headers.push((\"X-Signature\".to_string(), sig));\n        return;\n    }}\n"
                 )
             }
         }
         AuthFlow::BearerToken { env_var, .. } => format!(
-            "    let tok = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(tok) = tok {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{tok}}\")));\n    }}\n",
+            "    if let Some(tok) = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{tok}}\")));\n        return;\n    }}\n",
             rust_str_lit(&sanitize_env_var(env_var))
         ),
         AuthFlow::BasicAuth { env_var } => format!(
-            "    let creds = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(creds) = creds {{\n        let encoded = runtime::base64_encode(creds.as_bytes());\n        headers.push((\"Authorization\".to_string(), format!(\"Basic {{encoded}}\")));\n    }}\n",
+            "    if let Some(creds) = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        let encoded = runtime::base64_encode(creds.as_bytes());\n        headers.push((\"Authorization\".to_string(), format!(\"Basic {{encoded}}\")));\n        return;\n    }}\n",
             rust_str_lit(&sanitize_env_var(env_var))
         ),
         AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => format!(
-            "    let tok = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(tok) = tok {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{tok}}\")));\n    }}\n",
+            "    if let Some(tok) = std::env::var({}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {{tok}}\")));\n        return;\n    }}\n",
             rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_TOKEN")))
         ),
         AuthFlow::ApiKey {
@@ -3631,37 +3783,119 @@ fn render_auth_apply_fn(auth: &AuthFlow, env_prefix: &str) -> String {
         } => {
             let env_lit = rust_str_lit(&sanitize_env_var(env_var));
             let name_lit = rust_str_lit(name);
-            let fetch = format!(
-                "    let key = std::env::var({env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n"
-            );
             match placement {
                 ParamLocation::Header => format!(
-                    "{fetch}    if let Some(key) = key {{\n        headers.push(({name_lit}.to_string(), key));\n    }}\n"
+                    "    if let Some(key) = std::env::var({env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        headers.push(({name_lit}.to_string(), key));\n        return;\n    }}\n"
                 ),
                 ParamLocation::Query => format!(
-                    "{fetch}    if let Some(key) = key {{\n        query.push(({name_lit}.to_string(), key));\n    }}\n"
+                    "    if let Some(key) = std::env::var({env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        query.push(({name_lit}.to_string(), key));\n        return;\n    }}\n"
                 ),
                 ParamLocation::Cookie => format!(
-                    "{fetch}    if let Some(key) = key {{\n        cookies.push(format!(\"{{}}={{}}\", {name_lit}, key));\n    }}\n"
+                    "    if let Some(key) = std::env::var({env_lit}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        cookies.push(format!(\"{{}}={{}}\", {name_lit}, key));\n        return;\n    }}\n"
                 ),
                 ParamLocation::Path | ParamLocation::Body => String::new(),
             }
         }
         AuthFlow::BrowserSession { csrf_header, .. } => {
             let cookie_env = rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_COOKIE")));
-            let mut s = format!(
-                "    let cookie = std::env::var({cookie_env}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| runtime::auth_store_get_token(CLI_NAME, None));\n    if let Some(cookie) = cookie {{\n        cookies.push(cookie);\n    }}\n"
-            );
-            if let Some(csrf) = csrf_header {
+            let csrf_block = if let Some(csrf) = csrf_header {
                 let csrf_env = rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_CSRF_TOKEN")));
                 let csrf_lit = rust_str_lit(csrf);
-                s.push_str(&format!(
-                    "    if let Ok(tok) = std::env::var({csrf_env}) && !tok.trim().is_empty() {{\n        headers.push(({csrf_lit}.to_string(), tok.trim().to_string()));\n    }}\n"
-                ));
-            }
-            s
+                format!(
+                    "        if let Ok(tok) = std::env::var({csrf_env}) && !tok.trim().is_empty() {{\n            headers.push(({csrf_lit}.to_string(), tok.trim().to_string()));\n        }}\n"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "    if let Some(cookie) = std::env::var({cookie_env}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        cookies.push(cookie);\n{csrf_block}        return;\n    }}\n"
+            )
         }
-    };
+    }
+}
+
+fn render_stored_token_apply(primary: &AuthFlow, env_prefix: &str) -> String {
+    match primary {
+        AuthFlow::None | AuthFlow::MutualTls { .. } => String::new(),
+        AuthFlow::BearerToken { .. }
+        | AuthFlow::OAuth2Pkce { .. }
+        | AuthFlow::OAuth2DeviceCode { .. } => {
+            "    if let Some(tok) = runtime::auth_store_get_token(CLI_NAME, None) {\n        headers.push((\"Authorization\".to_string(), format!(\"Bearer {tok}\")));\n    }\n".to_string()
+        }
+        AuthFlow::BasicAuth { .. } => {
+            "    if let Some(creds) = runtime::auth_store_get_token(CLI_NAME, None) {\n        let encoded = runtime::base64_encode(creds.as_bytes());\n        headers.push((\"Authorization\".to_string(), format!(\"Basic {encoded}\")));\n    }\n".to_string()
+        }
+        AuthFlow::ApiKey {
+            placement, name, ..
+        } => {
+            let name_lit = rust_str_lit(name);
+            match placement {
+                ParamLocation::Header => format!(
+                    "    if let Some(key) = runtime::auth_store_get_token(CLI_NAME, None) {{\n        headers.push(({name_lit}.to_string(), key));\n    }}\n"
+                ),
+                ParamLocation::Query => format!(
+                    "    if let Some(key) = runtime::auth_store_get_token(CLI_NAME, None) {{\n        query.push(({name_lit}.to_string(), key));\n    }}\n"
+                ),
+                ParamLocation::Cookie => format!(
+                    "    if let Some(key) = runtime::auth_store_get_token(CLI_NAME, None) {{\n        cookies.push(format!(\"{{}}={{}}\", {name_lit}, key));\n    }}\n"
+                ),
+                ParamLocation::Path | ParamLocation::Body => String::new(),
+            }
+        }
+        AuthFlow::BrowserSession { csrf_header, .. } => {
+            let csrf_block = if let Some(csrf) = csrf_header {
+                let csrf_env = rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_CSRF_TOKEN")));
+                let csrf_lit = rust_str_lit(csrf);
+                format!(
+                    "        if let Ok(tok) = std::env::var({csrf_env}) && !tok.trim().is_empty() {{\n            headers.push(({csrf_lit}.to_string(), tok.trim().to_string()));\n        }}\n"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "    if let Some(cookie) = runtime::auth_store_get_token(CLI_NAME, None) {{\n        cookies.push(cookie);\n{csrf_block}    }}\n"
+            )
+        }
+        AuthFlow::HmacSigning {
+            algorithm,
+            signed_headers,
+        } => {
+            let access_key_env_lit =
+                rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_ACCESS_KEY_ID")));
+            let session_env_lit =
+                rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_SESSION_TOKEN")));
+            let alg_lit = rust_str_lit(algorithm);
+            let signed_hdrs = if signed_headers.is_empty() {
+                "host;x-amz-date".to_string()
+            } else {
+                signed_headers.join(";")
+            };
+            let signed_hdrs_lit = rust_str_lit(&signed_hdrs);
+            let is_sigv4 = algorithm.to_ascii_uppercase().contains("AWS4")
+                || algorithm.to_ascii_lowercase().contains("sigv4");
+            if is_sigv4 {
+                format!(
+                    "    if let Some(secret) = runtime::auth_store_get_token(CLI_NAME, None) {{\n        let access_key = std::env::var({access_key_env_lit}).ok().or_else(|| std::env::var(\"AWS_ACCESS_KEY_ID\").ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| \"UNSET_ACCESS_KEY\".to_string());\n        let amz_date = runtime::sigv4_amz_date();\n        let date_stamp = amz_date.get(..8).unwrap_or(\"19700101\");\n        headers.push((\"X-Amz-Date\".to_string(), amz_date.clone()));\n        if let Some(sess) = std::env::var({session_env_lit}).ok().or_else(|| std::env::var(\"AWS_SESSION_TOKEN\").ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n            headers.push((\"X-Amz-Security-Token\".to_string(), sess));\n        }}\n        let sig = runtime::hmac_signature_hex(&secret, &format!(\"{alg}:{{amz_date}}:{{access_key}}\"));\n        headers.push((\"Authorization\".to_string(), format!(\"{alg} Credential={{access_key}}/{{date_stamp}}/us-east-1/execute-api/aws4_request, SignedHeaders={sh}, Signature={{sig}}\")));\n    }}\n",
+                    alg = algorithm,
+                    sh = signed_hdrs
+                )
+            } else {
+                format!(
+                    "    if let Some(secret) = runtime::auth_store_get_token(CLI_NAME, None) {{\n        let ts = runtime::sigv4_amz_date();\n        let sig = runtime::hmac_signature_hex(&secret, &format!(\"{{}}:{{ts}}:{{}}\", {alg_lit}, {signed_hdrs_lit}));\n        headers.push((\"X-Signature-Algorithm\".to_string(), {alg_lit}.to_string()));\n        headers.push((\"X-Signature\".to_string(), sig));\n    }}\n"
+                )
+            }
+        }
+    }
+}
+
+fn render_auth_apply_fn(primary: &AuthFlow, alternatives: &[&AuthFlow], env_prefix: &str) -> String {
+    let sig = "#[allow(dead_code)]\nfn apply_auth_to_request(headers: &mut Vec<(String, String)>, query: &mut Vec<(String, String)>, cookies: &mut Vec<String>) {\n    let _ = (&headers, &query, &cookies);\n";
+    let mut body = String::new();
+    body.push_str(&render_single_auth_env_apply(primary, env_prefix));
+    for alt in alternatives {
+        body.push_str(&render_single_auth_env_apply(alt, env_prefix));
+    }
+    body.push_str(&render_stored_token_apply(primary, env_prefix));
     format!("{sig}{body}}}\n")
 }
 
@@ -3863,6 +4097,7 @@ mod tests {
             base_url: "https://mastodon.social".to_string(),
             extra_origins: Vec::new(),
             auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
             endpoints: vec![EndpointSpec {
                 command_path: "timelines list".to_string(),
                 description: "List timelines".to_string(),
@@ -4055,6 +4290,7 @@ mod tests {
             base_url: "https://api.example.com".to_string(),
             extra_origins: Vec::new(),
             auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns: Vec::new(),
         };
@@ -4130,6 +4366,7 @@ mod tests {
             base_url: "https://localhost:8443".to_string(),
             extra_origins: Vec::new(),
             auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns: Vec::new(),
         };
@@ -4223,6 +4460,7 @@ mod tests {
             base_url: "https://api.example.com".to_string(),
             extra_origins: Vec::new(),
             auth,
+            auth_alternatives: Vec::new(),
             endpoints: vec![EndpointSpec {
                 command_path: "items create".to_string(),
                 description: "Create an item".to_string(),
@@ -4539,6 +4777,7 @@ mod tests {
                 algorithm: "AWS4-HMAC-SHA256".to_string(),
                 signed_headers: vec!["host".to_string(), "x-amz-date".to_string()],
             },
+            auth_alternatives: Vec::new(),
             endpoints: vec![
                 EndpointSpec {
                     command_path: "files upload".to_string(),
@@ -4599,6 +4838,188 @@ mod tests {
         assert!(mtls_main.contains(r#"const MTLS_CERT_ENV: &str = "CLI_02_MTLS_CERT";"#));
         assert!(mtls_main.contains(r#"const MTLS_KEY_ENV: &str = "CLI_02_MTLS_KEY";"#));
         assert!(mtls_main.contains("X-Mutual-Tls-Cert"));
+    }
+
+    #[test]
+    fn multi_auth_fallback_status_skill_and_dry_run_redaction() {
+        use crate::skill::{SkillBudget, lint_skill, render_minimal_skill};
+        use std::process::Command;
+
+        let mut target = build_auth_test_target(
+            "multi-auth-cli",
+            AuthFlow::OAuth2Pkce {
+                authorize_url: "https://auth.example.com/authorize".to_string(),
+                token_url: "https://auth.example.com/token".to_string(),
+                scopes: vec!["read".to_string(), "write".to_string()],
+            },
+        );
+        target.auth_alternatives = vec![
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Header,
+                name: "X-Custom-Bot-Key".to_string(),
+                env_var: "MULTI_AUTH_CLI_BOT_KEY".to_string(),
+            },
+            AuthFlow::ApiKey {
+                placement: ParamLocation::Query,
+                name: "secret_token".to_string(),
+                env_var: "MULTI_AUTH_CLI_QUERY_KEY".to_string(),
+            },
+            AuthFlow::BasicAuth {
+                env_var: "MULTI_AUTH_CLI_BASIC_CREDS".to_string(),
+            },
+        ];
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "cli_anything_multiauth_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let artifacts = crate::generate_workspace_artifacts(&target, &out_dir)
+            .expect("generate_workspace_artifacts failed");
+
+        // Verify SKILL.md mentions alternative env vars and stays <= 200 words with zero lint findings.
+        let spec_raw = std::fs::read_to_string(&artifacts.clispec_path).expect("read clispec");
+        let spec: CliSpecDocument = serde_json::from_str(&spec_raw).expect("parse clispec");
+        let skill_md = render_minimal_skill(&target, &spec);
+        assert!(skill_md.contains("MULTI_AUTH_CLI_TOKEN"));
+        assert!(skill_md.contains("MULTI_AUTH_CLI_BOT_KEY"));
+        let skill_report = lint_skill(&skill_md, Some(&spec), &SkillBudget::default());
+        assert!(
+            skill_report.passed && skill_report.findings.is_empty(),
+            "SKILL.md lint failed: {:?}",
+            skill_report.findings
+        );
+        assert!(
+            skill_report.body_words <= 200,
+            "SKILL.md body exceeded 200 words: {}",
+            skill_report.body_words
+        );
+
+        // Verify generated main.rs collects ALL auth headers & query params across primary + alternatives.
+        let main_rs = std::fs::read_to_string(artifacts.cli_dir.join("src/main.rs")).expect("read main.rs");
+        assert!(main_rs.contains(r#"const REDACT_AUTH_HEADERS: &[&str] = &["X-Custom-Bot-Key"];"#));
+        assert!(main_rs.contains(r#"const REDACT_AUTH_QUERY_PARAMS: &[&str] = &["secret_token"];"#));
+
+        // Compile & pass strict clippy on the generated multi-auth CLI.
+        let shared_target = std::env::temp_dir().join("cli_anything_codegen_e2e_target");
+        let clippy = Command::new("cargo")
+            .args(["clippy", "--all-targets", "--", "-D", "warnings"])
+            .current_dir(&artifacts.cli_dir)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .output()
+            .expect("failed to run clippy");
+        assert!(
+            clippy.status.success(),
+            "multi-auth generated CLI failed clippy:\n{}",
+            String::from_utf8_lossy(&clippy.stderr)
+        );
+        let build = Command::new("cargo")
+            .args(["build"])
+            .current_dir(&artifacts.cli_dir)
+            .env("CARGO_TARGET_DIR", &shared_target)
+            .output()
+            .expect("failed to build");
+        assert!(
+            build.status.success(),
+            "multi-auth generated CLI failed build:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let bin = shared_target.join("debug").join("multi-auth-cli");
+
+        // 1. auth status with ONLY alternative #2 (Query ApiKey) set:
+        //    authenticated=true, auth_kind="api_key", scheme="oauth2_pkce", configured=false,
+        //    alternatives[1].configured=true.
+        let status_out = Command::new(&bin)
+            .args(["auth", "status", "-o", "json"])
+            .env_remove("MULTI_AUTH_CLI_TOKEN")
+            .env_remove("MULTI_AUTH_CLI_BOT_KEY")
+            .env("MULTI_AUTH_CLI_QUERY_KEY", "super_secret_query_val_99")
+            .env_remove("MULTI_AUTH_CLI_BASIC_CREDS")
+            .output()
+            .expect("run auth status");
+        assert!(status_out.status.success());
+        let status_txt = String::from_utf8_lossy(&status_out.stdout);
+        assert!(!status_txt.contains("super_secret_query_val_99"));
+        let status_val: serde_json::Value = serde_json::from_str(&status_txt).expect("parse auth status");
+        assert_eq!(status_val["authenticated"], true);
+        assert_eq!(status_val["auth_kind"], "api_key");
+        assert_eq!(status_val["scheme"], "oauth2_pkce");
+        assert_eq!(status_val["env_var"], "MULTI_AUTH_CLI_TOKEN");
+        assert_eq!(status_val["configured"], false);
+        let alts = status_val["alternatives"].as_array().expect("alternatives array");
+        assert_eq!(alts.len(), 3);
+        assert_eq!(alts[0]["scheme"], "api_key");
+        assert_eq!(alts[0]["env_var"], "MULTI_AUTH_CLI_BOT_KEY");
+        assert_eq!(alts[0]["configured"], false);
+        assert_eq!(alts[1]["scheme"], "api_key");
+        assert_eq!(alts[1]["env_var"], "MULTI_AUTH_CLI_QUERY_KEY");
+        assert_eq!(alts[1]["configured"], true);
+        assert_eq!(alts[2]["scheme"], "basic_auth");
+        assert_eq!(alts[2]["env_var"], "MULTI_AUTH_CLI_BASIC_CREDS");
+        assert_eq!(alts[2]["configured"], false);
+
+        // 2. --dry-run with Header ApiKey fallback (primary unset) must apply & redact X-Custom-Bot-Key.
+        let dry_hdr = Command::new(&bin)
+            .args(["items", "create", "--dry-run", "-o", "json"])
+            .env_remove("MULTI_AUTH_CLI_TOKEN")
+            .env("MULTI_AUTH_CLI_BOT_KEY", "bot_secret_header_value_42")
+            .env("MULTI_AUTH_CLI_QUERY_KEY", "query_secret_value_42")
+            .output()
+            .expect("run dry-run header fallback");
+        assert!(dry_hdr.status.success());
+        let dry_hdr_txt = String::from_utf8_lossy(&dry_hdr.stdout);
+        assert!(!dry_hdr_txt.contains("bot_secret_header_value_42"));
+        assert!(!dry_hdr_txt.contains("query_secret_value_42"));
+        let dry_hdr_val: serde_json::Value = serde_json::from_str(&dry_hdr_txt).expect("parse dry-run");
+        let hdrs = dry_hdr_val["headers"].as_array().expect("headers");
+        assert!(
+            hdrs.iter()
+                .any(|h| h["name"] == "X-Custom-Bot-Key" && h["value"] == "<REDACTED>"),
+            "expected redacted X-Custom-Bot-Key, got: {hdrs:?}"
+        );
+
+        // 3. --dry-run with Query ApiKey fallback (primary & alt0 unset) must apply & redact secret_token.
+        let dry_q = Command::new(&bin)
+            .args(["items", "create", "--dry-run", "-o", "json"])
+            .env_remove("MULTI_AUTH_CLI_TOKEN")
+            .env_remove("MULTI_AUTH_CLI_BOT_KEY")
+            .env("MULTI_AUTH_CLI_QUERY_KEY", "query_secret_value_77")
+            .output()
+            .expect("run dry-run query fallback");
+        assert!(dry_q.status.success());
+        let dry_q_txt = String::from_utf8_lossy(&dry_q.stdout);
+        assert!(!dry_q_txt.contains("query_secret_value_77"));
+        let dry_q_val: serde_json::Value = serde_json::from_str(&dry_q_txt).expect("parse dry-run");
+        assert!(
+            dry_q_val["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("secret_token=<REDACTED>")),
+            "expected redacted query key in url, got: {}",
+            dry_q_val["url"]
+        );
+
+        // 4. --dry-run with BasicAuth fallback (all earlier unset) must apply & redact Basic header.
+        let dry_basic = Command::new(&bin)
+            .args(["items", "create", "--dry-run", "-o", "json"])
+            .env_remove("MULTI_AUTH_CLI_TOKEN")
+            .env_remove("MULTI_AUTH_CLI_BOT_KEY")
+            .env_remove("MULTI_AUTH_CLI_QUERY_KEY")
+            .env("MULTI_AUTH_CLI_BASIC_CREDS", "alice:super_secret_pw")
+            .output()
+            .expect("run dry-run basic fallback");
+        assert!(dry_basic.status.success());
+        let dry_basic_txt = String::from_utf8_lossy(&dry_basic.stdout);
+        assert!(!dry_basic_txt.contains("super_secret_pw"));
+        let dry_basic_val: serde_json::Value = serde_json::from_str(&dry_basic_txt).expect("parse dry-run");
+        let basic_hdrs = dry_basic_val["headers"].as_array().expect("headers");
+        assert!(
+            basic_hdrs
+                .iter()
+                .any(|h| h["name"] == "Authorization" && h["value"] == "Basic <REDACTED>"),
+            "expected redacted Basic Authorization header, got: {basic_hdrs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }
 

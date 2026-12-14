@@ -222,6 +222,7 @@ pub fn synthesize_from_graphql_sdl(
             base_url: origin_url,
             extra_origins: Vec::new(),
             auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns: Vec::new(),
         },

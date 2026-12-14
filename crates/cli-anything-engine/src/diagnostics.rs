@@ -192,6 +192,7 @@ fn sample_target_spec() -> TargetSpec {
         base_url: "https://api.example.com".to_string(),
         extra_origins: Vec::new(),
         auth: AuthFlow::None,
+        auth_alternatives: Vec::new(),
         endpoints: vec![EndpointSpec {
             command_path: "todos list".to_string(),
             description: "List todos".to_string(),

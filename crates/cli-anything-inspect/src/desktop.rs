@@ -41,6 +41,8 @@ pub struct MacosAppReport {
     pub sdef_commands: Vec<String>,
     pub has_electron_asar: bool,
     pub ipc_channels: Vec<String>,
+    #[serde(default)]
+    pub tauri_commands: Vec<String>,
     pub api_routes: Vec<String>,
     pub entries_count: usize,
     #[serde(default)]
@@ -55,7 +57,8 @@ pub struct PersistedFormatReport {
     pub suggested_commands: Vec<String>,
 }
 
-/// Report from static inspection of a native binary (ELF, PE, Mach-O) or JVM `.jar`/`.war` (`AuthorizedDeep`).
+/// Report from static inspection of a native binary (ELF, PE, Mach-O), JVM `.jar`/`.war`, or
+/// Linux package/bundle (`.deb`, `.rpm`, `.AppImage`) (`AuthorizedDeep`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeBinaryReport {
     pub format: String,
@@ -63,6 +66,10 @@ pub struct NativeBinaryReport {
     pub endpoints: Vec<String>,
     #[serde(default)]
     pub auth_detected: AuthFlow,
+    #[serde(default)]
+    pub tauri_commands: Vec<String>,
+    #[serde(default)]
+    pub ipc_channels: Vec<String>,
 }
 
 /// Maximum size of a single ASAR file entry scanned for IPC/API strings (8 MiB).
@@ -77,7 +84,7 @@ const MAX_MACOS_ZIP_BINARY_BYTES: usize = 128 * 1024 * 1024;
 const MAX_NATIVE_BINARY_SCAN_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of endpoints returned from a single native binary inspection.
 const MAX_NATIVE_BINARY_ENDPOINTS: usize = 256;
-/// Maximum total decompressed bytes streamed from a `.tar.gz`/`.tgz` archive (512 MiB).
+/// Maximum total decompressed bytes streamed from a `.tar.gz`/`.tgz` or CPIO archive (512 MiB).
 const MAX_TAR_STREAM_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of `.class` files scanned in a single JVM `.jar`/`.war` archive.
 const MAX_JVM_CLASS_FILES: usize = 4096;
@@ -85,8 +92,20 @@ const MAX_JVM_CLASS_FILES: usize = 4096;
 const MAX_JVM_CLASS_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum total decompressed bytes scanned from PyInstaller CArchive entries (32 MiB).
 const MAX_PYINSTALLER_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum number of embedded native binaries scanned inside a generic `.zip`/`.tar.gz`.
+/// Maximum number of embedded native binaries scanned inside a generic `.zip`/`.tar.gz`/package.
 const MAX_ARCHIVE_NATIVE_BINARIES: usize = 8;
+/// Maximum byte slice scanned for embedded zlib/gzip streams in AppImage/DMG/Tauri binaries (64 MiB).
+const MAX_EMBEDDED_CONTAINER_SCAN_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of embedded zlib/gzip streams decompressed from a single container/binary.
+const MAX_EMBEDDED_STREAMS: usize = 128;
+/// Maximum probe attempts when scanning raw bytes for zlib/gzip stream headers.
+const MAX_EMBEDDED_SCAN_ATTEMPTS: usize = 2048;
+/// Maximum decompressed size for a single embedded zlib/gzip stream (2 MiB).
+const MAX_EMBEDDED_STREAM_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum total decompressed bytes across embedded zlib/gzip streams (16 MiB).
+const MAX_EMBEDDED_TOTAL_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of Tauri IPC commands collected from a single binary/package.
+const MAX_TAURI_COMMANDS: usize = 256;
 
 /// Inspects an Electron `.asar` binary archive under `AuthorizedDeep` policy.
 ///
@@ -522,6 +541,7 @@ fn synthesize_from_asar_report(
             base_url: format!("electron-ipc://{cli_name}"),
             extra_origins,
             auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns,
         },
@@ -586,6 +606,82 @@ fn push_electron_ipc_endpoint(
             param_type: "string".to_string(),
             required: false,
             description: Some(format!("Optional JSON payload for IPC channel '{channel}'")),
+        }],
+        output_fields: vec![OutputField {
+            name: "result".to_string(),
+            field_type: FieldType::String,
+            nullable: true,
+            enum_values: Vec::new(),
+            items: None,
+            fields: None,
+        }],
+        media_type: None,
+        evidence_ids: vec![ev_id],
+    });
+}
+
+fn push_tauri_ipc_endpoint(
+    ledger: &mut EvidenceLedger,
+    endpoints: &mut Vec<EndpointSpec>,
+    seen_commands: &mut BTreeSet<String>,
+    source_name: &str,
+    command: &str,
+) {
+    let (raw_group, raw_action) = if let Some(rest) = command.strip_prefix("plugin:") {
+        if let Some((plugin, action)) = rest.split_once('|') {
+            (format!("tauri-{plugin}"), action.to_string())
+        } else {
+            ("tauri-plugin".to_string(), rest.to_string())
+        }
+    } else if let Some((g, action)) = command.rsplit_once(':') {
+        (format!("tauri-{g}"), action.to_string())
+    } else {
+        ("tauri".to_string(), command.to_string())
+    };
+
+    let mut group = kebab_desktop_token(&raw_group);
+    if is_reserved_top_level(&group) {
+        group = format!("tauri-{group}");
+    }
+    let action = kebab_desktop_token(&raw_action);
+    let command_path = unique_desktop_command_path(&group, &action, seen_commands);
+    let (effects, destructive) = classify_desktop_method_effects(&raw_action);
+    let path_template = format!("/tauri/{}", encode_ipc_path_segment(command));
+
+    let rec = EvidenceRecord::new(
+        SourceKind::DesktopIpc,
+        format!("{source_name}#tauri/{command}"),
+        format!("Tauri IPC command '{command}' -> {command_path}"),
+        Confidence::Medium,
+        serde_json::json!({
+            "transport": "tauri-ipc",
+            "command": command,
+            "command_path": command_path,
+        }),
+    );
+    let ev_id = ledger.insert(rec);
+
+    endpoints.push(EndpointSpec {
+        command_path,
+        description: format!("Invoke Tauri IPC command '{command}'"),
+        method: "TAURI_INVOKE".to_string(),
+        path_template,
+        effects,
+        output_kind: OutputKind::Data,
+        cardinality: Some(Cardinality::Single),
+        pagination: None,
+        destructive,
+        idempotency_header: None,
+        static_headers: Vec::new(),
+        params: vec![ParamSpec {
+            name: "payload".to_string(),
+            cli_flag: "--payload".to_string(),
+            location: ParamLocation::Body,
+            param_type: "string".to_string(),
+            required: false,
+            description: Some(format!(
+                "Optional JSON arguments for Tauri IPC command '{command}'"
+            )),
         }],
         output_fields: vec![OutputField {
             name: "result".to_string(),
@@ -1148,6 +1244,7 @@ fn inspect_macos_bundle_parts(
 
     let mut has_electron_asar = false;
     let mut ipc_channels = BTreeSet::new();
+    let mut tauri_commands = BTreeSet::new();
     if let Some((asar_name, payload)) = &parts.asar_entry {
         has_electron_asar = true;
         if let Ok(report) = inspect_electron_asar_bytes(asar_name, payload, policy) {
@@ -1161,7 +1258,7 @@ fn inspect_macos_bundle_parts(
     }
 
     // For native macOS apps without `.sdef` or `app.asar`, scan the top-level Mach-O executable
-    // under `*.app/Contents/MacOS/*` for embedded REST/HTTP API routes and origins.
+    // under `*.app/Contents/MacOS/*` for embedded REST/HTTP API routes, origins, and Tauri IPC.
     if sdef_files.is_empty() && !has_electron_asar && !parts.macho_entries.is_empty() {
         let selected = executable
             .as_deref()
@@ -1188,6 +1285,9 @@ fn inspect_macos_bundle_parts(
             for ep in native_report.endpoints {
                 api_routes.insert(ep);
             }
+            for cmd in native_report.tauri_commands {
+                tauri_commands.insert(cmd);
+            }
         }
     }
 
@@ -1202,6 +1302,7 @@ fn inspect_macos_bundle_parts(
         sdef_commands: sdef_commands.into_iter().collect(),
         has_electron_asar,
         ipc_channels: ipc_channels.into_iter().collect(),
+        tauri_commands: tauri_commands.into_iter().collect(),
         api_routes: api_routes.into_iter().collect(),
         entries_count: parts.entries_count,
         auth_detected,
@@ -1268,6 +1369,17 @@ fn synthesize_from_macos_bundle_parts(
             &mut seen_commands,
             source_name,
             channel,
+        );
+    }
+
+    // 2b. Synthesize endpoints from embedded Tauri IPC commands (if any).
+    for cmd in &report.tauri_commands {
+        push_tauri_ipc_endpoint(
+            &mut ledger,
+            &mut endpoints,
+            &mut seen_commands,
+            source_name,
+            cmd,
         );
     }
 
@@ -1454,6 +1566,7 @@ fn synthesize_from_macos_bundle_parts(
             base_url: format!("macos-app://{bundle_id_str}"),
             extra_origins,
             auth,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns,
         },
@@ -1491,7 +1604,8 @@ fn native_report_to_macos_app_report(
         sdef_files: Vec::new(),
         sdef_commands: Vec::new(),
         has_electron_asar: false,
-        ipc_channels: Vec::new(),
+        ipc_channels: native.ipc_channels.clone(),
+        tauri_commands: native.tauri_commands.clone(),
         api_routes: api_routes.into_iter().collect(),
         entries_count,
         auth_detected: native.auth_detected.clone(),
@@ -1653,6 +1767,7 @@ fn scan_generic_zip_directory(
             .then_with(|| a.2.name.cmp(&b.2.name))
     });
 
+    let mut tauri_commands = BTreeSet::new();
     let mut binaries_scanned = 0usize;
     for (_, _, bm) in bin_candidates {
         if binaries_scanned >= MAX_ARCHIVE_NATIVE_BINARIES {
@@ -1676,6 +1791,7 @@ fn scan_generic_zip_directory(
             }
             origins.extend(native.origins);
             endpoints.extend(native.endpoints);
+            tauri_commands.extend(native.tauri_commands);
         }
     }
 
@@ -1691,16 +1807,11 @@ fn scan_generic_zip_directory(
         ));
     }
 
-    let native_report = detected_format.map(|format| NativeBinaryReport {
-        format,
-        origins: origins.iter().take(32).cloned().collect(),
-        endpoints: endpoints
-            .iter()
-            .take(MAX_NATIVE_BINARY_ENDPOINTS)
-            .cloned()
-            .collect(),
-        auth_detected: auth_detected.clone(),
-    });
+    let tauri_vec: Vec<String> = tauri_commands
+        .iter()
+        .take(MAX_TAURI_COMMANDS)
+        .cloned()
+        .collect();
 
     let mut api_routes = BTreeSet::new();
     let mut ipc_channels = Vec::new();
@@ -1717,6 +1828,19 @@ fn scan_generic_zip_directory(
     for ep in endpoints.iter().take(MAX_NATIVE_BINARY_ENDPOINTS) {
         api_routes.insert(ep.clone());
     }
+
+    let native_report = detected_format.map(|format| NativeBinaryReport {
+        format,
+        origins: origins.iter().take(32).cloned().collect(),
+        endpoints: endpoints
+            .iter()
+            .take(MAX_NATIVE_BINARY_ENDPOINTS)
+            .cloned()
+            .collect(),
+        auth_detected: auth_detected.clone(),
+        tauri_commands: tauri_vec.clone(),
+        ipc_channels: ipc_channels.clone(),
+    });
 
     let app_name = source_name
         .rsplit('/')
@@ -1737,6 +1861,7 @@ fn scan_generic_zip_directory(
         sdef_commands: Vec::new(),
         has_electron_asar,
         ipc_channels,
+        tauri_commands: tauri_vec,
         api_routes: api_routes.into_iter().collect(),
         entries_count: dir.len(),
         auth_detected,
@@ -1767,6 +1892,14 @@ fn scan_tar_gz_archive(
     }
 
     let mut gz = GzDecoder::new(bytes);
+    scan_tar_reader(source_name, &mut gz, policy)
+}
+
+fn scan_tar_reader<R: Read>(
+    source_name: &str,
+    mut gz: &mut R,
+    policy: PolicyMode,
+) -> Result<TarScanResult, ToolError> {
     let mut total_read = 0usize;
     let mut entries_count = 0usize;
 
@@ -1780,6 +1913,7 @@ fn scan_tar_gz_archive(
     let mut generic_asar: Option<AsarReport> = None;
     let mut origins = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
+    let mut tauri_commands = BTreeSet::new();
     let mut detected_format: Option<String> = None;
     let mut detected_executable: Option<String> = None;
     let mut auth_detected = AuthFlow::None;
@@ -1976,6 +2110,7 @@ fn scan_tar_gz_archive(
                         }
                         origins.extend(native.origins);
                         endpoints.extend(native.endpoints);
+                        tauri_commands.extend(native.tauri_commands);
                     }
                 }
             }
@@ -2017,16 +2152,11 @@ fn scan_tar_gz_archive(
         ));
     }
 
-    let native_report = detected_format.map(|format| NativeBinaryReport {
-        format,
-        origins: origins.iter().take(32).cloned().collect(),
-        endpoints: endpoints
-            .iter()
-            .take(MAX_NATIVE_BINARY_ENDPOINTS)
-            .cloned()
-            .collect(),
-        auth_detected: auth_detected.clone(),
-    });
+    let tauri_vec: Vec<String> = tauri_commands
+        .iter()
+        .take(MAX_TAURI_COMMANDS)
+        .cloned()
+        .collect();
 
     let mut api_routes = BTreeSet::new();
     let mut ipc_channels = Vec::new();
@@ -2043,6 +2173,19 @@ fn scan_tar_gz_archive(
     for ep in endpoints.iter().take(MAX_NATIVE_BINARY_ENDPOINTS) {
         api_routes.insert(ep.clone());
     }
+
+    let native_report = detected_format.map(|format| NativeBinaryReport {
+        format,
+        origins: origins.iter().take(32).cloned().collect(),
+        endpoints: endpoints
+            .iter()
+            .take(MAX_NATIVE_BINARY_ENDPOINTS)
+            .cloned()
+            .collect(),
+        auth_detected: auth_detected.clone(),
+        tauri_commands: tauri_vec.clone(),
+        ipc_channels: ipc_channels.clone(),
+    });
 
     let app_name = source_name
         .rsplit('/')
@@ -2063,6 +2206,7 @@ fn scan_tar_gz_archive(
         sdef_commands: Vec::new(),
         has_electron_asar,
         ipc_channels,
+        tauri_commands: tauri_vec,
         api_routes: api_routes.into_iter().collect(),
         entries_count,
         auth_detected,
@@ -2394,6 +2538,8 @@ fn inspect_jvm_zip_directory(
         origins: origins_vec,
         endpoints: endpoints_vec,
         auth_detected,
+        tauri_commands: Vec::new(),
+        ipc_channels: Vec::new(),
     })
 }
 
@@ -2458,7 +2604,8 @@ const DEPRIORITIZED_LOCALHOST_PORTS: &[u16] = &[1420, 4317, 4646, 11434];
 /// Inspects a native ELF, PE, or Mach-O binary under `AuthorizedDeep` policy.
 ///
 /// Performs a bounded, zero-unsafe scan of printable ASCII string runs (handling both
-/// NUL-terminated C/C++/Rust/Swift binaries, Go packed `.rodata` string tables, and embedded
+/// NUL-terminated C/C++/Rust/Swift binaries, Go packed `.rodata` string tables, Tauri v1/v2
+/// `#[tauri::command]` `__cmd__*` symbols & embedded frontend assets, and embedded
 /// PyInstaller `MEI\x0c\x0b\x0a\x0b\x0e` zlib CArchives) while filtering compiler, runtime,
 /// stdlib, XML/W3C, license, and machine-code noise.
 pub fn inspect_native_binary_bytes(
@@ -2493,8 +2640,23 @@ pub fn inspect_native_binary_bytes(
     let mut origins = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
     let mut auth_hints = BTreeSet::new();
+    let mut tauri_commands = BTreeSet::new();
 
     scan_printable_ascii_bytes(scan_slice, &mut origins, &mut endpoints, &mut auth_hints);
+
+    // Detect Tauri v1/v2 markers, `__cmd__<name>` symbols, `invoke(...)` calls, and recover
+    // embedded compressed frontend assets when Tauri markers are present.
+    let has_tauri = scan_tauri_bytes(scan_slice, &mut tauri_commands);
+    if has_tauri {
+        scan_embedded_compressed_streams(
+            scan_slice,
+            MAX_EMBEDDED_TOTAL_DECOMPRESSED_BYTES,
+            |chunk| {
+                scan_printable_ascii_bytes(chunk, &mut origins, &mut endpoints, &mut auth_hints);
+                scan_tauri_bytes_with_marker(chunk, true, &mut tauri_commands);
+            },
+        );
+    }
 
     // Detect PyInstaller CArchive cookie (`MEI\x0c\x0b\x0a\x0b\x0e`) near the tail of ELF/PE
     // binaries and scan zlib-compressed CArchive entries when present.
@@ -2508,6 +2670,10 @@ pub fn inspect_native_binary_bytes(
     let endpoints_vec: Vec<String> = endpoints
         .into_iter()
         .take(MAX_NATIVE_BINARY_ENDPOINTS)
+        .collect();
+    let tauri_vec: Vec<String> = tauri_commands
+        .into_iter()
+        .take(MAX_TAURI_COMMANDS)
         .collect();
     let base_url = select_native_base_url(source_name, source_name, &origins_vec);
     let auth_detected = infer_native_auth_flow(
@@ -2523,6 +2689,8 @@ pub fn inspect_native_binary_bytes(
         origins: origins_vec,
         endpoints: endpoints_vec,
         auth_detected,
+        tauri_commands: tauri_vec,
+        ipc_channels: Vec::new(),
     })
 }
 
@@ -3115,22 +3283,52 @@ fn synthesize_from_native_report(
         );
     }
 
+    for cmd in &report.tauri_commands {
+        push_tauri_ipc_endpoint(
+            &mut ledger,
+            &mut endpoints,
+            &mut seen_commands,
+            source_name,
+            cmd,
+        );
+    }
+
+    for ch in &report.ipc_channels {
+        push_electron_ipc_endpoint(
+            &mut ledger,
+            &mut endpoints,
+            &mut seen_commands,
+            source_name,
+            ch,
+        );
+    }
+
     if endpoints.is_empty() {
         return Err(ToolError::new(
             ErrorKind::Usage,
             format!(
-                "no REST/HTTP API endpoints discovered in {} native binary '{source_name}'",
+                "no REST/HTTP API endpoints or desktop IPC commands discovered in {} artifact '{source_name}'",
                 report.format
             ),
         )
         .with_hint(
-            "Verify the binary embeds HTTP/REST routes (/api/..., /rest/..., /v1/...) or supply a HAR/OpenAPI spec",
+            "Verify the artifact embeds HTTP/REST routes (/api/..., /rest/..., /v1/...), Tauri commands, or Electron IPC channels, or supply a HAR/OpenAPI spec",
         ));
     }
 
     endpoints.sort_by(|a, b| a.command_path.cmp(&b.command_path));
 
-    let base_url = select_native_base_url(cli_name, source_name, &report.origins);
+    let base_url = if report.origins.is_empty() && report.endpoints.is_empty() {
+        if !report.tauri_commands.is_empty() {
+            format!("tauri-ipc://{cli_name}")
+        } else if !report.ipc_channels.is_empty() {
+            format!("electron-ipc://{cli_name}")
+        } else {
+            select_native_base_url(cli_name, source_name, &report.origins)
+        }
+    } else {
+        select_native_base_url(cli_name, source_name, &report.origins)
+    };
     let extra_origins = report
         .origins
         .iter()
@@ -3143,11 +3341,11 @@ fn synthesize_from_native_report(
         id: "unk_native_binary_runtime".to_string(),
         kind: "runtime_wire_capture".to_string(),
         question: format!(
-            "Static {} binary inspection discovered candidate REST routes without recorded live wire schemas.",
+            "Static {} inspection discovered candidate routes/IPC commands without recorded live wire schemas.",
             report.format.to_uppercase()
         ),
         suggested_action:
-            "Record an authorized HAR 1.2 capture or probe a local instance to verify HTTP methods, auth headers, and response schemas."
+            "Record an authorized HAR 1.2 capture or probe a local instance to verify HTTP methods, auth headers, IPC payloads, and response schemas."
                 .to_string(),
         resolved: false,
     }];
@@ -3158,7 +3356,7 @@ fn synthesize_from_native_report(
             cli_name: cli_name.to_string(),
             version: "0.1.0".to_string(),
             description: format!(
-                "Desktop CLI synthesized from {} native binary '{source_name}'",
+                "Desktop CLI synthesized from {} artifact '{source_name}'",
                 report.format.to_uppercase()
             ),
             kind: TargetKind::Desktop,
@@ -3166,6 +3364,7 @@ fn synthesize_from_native_report(
             base_url,
             extra_origins,
             auth,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns,
         },
@@ -3539,7 +3738,9 @@ fn scan_native_binary_ascii_run(
                 || prev_slice.ends_with("pkg")
                 || prev_slice.ends_with("lib")
                 || prev_slice.ends_with("internal")
-                || prev_slice.ends_with("vendor");
+                || prev_slice.ends_with("vendor")
+                || prev_slice.ends_with("tauri-apps")
+                || prev_slice.ends_with("node_modules");
             if !is_url_or_fs_path
                 && (candidate.starts_with("/api/") || candidate.starts_with("/rest/"))
                 && let Some(clean) = normalize_native_binary_route(candidate)
@@ -4369,6 +4570,7 @@ pub fn synthesize_from_dbus_xml(
             base_url,
             extra_origins: Vec::new(),
             auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns: Vec::new(),
         },
@@ -4566,6 +4768,7 @@ pub fn synthesize_from_sdef_xml(
             base_url: format!("sdef://{cli_name}"),
             extra_origins: Vec::new(),
             auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns: Vec::new(),
         },
@@ -6017,6 +6220,1432 @@ pub fn introspect_live_dbus(service: &str, object_path: &str) -> Result<String, 
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Tauri v1/v2 IPC (`#[tauri::command]`) & Embedded Frontend Recovery
+// ---------------------------------------------------------------------------
+
+fn tauri_cmd_symbol_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"__cmd__([A-Za-z][A-Za-z0-9_]{1,95})").ok())
+        .as_ref()
+}
+
+fn tauri_explicit_invoke_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:__TAURI__(?:\.(?:core|tauri))?|__TAURI_INTERNALS__)\s*\.\s*invoke\s*\(\s*["'`]([A-Za-z_][A-Za-z0-9_.:|-]{1,63})["'`]"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn tauri_bare_invoke_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\binvoke\s*\(\s*["'`]([A-Za-z_][A-Za-z0-9_.:|-]{1,63})["'`]"#).ok()
+    })
+    .as_ref()
+}
+
+fn tauri_ipc_url_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?:ipc://localhost|https?://ipc\.localhost)/([A-Za-z_][A-Za-z0-9_.:|-]{1,63})"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn has_tauri_marker(text: &str) -> bool {
+    text.contains("__TAURI__")
+        || text.contains("__TAURI_INTERNALS__")
+        || text.contains("tauri://localhost")
+        || text.contains("ipc://localhost")
+        || text.contains("ipc.localhost")
+        || text.contains("tauri::ipc")
+        || text.contains("tauri_plugin_")
+        || text.contains("__cmd__")
+        || text.contains("@tauri-apps/")
+}
+
+/// Strips a Rust legacy symbol mangling hash suffix (`17h<16 lowercase hex>E`) if present.
+fn strip_rust_legacy_symbol_hash(ident: &str) -> &str {
+    let bytes = ident.as_bytes();
+    if bytes.len() > 20
+        && bytes[bytes.len() - 1] == b'E'
+        && bytes[bytes.len() - 20..bytes.len() - 17] == *b"17h"
+        && bytes[bytes.len() - 17..bytes.len() - 1]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+    {
+        return &ident[..bytes.len() - 20];
+    }
+    ident
+}
+
+fn is_valid_tauri_command(cmd: &str) -> bool {
+    if cmd.len() < 2 || cmd.len() > 64 {
+        return false;
+    }
+    if cmd.contains("..") || cmd.starts_with("http") || cmd.starts_with("__") {
+        return false;
+    }
+    if cmd.chars().all(|c| c.is_ascii_digit() || c == '_') {
+        return false;
+    }
+    cmd.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '|' | '.'))
+}
+
+fn scan_tauri_text(text: &str, assume_tauri: bool, commands: &mut BTreeSet<String>) -> bool {
+    let marker = assume_tauri || has_tauri_marker(text);
+
+    if let Some(re) = tauri_cmd_symbol_regex() {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                let cleaned = strip_rust_legacy_symbol_hash(m.as_str()).trim_end_matches('_');
+                if is_valid_tauri_command(cleaned) {
+                    commands.insert(cleaned.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(re) = tauri_explicit_invoke_regex() {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                let cmd = m.as_str().trim();
+                if is_valid_tauri_command(cmd) {
+                    commands.insert(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(re) = tauri_ipc_url_regex() {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                let cmd = m.as_str().trim();
+                if is_valid_tauri_command(cmd) {
+                    commands.insert(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    if marker && let Some(re) = tauri_bare_invoke_regex() {
+        for cap in re.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                let cmd = m.as_str().trim();
+                if is_valid_tauri_command(cmd) {
+                    commands.insert(cmd.to_string());
+                }
+            }
+        }
+    }
+
+    marker
+}
+
+fn scan_tauri_bytes(bytes: &[u8], commands: &mut BTreeSet<String>) -> bool {
+    scan_tauri_bytes_with_marker(bytes, false, commands)
+}
+
+fn scan_tauri_bytes_with_marker(
+    bytes: &[u8],
+    assume_tauri: bool,
+    commands: &mut BTreeSet<String>,
+) -> bool {
+    let mut found_marker = assume_tauri;
+    let mut deferred_runs: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    let len = bytes.len();
+
+    while idx < len {
+        while idx < len && !(0x20..=0x7e).contains(&bytes[idx]) && !matches!(bytes[idx], b'\n' | b'\r' | b'\t') {
+            idx += 1;
+        }
+        let start = idx;
+        while idx < len && ((0x20..=0x7e).contains(&bytes[idx]) || matches!(bytes[idx], b'\n' | b'\r' | b'\t')) {
+            idx += 1;
+        }
+        if idx - start >= 6
+            && let Ok(run) = std::str::from_utf8(&bytes[start..idx])
+        {
+            if has_tauri_marker(run) {
+                found_marker = true;
+            }
+            if run.contains("__cmd__")
+                || run.contains("__TAURI__")
+                || run.contains("__TAURI_INTERNALS__")
+                || run.contains("ipc://localhost")
+                || run.contains("ipc.localhost")
+            {
+                scan_tauri_text(run, found_marker, commands);
+            } else if run.contains("invoke(") || run.contains("invoke (") {
+                if found_marker {
+                    scan_tauri_text(run, true, commands);
+                } else if deferred_runs.len() < 1024 {
+                    deferred_runs.push(run);
+                }
+            }
+        }
+    }
+
+    if found_marker {
+        for run in deferred_runs {
+            scan_tauri_text(run, true, commands);
+        }
+    }
+
+    found_marker
+}
+
+/// Bounded scan for embedded gzip (`\x1f\x8b\x08`) and zlib (`\x78\x9c`/`\x78\xda`) streams inside
+/// a binary or container image (SquashFS, UDIF DMG, Tauri embedded frontend).
+fn scan_embedded_compressed_streams<F>(bytes: &[u8], max_total_bytes: usize, mut on_chunk: F) -> usize
+where
+    F: FnMut(&[u8]),
+{
+    let scan_len = bytes.len().min(MAX_EMBEDDED_CONTAINER_SCAN_BYTES);
+    let slice = &bytes[..scan_len];
+    let mut idx = 0usize;
+    let mut total_decompressed = 0usize;
+    let mut streams_found = 0usize;
+    let mut attempts = 0usize;
+
+    while idx + 2 < slice.len() {
+        if total_decompressed >= max_total_bytes
+            || streams_found >= MAX_EMBEDDED_STREAMS
+            || attempts >= MAX_EMBEDDED_SCAN_ATTEMPTS
+        {
+            break;
+        }
+
+        let is_gzip = slice.get(idx..idx + 3) == Some(&[0x1f, 0x8b, 0x08]);
+        let is_zlib = slice[idx] == 0x78 && matches!(slice[idx + 1], 0x9c | 0xda);
+        if !is_gzip && !is_zlib {
+            idx += 1;
+            continue;
+        }
+
+        attempts += 1;
+        let cap = (max_total_bytes - total_decompressed).min(MAX_EMBEDDED_STREAM_DECOMPRESSED_BYTES);
+        let limit = (cap as u64).saturating_add(1);
+        let mut slice_ref: &[u8] = &slice[idx..];
+        let start_len = slice_ref.len();
+        let mut out = Vec::new();
+        let (ok, consumed) = if is_gzip {
+            let mut dec = flate2::bufread::GzDecoder::new(&mut slice_ref);
+            let res = dec.by_ref().take(limit).read_to_end(&mut out);
+            (res.is_ok(), start_len.saturating_sub(slice_ref.len()))
+        } else {
+            let mut dec = flate2::bufread::ZlibDecoder::new(&mut slice_ref);
+            let res = dec.by_ref().take(limit).read_to_end(&mut out);
+            let used = usize::try_from(dec.total_in())
+                .unwrap_or_else(|_| start_len.saturating_sub(slice_ref.len()));
+            (res.is_ok(), used)
+        };
+
+        if ok && out.len() >= 16 && out.len() <= cap {
+            total_decompressed = total_decompressed.saturating_add(out.len());
+            streams_found += 1;
+            on_chunk(&out);
+            idx = idx.saturating_add(consumed.max(2));
+        } else {
+            idx += 1;
+        }
+    }
+
+    streams_found
+}
+
+fn enforce_package_policy(format: &str, policy: PolicyMode) -> Result<(), ToolError> {
+    if policy == PolicyMode::CleanRoom {
+        return Err(ToolError::new(
+            ErrorKind::PolicyDenied,
+            format!("inspecting '{format}' artifacts is refused in clean-room mode"),
+        )
+        .with_hint(
+            "Only inspect software packages you own or are authorized to examine; pass --policy authorized-deep",
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Debian `.deb` (`ar` + `data.tar*` / `control.tar*`) Inspection & Synthesis
+// ---------------------------------------------------------------------------
+
+/// Inspects a Debian `.deb` package (`!<arch>\n` Unix `ar` archive) under `AuthorizedDeep` policy.
+///
+/// Parses the `ar` member headers with 2-byte alignment, decompresses `data.tar.gz` (or reads raw
+/// `data.tar`), and scans embedded ELF binaries, Electron `app.asar`, JVM `.jar`, and Tauri IPC
+/// payloads. Gracefully handles `data.tar.xz` / `data.tar.zst` via `control.tar*` metadata and
+/// bounded raw payload fallback.
+pub fn inspect_deb_bytes(
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<NativeBinaryReport, ToolError> {
+    enforce_package_policy("deb-package", policy)?;
+
+    if bytes.len() < 8 || &bytes[0..8] != b"!<arch>\n" {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' is not a valid Debian .deb (ar) archive"),
+        )
+        .with_hint("Provide a valid Debian .deb package starting with '!<arch>\\n'"));
+    }
+
+    let mut data_gz: Option<&[u8]> = None;
+    let mut data_raw: Option<&[u8]> = None;
+    let mut data_unsupported: Option<(String, &[u8])> = None;
+    let mut control_gz: Option<&[u8]> = None;
+    let mut control_raw: Option<&[u8]> = None;
+
+    let mut pos = 8usize;
+    let mut member_count = 0usize;
+    while pos + 60 <= bytes.len() && member_count < 64 {
+        let header = &bytes[pos..pos + 60];
+        if &header[58..60] != b"`\n" {
+            break;
+        }
+        let raw_name = String::from_utf8_lossy(&header[0..16]);
+        let name = raw_name.trim().trim_end_matches('/');
+        let size_str = String::from_utf8_lossy(&header[48..58]);
+        let Some(size) = size_str.trim().parse::<usize>().ok() else {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' contains a malformed ar member size for '{name}'"),
+            ));
+        };
+        let Some(data_start) = pos.checked_add(60) else {
+            break;
+        };
+        let Some(data_end) = data_start.checked_add(size) else {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' ar member '{name}' size overflows archive bounds"),
+            ));
+        };
+        let Some(member_bytes) = bytes.get(data_start..data_end) else {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' has truncated ar member '{name}'"),
+            ));
+        };
+
+        let lower = name.to_ascii_lowercase();
+        if lower == "data.tar.gz" {
+            data_gz = Some(member_bytes);
+        } else if lower == "data.tar" {
+            data_raw = Some(member_bytes);
+        } else if lower.starts_with("data.tar.") {
+            data_unsupported = Some((name.to_string(), member_bytes));
+        } else if lower == "control.tar.gz" {
+            control_gz = Some(member_bytes);
+        } else if lower == "control.tar" {
+            control_raw = Some(member_bytes);
+        }
+
+        // `ar` members are padded to 2-byte alignment.
+        let padded_end = if size % 2 == 1 {
+            data_end.saturating_add(1)
+        } else {
+            data_end
+        };
+        pos = padded_end;
+        member_count += 1;
+    }
+
+    let mut origins = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut tauri_commands = BTreeSet::new();
+    let mut ipc_channels = BTreeSet::new();
+    let mut auth_detected = AuthFlow::None;
+
+    if let Some(ctrl) = control_gz {
+        extract_deb_control_origins(&mut GzDecoder::new(ctrl), &mut origins);
+    } else if let Some(ctrl) = control_raw {
+        let mut cursor = std::io::Cursor::new(ctrl);
+        extract_deb_control_origins(&mut cursor, &mut origins);
+    }
+
+    let tar_result = if let Some(gz_bytes) = data_gz {
+        Some(scan_tar_gz_archive(source_name, gz_bytes, policy))
+    } else if let Some(raw_bytes) = data_raw {
+        let mut cursor = std::io::Cursor::new(raw_bytes);
+        Some(scan_tar_reader(source_name, &mut cursor, policy))
+    } else {
+        None
+    };
+
+    if let Some(res) = tar_result {
+        match res? {
+            TarScanResult::Generic {
+                report,
+                asar_report,
+                native_report,
+            } => {
+                if let Some(nat) = native_report {
+                    origins.extend(nat.origins);
+                    endpoints.extend(nat.endpoints);
+                    tauri_commands.extend(nat.tauri_commands);
+                    ipc_channels.extend(nat.ipc_channels);
+                    if auth_detected == AuthFlow::None && nat.auth_detected != AuthFlow::None {
+                        auth_detected = nat.auth_detected;
+                    }
+                }
+                if let Some(asar) = asar_report {
+                    ipc_channels.extend(asar.ipc_channels);
+                    for route in &asar.api_routes {
+                        if let Some(norm) = normalize_desktop_api_route(route) {
+                            endpoints.insert(norm);
+                        }
+                    }
+                    origins.extend(extract_clean_desktop_origins(&asar.api_routes));
+                }
+                tauri_commands.extend(report.tauri_commands);
+                ipc_channels.extend(report.ipc_channels);
+            }
+            TarScanResult::MacosBundle(parts) => {
+                let rep = inspect_macos_bundle_parts(source_name, &parts, policy)?;
+                origins.extend(extract_clean_desktop_origins(&rep.api_routes));
+                for route in &rep.api_routes {
+                    if route.starts_with('/') {
+                        endpoints.insert(route.clone());
+                    }
+                }
+                tauri_commands.extend(rep.tauri_commands);
+                ipc_channels.extend(rep.ipc_channels);
+                auth_detected = rep.auth_detected;
+            }
+        }
+    } else if let Some((member_name, raw_payload)) = data_unsupported {
+        // Unsupported compression (e.g. `.xz` / `.zst` without extra crate deps): perform bounded
+        // best-effort scan of raw/embedded streams, and return a clear error if nothing recovered.
+        let mut auth_hints = BTreeSet::new();
+        let cap_slice = &raw_payload[..raw_payload.len().min(MAX_EMBEDDED_CONTAINER_SCAN_BYTES)];
+        scan_printable_ascii_bytes(cap_slice, &mut origins, &mut endpoints, &mut auth_hints);
+        scan_tauri_bytes(cap_slice, &mut tauri_commands);
+        if endpoints.is_empty() && tauri_commands.is_empty() && ipc_channels.is_empty() {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!(
+                    "'{source_name}' uses '{member_name}' compression which is not supported in zero-dependency mode"
+                ),
+            )
+            .with_hint(
+                "Extract the .deb package with `dpkg-deb -x <file.deb> <dir>` and inspect the extracted binary or app.asar directly",
+            ));
+        }
+        let origins_vec: Vec<String> = origins.iter().take(32).cloned().collect();
+        let endpoints_vec: Vec<String> = endpoints.iter().take(MAX_NATIVE_BINARY_ENDPOINTS).cloned().collect();
+        let base_url = select_native_base_url(source_name, source_name, &origins_vec);
+        auth_detected = infer_native_auth_flow(
+            source_name,
+            &base_url,
+            &auth_hints,
+            &endpoints_vec,
+            &origins_vec,
+        );
+    } else {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' does not contain a data.tar* payload member"),
+        ));
+    }
+
+    Ok(NativeBinaryReport {
+        format: "deb".to_string(),
+        origins: origins.into_iter().take(32).collect(),
+        endpoints: endpoints
+            .into_iter()
+            .take(MAX_NATIVE_BINARY_ENDPOINTS)
+            .collect(),
+        auth_detected,
+        tauri_commands: tauri_commands.into_iter().take(MAX_TAURI_COMMANDS).collect(),
+        ipc_channels: ipc_channels.into_iter().take(MAX_TAURI_COMMANDS).collect(),
+    })
+}
+
+fn extract_deb_control_origins<R: Read>(reader: &mut R, origins: &mut BTreeSet<String>) {
+    let mut header = [0u8; 512];
+    let mut total_read = 0usize;
+    for _ in 0..32 {
+        if total_read >= 256 * 1024 {
+            break;
+        }
+        let Ok(true) = read_tar_block(reader, &mut header) else {
+            break;
+        };
+        total_read += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let Some(size) = parse_tar_size(&header[124..136]) else {
+            break;
+        };
+        let name = normalize_zip_entry_name(&parse_ustar_name(&header));
+        let is_control = name == "control" || name.ends_with("/control");
+        if is_control && let Ok(sz) = usize::try_from(size) && sz <= 64 * 1024 {
+            let mut buf = vec![0u8; sz];
+            if read_exact_tar_payload(reader, &mut buf).unwrap_or(false) {
+                let text = String::from_utf8_lossy(&buf);
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("Homepage:") {
+                        let url_str = rest.trim();
+                        if let Ok(u) = url::Url::parse(url_str)
+                            && let Some(host) = u.host_str()
+                            && is_clean_native_binary_host(host)
+                        {
+                            let mut origin = format!("{}://{host}", u.scheme());
+                            if let Some(port) = u.port() {
+                                origin.push_str(&format!(":{port}"));
+                            }
+                            origins.insert(origin);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if size > 0 && !skip_tar_bytes(reader, size, &mut total_read).unwrap_or(false) {
+            break;
+        }
+        let pad = (512 - (size % 512)) % 512;
+        if pad > 0 && !skip_tar_bytes(reader, pad, &mut total_read).unwrap_or(false) {
+            break;
+        }
+    }
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from a Debian `.deb` package under `AuthorizedDeep` policy.
+pub fn synthesize_from_deb_bytes(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let report = inspect_deb_bytes(source_name, bytes, policy)?;
+    synthesize_from_native_report(cli_name, source_name, &report, policy)
+}
+
+// ---------------------------------------------------------------------------
+// RPM `.rpm` (RPM Lead + Headers + Gzip/Raw SVR4 `newc` CPIO) Inspection & Synthesis
+// ---------------------------------------------------------------------------
+
+/// Inspects an RPM `.rpm` package under `AuthorizedDeep` policy.
+///
+/// Validates the 96-byte RPM lead (`\xed\xab\xee\xdb`), skips the 8-byte-aligned signature header
+/// and main header (`\x8e\xad\xe8\x01`), decompresses gzip CPIO payloads (or reads raw `newc`
+/// CPIO `070701`/`070702`), and scans embedded ELF/ASAR/JAR/Tauri payloads.
+pub fn inspect_rpm_bytes(
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<NativeBinaryReport, ToolError> {
+    enforce_package_policy("rpm-package", policy)?;
+
+    if bytes.len() < 96 || &bytes[0..4] != b"\xed\xab\xee\xdb" {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' is not a valid RPM package (missing 0xEDABEEDB lead magic)"),
+        ));
+    }
+
+    // 1. Skip signature header at offset 96 (padded to 8-byte boundary).
+    let sig_end = skip_rpm_header(source_name, bytes, 96, true)?;
+    // 2. Skip main header (no trailing alignment padding).
+    let payload_offset = skip_rpm_header(source_name, bytes, sig_end, false)?;
+
+    let Some(payload) = bytes.get(payload_offset..) else {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' has no payload after RPM headers"),
+        ));
+    };
+
+    if payload.len() >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
+        let mut gz = GzDecoder::new(payload);
+        scan_newc_cpio_reader(source_name, &mut gz, policy)
+    } else if payload.len() >= 6 && (&payload[0..6] == b"070701" || &payload[0..6] == b"070702") {
+        let mut cursor = std::io::Cursor::new(payload);
+        scan_newc_cpio_reader(source_name, &mut cursor, policy)
+    } else {
+        Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "'{source_name}' uses an unsupported RPM payload compression (only gzip or uncompressed newc CPIO is supported in zero-dependency mode)"
+            ),
+        )
+        .with_hint(
+            "Extract the RPM with `rpm2cpio <file.rpm> | cpio -idmv` and inspect the extracted binary directly",
+        ))
+    }
+}
+
+fn skip_rpm_header(
+    source_name: &str,
+    bytes: &[u8],
+    offset: usize,
+    align_8: bool,
+) -> Result<usize, ToolError> {
+    let Some(hdr) = bytes.get(offset..offset.saturating_add(16)) else {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' has truncated RPM header at offset {offset}"),
+        ));
+    };
+    if &hdr[0..4] != b"\x8e\xad\xe8\x01" {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' has invalid RPM header magic at offset {offset}"),
+        ));
+    }
+    let nindex = usize::try_from(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]])).unwrap_or(usize::MAX);
+    let hsize = usize::try_from(u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]])).unwrap_or(usize::MAX);
+
+    let index_bytes = nindex.checked_mul(16).ok_or_else(|| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' RPM header index count overflow"),
+        )
+    })?;
+    let body_len = index_bytes.checked_add(hsize).ok_or_else(|| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' RPM header size overflow"),
+        )
+    })?;
+    let total_len = 16usize.checked_add(body_len).ok_or_else(|| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' RPM header total length overflow"),
+        )
+    })?;
+    let pad = if align_8 { (8 - (total_len % 8)) % 8 } else { 0 };
+    let next = offset
+        .checked_add(total_len)
+        .and_then(|v| v.checked_add(pad))
+        .ok_or_else(|| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' RPM header end offset overflow"),
+            )
+        })?;
+    if next > bytes.len() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' RPM header extends past end of file"),
+        ));
+    }
+    Ok(next)
+}
+
+fn parse_cpio_hex_u32(field: &[u8]) -> Option<usize> {
+    let s = std::str::from_utf8(field).ok()?;
+    let val = u32::from_str_radix(s, 16).ok()?;
+    usize::try_from(val).ok()
+}
+
+fn scan_newc_cpio_reader<R: Read>(
+    source_name: &str,
+    reader: &mut R,
+    policy: PolicyMode,
+) -> Result<NativeBinaryReport, ToolError> {
+    let mut origins = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut tauri_commands = BTreeSet::new();
+    let mut ipc_channels = BTreeSet::new();
+    let mut auth_detected = AuthFlow::None;
+    let mut total_read = 0usize;
+    let mut scanned_binaries = 0usize;
+    let mut scanned_jars = 0usize;
+    let mut scanned_any = false;
+
+    let mut hdr = [0u8; 110];
+    loop {
+        if total_read
+            .checked_add(110)
+            .is_none_or(|n| n > MAX_TAR_STREAM_BYTES)
+        {
+            break;
+        }
+        if !read_exact_tar_payload(reader, &mut hdr)? {
+            break;
+        }
+        total_read += 110;
+
+        if &hdr[0..6] != b"070701" && &hdr[0..6] != b"070702" {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' contains malformed SVR4 newc CPIO magic"),
+            ));
+        }
+
+        let mode = parse_cpio_hex_u32(&hdr[14..22]).unwrap_or(0);
+        let filesize = parse_cpio_hex_u32(&hdr[54..62]).ok_or_else(|| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' contains malformed CPIO filesize"),
+            )
+        })?;
+        let namesize = parse_cpio_hex_u32(&hdr[94..102]).ok_or_else(|| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' contains malformed CPIO namesize"),
+            )
+        })?;
+
+        if namesize == 0 || namesize > 4096 {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' contains invalid CPIO filename length ({namesize})"),
+            ));
+        }
+        if total_read
+            .checked_add(namesize)
+            .is_none_or(|n| n > MAX_TAR_STREAM_BYTES)
+        {
+            break;
+        }
+        let mut name_buf = vec![0u8; namesize];
+        if !read_exact_tar_payload(reader, &mut name_buf)? {
+            break;
+        }
+        total_read += namesize;
+        while name_buf.last() == Some(&0) {
+            name_buf.pop();
+        }
+        let raw_name = String::from_utf8_lossy(&name_buf).into_owned();
+
+        let header_and_name = 110usize.saturating_add(namesize);
+        let name_pad = (4 - (header_and_name % 4)) % 4;
+        if name_pad > 0 && !skip_tar_bytes(reader, name_pad as u64, &mut total_read)? {
+            break;
+        }
+
+        if raw_name == "TRAILER!!!" {
+            break;
+        }
+
+        let norm = normalize_zip_entry_name(&raw_name);
+        let lower = norm.to_ascii_lowercase();
+        let is_regular_file = mode == 0 || (mode & 0o170000) == 0o100000;
+
+        let max_allowed = if !is_regular_file {
+            None
+        } else if lower == "app.asar" || lower.ends_with("/app.asar") {
+            Some(MAX_MACOS_ZIP_ASAR_BYTES)
+        } else if ((lower.ends_with(".jar") || lower.ends_with(".war")) && scanned_jars < 4)
+            || (is_candidate_archive_binary_path(&norm).is_some()
+                && filesize >= 64
+                && scanned_binaries < MAX_ARCHIVE_NATIVE_BINARIES)
+        {
+            Some(MAX_MACOS_ZIP_BINARY_BYTES)
+        } else {
+            None
+        };
+
+        let mut consumed = false;
+        if let Some(limit) = max_allowed
+            && filesize <= limit
+            && total_read
+                .checked_add(filesize)
+                .is_some_and(|n| n <= MAX_TAR_STREAM_BYTES)
+        {
+            let mut payload = vec![0u8; filesize];
+            if !read_exact_tar_payload(reader, &mut payload)? {
+                break;
+            }
+            total_read += filesize;
+            consumed = true;
+
+            if lower == "app.asar" || lower.ends_with("/app.asar") {
+                if let Ok(asar) = inspect_electron_asar_bytes(&norm, &payload, policy) {
+                    scanned_any = true;
+                    ipc_channels.extend(asar.ipc_channels);
+                    for route in &asar.api_routes {
+                        if let Some(n) = normalize_desktop_api_route(route) {
+                            endpoints.insert(n);
+                        }
+                    }
+                    origins.extend(extract_clean_desktop_origins(&asar.api_routes));
+                }
+            } else if lower.ends_with(".jar") || lower.ends_with(".war") {
+                scanned_jars += 1;
+                if let Ok(jvm) = inspect_jvm_archive_bytes(&norm, &payload, policy) {
+                    scanned_any = true;
+                    if auth_detected == AuthFlow::None && jvm.auth_detected != AuthFlow::None {
+                        auth_detected = jvm.auth_detected;
+                    }
+                    origins.extend(jvm.origins);
+                    endpoints.extend(jvm.endpoints);
+                }
+            } else if detect_native_binary_format(&payload).is_some() {
+                scanned_binaries += 1;
+                scanned_any = true;
+                if let Ok(native) = inspect_native_binary_bytes(&norm, &payload, policy) {
+                    if auth_detected == AuthFlow::None && native.auth_detected != AuthFlow::None {
+                        auth_detected = native.auth_detected;
+                    }
+                    origins.extend(native.origins);
+                    endpoints.extend(native.endpoints);
+                    tauri_commands.extend(native.tauri_commands);
+                }
+            }
+        }
+
+        if !consumed
+            && filesize > 0
+            && !skip_tar_bytes(reader, filesize as u64, &mut total_read)?
+        {
+            break;
+        }
+        let data_pad = (4 - (filesize % 4)) % 4;
+        if data_pad > 0 && !skip_tar_bytes(reader, data_pad as u64, &mut total_read)? {
+            break;
+        }
+    }
+
+    if !scanned_any {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "'{source_name}' does not contain a recognized ELF/PE/Mach-O binary, Electron app.asar, or JVM .jar inside its CPIO payload"
+            ),
+        ));
+    }
+
+    Ok(NativeBinaryReport {
+        format: "rpm".to_string(),
+        origins: origins.into_iter().take(32).collect(),
+        endpoints: endpoints
+            .into_iter()
+            .take(MAX_NATIVE_BINARY_ENDPOINTS)
+            .collect(),
+        auth_detected,
+        tauri_commands: tauri_commands.into_iter().take(MAX_TAURI_COMMANDS).collect(),
+        ipc_channels: ipc_channels.into_iter().take(MAX_TAURI_COMMANDS).collect(),
+    })
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from an RPM `.rpm` package under `AuthorizedDeep` policy.
+pub fn synthesize_from_rpm_bytes(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let report = inspect_rpm_bytes(source_name, bytes, policy)?;
+    synthesize_from_native_report(cli_name, source_name, &report, policy)
+}
+
+// ---------------------------------------------------------------------------
+// AppImage `.AppImage` (ELF Stub + SquashFS `hsqs` / ISO9660 `CD001`) Inspection & Synthesis
+// ---------------------------------------------------------------------------
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Inspects a Linux `.AppImage` bundle (Type 2 ELF+SquashFS `hsqs`/`sqsh` or Type 1 ELF+ISO9660
+/// `CD001`) under `AuthorizedDeep` policy.
+///
+/// Scans both the ELF runtime stub and the embedded SquashFS/ISO9660 region (including bounded
+/// zlib/gzip decompression of SquashFS data blocks) to recover `.desktop` metadata, Electron/Tauri
+/// JS assets, URLs, API routes, and IPC commands.
+pub fn inspect_appimage_bytes(
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<NativeBinaryReport, ToolError> {
+    enforce_package_policy("appimage-package", policy)?;
+
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' is not a valid AppImage (missing ELF runtime header)"),
+        ));
+    }
+
+    let search_cap = bytes.len().min(4 * 1024 * 1024);
+    let fs_offset = find_subslice(&bytes[4..search_cap], b"hsqs")
+        .or_else(|| find_subslice(&bytes[4..search_cap], b"sqsh"))
+        .or_else(|| find_subslice(&bytes[4..search_cap], b"CD001"))
+        .map(|rel| rel + 4);
+
+    let Some(fs_off) = fs_offset else {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "'{source_name}' does not contain a recognized AppImage SquashFS ('hsqs') or ISO9660 ('CD001') payload"
+            ),
+        ));
+    };
+
+    let scan_slice = &bytes[..bytes.len().min(MAX_NATIVE_BINARY_SCAN_BYTES)];
+    let mut origins = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut auth_hints = BTreeSet::new();
+    let mut tauri_commands = BTreeSet::new();
+    let mut ipc_channels = BTreeSet::new();
+
+    // 1. Scan raw printable ASCII runs across ELF stub + SquashFS/ISO9660 region.
+    scan_printable_ascii_bytes(scan_slice, &mut origins, &mut endpoints, &mut auth_hints);
+    let mut has_tauri = scan_tauri_bytes(scan_slice, &mut tauri_commands);
+
+    // 2. Scan embedded zlib/gzip compressed blocks inside the SquashFS/ISO9660 region.
+    let fs_region = &scan_slice[fs_off..];
+    scan_embedded_compressed_streams(
+        fs_region,
+        MAX_EMBEDDED_TOTAL_DECOMPRESSED_BYTES,
+        |chunk| {
+            scan_printable_ascii_bytes(chunk, &mut origins, &mut endpoints, &mut auth_hints);
+            if scan_tauri_bytes_with_marker(chunk, has_tauri, &mut tauri_commands) {
+                has_tauri = true;
+            }
+            let text = String::from_utf8_lossy(chunk);
+            let mut js_routes = BTreeSet::new();
+            scan_electron_js(&text, &mut ipc_channels, &mut js_routes);
+            for route in &js_routes {
+                if let Some(norm) = normalize_desktop_api_route(route) {
+                    endpoints.insert(norm);
+                }
+            }
+            origins.extend(extract_clean_desktop_origins(
+                &js_routes.into_iter().collect::<Vec<_>>(),
+            ));
+        },
+    );
+
+    filter_source_specific_noise(source_name, &mut endpoints);
+
+    let origins_vec: Vec<String> = origins.into_iter().take(32).collect();
+    let endpoints_vec: Vec<String> = endpoints
+        .into_iter()
+        .take(MAX_NATIVE_BINARY_ENDPOINTS)
+        .collect();
+    let tauri_vec: Vec<String> = tauri_commands
+        .into_iter()
+        .take(MAX_TAURI_COMMANDS)
+        .collect();
+    let ipc_vec: Vec<String> = ipc_channels.into_iter().take(MAX_TAURI_COMMANDS).collect();
+
+    let base_url = select_native_base_url(source_name, source_name, &origins_vec);
+    let auth_detected = infer_native_auth_flow(
+        source_name,
+        &base_url,
+        &auth_hints,
+        &endpoints_vec,
+        &origins_vec,
+    );
+
+    Ok(NativeBinaryReport {
+        format: "appimage".to_string(),
+        origins: origins_vec,
+        endpoints: endpoints_vec,
+        auth_detected,
+        tauri_commands: tauri_vec,
+        ipc_channels: ipc_vec,
+    })
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from a Linux `.AppImage` bundle under `AuthorizedDeep` policy.
+pub fn synthesize_from_appimage_bytes(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let report = inspect_appimage_bytes(source_name, bytes, policy)?;
+    synthesize_from_native_report(cli_name, source_name, &report, policy)
+}
+
+// ---------------------------------------------------------------------------
+// macOS `.dmg` (Apple UDIF `koly` Trailer / HFS+ / Mach-O) Inspection & Synthesis
+// ---------------------------------------------------------------------------
+
+fn is_dmg_image(bytes: &[u8]) -> bool {
+    // 1. Apple UDIF `koly` trailer in last 512 bytes.
+    if bytes.len() >= 512 && &bytes[bytes.len() - 512..bytes.len() - 508] == b"koly" {
+        return true;
+    }
+    // 2. Uncompressed HFS+ / HFSX volume header (`H+` or `HX` at offset 1024).
+    if bytes.len() >= 1026 && matches!(&bytes[1024..1026], b"H+" | b"HX") {
+        return true;
+    }
+    // 3. Embedded Mach-O or Info.plist in a raw disk image slice.
+    let head = &bytes[..bytes.len().min(64 * 1024)];
+    find_subslice(head, b"CFBundleIdentifier").is_some()
+        || find_subslice(head, b"bplist00").is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_dmg_chunk_for_plist(
+    chunk: &[u8],
+    app_name: &mut Option<String>,
+    bundle_id: &mut Option<String>,
+    version: &mut Option<String>,
+    executable: &mut Option<String>,
+    url_schemes: &mut BTreeSet<String>,
+    api_routes: &mut BTreeSet<String>,
+) {
+    // Check for XML Info.plist (skip UDIF partition-map plists that lack CFBundle* keys).
+    if let Ok(text) = std::str::from_utf8(chunk) {
+        if text.contains("CFBundleIdentifier") || text.contains("CFBundleExecutable") {
+            if app_name.is_none()
+                && let Some(v) = extract_xml_plist_string(text, "CFBundleDisplayName")
+                    .or_else(|| extract_xml_plist_string(text, "CFBundleName"))
+            {
+                *app_name = Some(v);
+            }
+            if bundle_id.is_none() {
+                *bundle_id = extract_xml_plist_string(text, "CFBundleIdentifier");
+            }
+            if version.is_none() {
+                *version = extract_xml_plist_string(text, "CFBundleShortVersionString")
+                    .or_else(|| extract_xml_plist_string(text, "CFBundleVersion"));
+            }
+            if executable.is_none() {
+                *executable = extract_xml_plist_string(text, "CFBundleExecutable");
+            }
+            for scheme in extract_xml_plist_string_array(text, "CFBundleURLSchemes") {
+                url_schemes.insert(scheme);
+            }
+        }
+    } else if let Some(plist_pos) = find_subslice(chunk, b"<?xml")
+        && let Some(end_rel) = find_subslice(&chunk[plist_pos..], b"</plist>")
+    {
+        let plist_slice = &chunk[plist_pos..plist_pos + end_rel + 8];
+        if let Ok(xml) = std::str::from_utf8(plist_slice)
+            && (xml.contains("CFBundleIdentifier") || xml.contains("CFBundleExecutable"))
+        {
+            if app_name.is_none()
+                && let Some(v) = extract_xml_plist_string(xml, "CFBundleDisplayName")
+                    .or_else(|| extract_xml_plist_string(xml, "CFBundleName"))
+            {
+                *app_name = Some(v);
+            }
+            if bundle_id.is_none() {
+                *bundle_id = extract_xml_plist_string(xml, "CFBundleIdentifier");
+            }
+            if version.is_none() {
+                *version = extract_xml_plist_string(xml, "CFBundleShortVersionString")
+                    .or_else(|| extract_xml_plist_string(xml, "CFBundleVersion"));
+            }
+            if executable.is_none() {
+                *executable = extract_xml_plist_string(xml, "CFBundleExecutable");
+            }
+            for scheme in extract_xml_plist_string_array(xml, "CFBundleURLSchemes") {
+                url_schemes.insert(scheme);
+            }
+        }
+    }
+
+    // Check for embedded binary plist (`bplist00`).
+    if let Some(bp_pos) = find_subslice(chunk, b"bplist00") {
+        let bp_slice = &chunk[bp_pos..chunk.len().min(bp_pos.saturating_add(256 * 1024))];
+        let parsed = extract_bplist00_dict_macos_metadata(
+            bp_slice,
+            app_name,
+            bundle_id,
+            version,
+            executable,
+            url_schemes,
+            api_routes,
+        );
+        if !parsed
+            && let Ok(strings) = crate::mobile::parse_bplist00_strings(bp_slice)
+        {
+            extract_bplist_macos_metadata(
+                &strings,
+                app_name,
+                bundle_id,
+                version,
+                executable,
+                url_schemes,
+                api_routes,
+            );
+        }
+    }
+}
+
+/// Inspects a macOS `.dmg` disk image (Apple UDIF `koly` trailer or HFS+/Mach-O image) under
+/// `AuthorizedDeep` policy.
+///
+/// Scans bounded zlib/gzip-compressed UDIF blocks and raw regions to recover embedded `Info.plist`
+/// (XML or `bplist00`), Mach-O URLs/routes, and Tauri/Electron IPC commands.
+pub fn inspect_dmg_bytes(
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<MacosAppReport, ToolError> {
+    enforce_package_policy("dmg-package", policy)?;
+
+    if !is_dmg_image(bytes) {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "'{source_name}' is not a valid macOS .dmg disk image (missing UDIF 'koly' trailer or HFS+/Info.plist payload)"
+            ),
+        ));
+    }
+
+    let scan_end = if bytes.len() >= 512 && &bytes[bytes.len() - 512..bytes.len() - 508] == b"koly"
+    {
+        bytes.len() - 512
+    } else {
+        bytes.len()
+    };
+    let scan_slice = &bytes[..scan_end.min(MAX_NATIVE_BINARY_SCAN_BYTES)];
+
+    let mut app_name: Option<String> = None;
+    let mut bundle_id: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut executable: Option<String> = None;
+    let mut url_schemes = BTreeSet::new();
+    let mut origins = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut auth_hints = BTreeSet::new();
+    let mut tauri_commands = BTreeSet::new();
+    let mut ipc_channels = BTreeSet::new();
+    let mut api_routes = BTreeSet::new();
+
+    // 1. Scan raw region.
+    scan_dmg_chunk_for_plist(
+        scan_slice,
+        &mut app_name,
+        &mut bundle_id,
+        &mut version,
+        &mut executable,
+        &mut url_schemes,
+        &mut api_routes,
+    );
+    scan_printable_ascii_bytes(scan_slice, &mut origins, &mut endpoints, &mut auth_hints);
+    let mut has_tauri = scan_tauri_bytes(scan_slice, &mut tauri_commands);
+
+    // 2. Scan bounded zlib/gzip-compressed UDIF blocks.
+    let blocks_scanned = scan_embedded_compressed_streams(
+        scan_slice,
+        MAX_EMBEDDED_TOTAL_DECOMPRESSED_BYTES,
+        |chunk| {
+            scan_dmg_chunk_for_plist(
+                chunk,
+                &mut app_name,
+                &mut bundle_id,
+                &mut version,
+                &mut executable,
+                &mut url_schemes,
+                &mut api_routes,
+            );
+            scan_printable_ascii_bytes(chunk, &mut origins, &mut endpoints, &mut auth_hints);
+            if scan_tauri_bytes_with_marker(chunk, has_tauri, &mut tauri_commands) {
+                has_tauri = true;
+            }
+            let text = String::from_utf8_lossy(chunk);
+            let mut js_routes = BTreeSet::new();
+            scan_electron_js(&text, &mut ipc_channels, &mut js_routes);
+            for r in js_routes {
+                api_routes.insert(r);
+            }
+        },
+    );
+
+    filter_source_specific_noise(source_name, &mut endpoints);
+
+    let origins_vec: Vec<String> = origins.iter().take(32).cloned().collect();
+    let endpoints_vec: Vec<String> = endpoints
+        .iter()
+        .take(MAX_NATIVE_BINARY_ENDPOINTS)
+        .cloned()
+        .collect();
+    let base_url = select_native_base_url(source_name, source_name, &origins_vec);
+    let auth_detected = infer_native_auth_flow(
+        source_name,
+        &base_url,
+        &auth_hints,
+        &endpoints_vec,
+        &origins_vec,
+    );
+
+    for o in origins_vec {
+        api_routes.insert(o);
+    }
+    for ep in endpoints_vec {
+        api_routes.insert(ep);
+    }
+
+    if app_name.is_none() {
+        app_name = source_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(source_name)
+            .split('.')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+    }
+
+    Ok(MacosAppReport {
+        app_name,
+        bundle_id,
+        version,
+        executable,
+        url_schemes: url_schemes.into_iter().collect(),
+        sdef_files: Vec::new(),
+        sdef_commands: Vec::new(),
+        has_electron_asar: false,
+        ipc_channels: ipc_channels.into_iter().take(MAX_TAURI_COMMANDS).collect(),
+        tauri_commands: tauri_commands.into_iter().take(MAX_TAURI_COMMANDS).collect(),
+        api_routes: api_routes.into_iter().collect(),
+        entries_count: blocks_scanned.max(1),
+        auth_detected,
+    })
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from a macOS `.dmg` disk image under `AuthorizedDeep` policy.
+pub fn synthesize_from_dmg_bytes(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let report = inspect_dmg_bytes(source_name, bytes, policy)?;
+
+    let mut ledger = EvidenceLedger::new();
+    let mut endpoints = Vec::new();
+    let mut seen_commands = reserved_cli_commands();
+
+    let display_name = report
+        .app_name
+        .clone()
+        .unwrap_or_else(|| cli_name.to_string());
+    let bundle_id_str = report
+        .bundle_id
+        .clone()
+        .unwrap_or_else(|| format!("app.{cli_name}"));
+    let version = report
+        .version
+        .as_deref()
+        .map(normalize_semver_version)
+        .unwrap_or_else(|| "0.1.0".to_string());
+
+    for cmd in &report.tauri_commands {
+        push_tauri_ipc_endpoint(
+            &mut ledger,
+            &mut endpoints,
+            &mut seen_commands,
+            source_name,
+            cmd,
+        );
+    }
+
+    for channel in &report.ipc_channels {
+        push_electron_ipc_endpoint(
+            &mut ledger,
+            &mut endpoints,
+            &mut seen_commands,
+            source_name,
+            channel,
+        );
+    }
+
+    if !report.url_schemes.is_empty() {
+        let cmd_path = unique_desktop_command_path("url", "open", &mut seen_commands);
+        let schemes_list = report.url_schemes.join(", ");
+        let ev_id = ledger.insert(EvidenceRecord::new(
+            SourceKind::DesktopIpc,
+            format!("{source_name}#Info.plist/CFBundleURLSchemes"),
+            format!("macOS DMG URL schemes [{schemes_list}] -> {cmd_path}"),
+            Confidence::Verified,
+            serde_json::json!({
+                "transport": "macos-url-scheme",
+                "bundle_id": bundle_id_str,
+                "url_schemes": report.url_schemes,
+            }),
+        ));
+        endpoints.push(EndpointSpec {
+            command_path: cmd_path,
+            description: format!("Open a custom URL scheme handled by {display_name} ({schemes_list})"),
+            method: "OPEN_URL".to_string(),
+            path_template: "/macos/open-url".to_string(),
+            effects: Effects::NonIdempotent,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            destructive: false,
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params: vec![ParamSpec {
+                name: "url".to_string(),
+                cli_flag: "--url".to_string(),
+                location: ParamLocation::Body,
+                param_type: "string".to_string(),
+                required: true,
+                description: Some(format!("URL using one of: {schemes_list}")),
+            }],
+            output_fields: vec![OutputField {
+                name: "opened".to_string(),
+                field_type: FieldType::Boolean,
+                nullable: false,
+                enum_values: Vec::new(),
+                items: None,
+                fields: None,
+            }],
+            media_type: None,
+            evidence_ids: vec![ev_id],
+        });
+    }
+
+    for route in &report.api_routes {
+        if route.starts_with('/')
+            && let Some(norm_path) = normalize_native_binary_route(route)
+        {
+            push_native_binary_http_endpoint(
+                &mut ledger,
+                &mut endpoints,
+                &mut seen_commands,
+                source_name,
+                "dmg",
+                &norm_path,
+            );
+        }
+    }
+
+    if endpoints.is_empty() {
+        let lifecycle_specs: [(&str, &str, &str, &str, Effects, bool, &str); 4] = [
+            (
+                "app",
+                "launch",
+                "OPEN_APP",
+                "/macos/app/launch",
+                Effects::NonIdempotent,
+                false,
+                "Launch macOS application bundle",
+            ),
+            (
+                "app",
+                "status",
+                "OSASCRIPT",
+                "/macos/app/status",
+                Effects::ReadOnly,
+                false,
+                "Check macOS application running state and bundle metadata",
+            ),
+            (
+                "app",
+                "quit",
+                "OSASCRIPT",
+                "/macos/app/quit",
+                Effects::Idempotent,
+                true,
+                "Quit running macOS application bundle",
+            ),
+            (
+                "defaults",
+                "read",
+                "DEFAULTS_READ",
+                "/macos/defaults/read",
+                Effects::ReadOnly,
+                false,
+                "Read macOS user defaults domain for this application",
+            ),
+        ];
+
+        for (group, action, method, path_tpl, effects, destructive, desc) in lifecycle_specs {
+            let cmd_path = unique_desktop_command_path(group, action, &mut seen_commands);
+            let ev_id = ledger.insert(EvidenceRecord::new(
+                SourceKind::DesktopIpc,
+                format!("{source_name}#Info.plist/{group}/{action}"),
+                format!("macOS DMG bundle '{bundle_id_str}' -> {cmd_path}"),
+                Confidence::Medium,
+                serde_json::json!({
+                    "transport": "macos-dmg",
+                    "app_name": display_name,
+                    "bundle_id": bundle_id_str,
+                    "executable": report.executable,
+                    "command_path": cmd_path,
+                }),
+            ));
+            endpoints.push(EndpointSpec {
+                command_path: cmd_path,
+                description: format!("{desc} ({display_name} / {bundle_id_str})"),
+                method: method.to_string(),
+                path_template: path_tpl.to_string(),
+                effects,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                destructive,
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params: Vec::new(),
+                output_fields: vec![OutputField {
+                    name: "bundle_id".to_string(),
+                    field_type: FieldType::String,
+                    nullable: false,
+                    enum_values: Vec::new(),
+                    items: None,
+                    fields: None,
+                }],
+                media_type: None,
+                evidence_ids: vec![ev_id],
+            });
+        }
+    }
+
+    endpoints.sort_by(|a, b| a.command_path.cmp(&b.command_path));
+
+    let extra_origins = extract_clean_desktop_origins(&report.api_routes);
+    let auth = rebind_auth_flow_env_var(&report.auth_detected, cli_name);
+    let unknowns = vec![ResidualUnknown {
+        id: "unk_dmg_runtime".to_string(),
+        kind: "desktop_ipc_schema".to_string(),
+        question: format!(
+            "Static .dmg inspection of '{display_name}' recovered candidate metadata/routes/IPC commands without live runtime schemas."
+        ),
+        suggested_action:
+            "Verify HTTP routes, Tauri/Electron IPC payloads, or macOS automation capabilities on an authorized host."
+                .to_string(),
+        resolved: false,
+    }];
+
+    Ok(SynthesisBundle {
+        target: TargetSpec {
+            schema_version: 1,
+            cli_name: cli_name.to_string(),
+            version,
+            description: format!(
+                "macOS Desktop CLI synthesized from '{display_name}' ({bundle_id_str}, .dmg)"
+            ),
+            kind: TargetKind::Desktop,
+            policy,
+            base_url: format!("macos-app://{bundle_id_str}"),
+            extra_origins,
+            auth,
+            auth_alternatives: Vec::new(),
+            endpoints,
+            unknowns,
+        },
+        scrubbed_exchanges: Vec::new(),
+        ledger,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7370,5 +8999,371 @@ mod tests {
         let rekor_report =
             inspect_native_binary_bytes("rekor-server", &elf, PolicyMode::AuthorizedDeep).unwrap();
         assert!(rekor_report.endpoints.contains(&"/api/v1/log/entries".to_string()));
+    }
+
+    fn build_ustar_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, data) in entries {
+            let mut hdr = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+            hdr[100..108].copy_from_slice(b"0000755\0");
+            let size_oct = format!("{:011o}\0", data.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            tar.extend(std::iter::repeat_n(0u8, pad));
+        }
+        tar.extend_from_slice(&[0u8; 1024]);
+        tar
+    }
+
+    fn gzip_compress(data: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn build_ar_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = b"!<arch>\n".to_vec();
+        for (name, data) in members {
+            let mut hdr = [b' '; 60];
+            let name_bytes = name.as_bytes();
+            hdr[..name_bytes.len().min(16)].copy_from_slice(&name_bytes[..name_bytes.len().min(16)]);
+            let sz = format!("{}", data.len());
+            hdr[48..48 + sz.len()].copy_from_slice(sz.as_bytes());
+            hdr[58] = b'`';
+            hdr[59] = b'\n';
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    fn build_newc_cpio(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (idx, (name, data)) in entries.iter().enumerate() {
+            let mut name_nul = name.as_bytes().to_vec();
+            name_nul.push(0);
+            let hdr = format!(
+                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+                idx + 1,
+                0o100755u32,
+                0u32,
+                0u32,
+                1u32,
+                0u32,
+                data.len(),
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                name_nul.len(),
+                0u32
+            );
+            assert_eq!(hdr.len(), 110);
+            out.extend_from_slice(hdr.as_bytes());
+            out.extend_from_slice(&name_nul);
+            let name_pad = (4 - ((110 + name_nul.len()) % 4)) % 4;
+            out.extend(std::iter::repeat_n(0u8, name_pad));
+            out.extend_from_slice(data);
+            let data_pad = (4 - (data.len() % 4)) % 4;
+            out.extend(std::iter::repeat_n(0u8, data_pad));
+        }
+        let trailer = b"TRAILER!!!\0";
+        let hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            0u32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, trailer.len(), 0u32
+        );
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(trailer);
+        let pad = (4 - ((110 + trailer.len()) % 4)) % 4;
+        out.extend(std::iter::repeat_n(0u8, pad));
+        out
+    }
+
+    fn build_rpm_header(nindex: u32, data: &[u8], align_8: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x8e\xad\xe8\x01");
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&nindex.to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend(std::iter::repeat_n(0u8, (nindex as usize) * 16));
+        out.extend_from_slice(data);
+        if align_8 {
+            let pad = (8 - (out.len() % 8)) % 8;
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+        out
+    }
+
+    #[test]
+    fn deb_ar_and_data_tar_gz_extracts_elf_routes_and_synthesizes() {
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(&[0u8; 56]);
+        elf.extend_from_slice(
+            b"\0https://api.debapp.io\0/api/v1/projects\0/api/v1/projects/{id}\0__cmd__open_workspace\0",
+        );
+
+        let control_tar = build_ustar_archive(&[(
+            "./control",
+            b"Package: debapp\nVersion: 1.2.3\nHomepage: https://debapp.io\n",
+        )]);
+        let control_tar_gz = gzip_compress(&control_tar);
+        let data_tar = build_ustar_archive(&[("./usr/bin/debapp", &elf)]);
+        let data_tar_gz = gzip_compress(&data_tar);
+
+        let deb = build_ar_archive(&[
+            ("debian-binary", b"2.0\n"),
+            ("control.tar.gz", &control_tar_gz),
+            ("data.tar.gz", &data_tar_gz),
+        ]);
+
+        // CleanRoom is refused
+        let err = inspect_deb_bytes("debapp.deb", &deb, PolicyMode::CleanRoom).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::PolicyDenied);
+
+        let report = inspect_deb_bytes("debapp.deb", &deb, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.format, "deb");
+        assert!(report.origins.contains(&"https://api.debapp.io".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/projects".to_string()));
+        assert!(report.tauri_commands.contains(&"open_workspace".to_string()));
+
+        let bundle =
+            synthesize_from_deb_bytes("debapp", "debapp.deb", &deb, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert!(validate_clispec(&spec).valid);
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path == "tauri open-workspace")
+        );
+    }
+
+    #[test]
+    fn rpm_lead_headers_and_gzip_newc_cpio_extracts_elf_and_synthesizes() {
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(&[0u8; 56]);
+        elf.extend_from_slice(
+            b"\0https://api.rpmtool.dev\0/api/v2/builds\0/api/v2/builds/{build_id}\0Authorization: Bearer\0",
+        );
+
+        let cpio = build_newc_cpio(&[("./usr/bin/rpmtool", &elf)]);
+        let cpio_gz = gzip_compress(&cpio);
+
+        let mut rpm = vec![0u8; 96];
+        rpm[0..4].copy_from_slice(b"\xed\xab\xee\xdb");
+        // Signature header with odd data size (5 bytes) to exercise 8-byte alignment padding
+        rpm.extend_from_slice(&build_rpm_header(1, b"sig01", true));
+        // Main header
+        rpm.extend_from_slice(&build_rpm_header(1, b"rpmtool", false));
+        rpm.extend_from_slice(&cpio_gz);
+
+        let report = inspect_rpm_bytes("rpmtool.rpm", &rpm, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.format, "rpm");
+        assert!(report.origins.contains(&"https://api.rpmtool.dev".to_string()));
+        assert!(report.endpoints.contains(&"/api/v2/builds".to_string()));
+        assert!(matches!(report.auth_detected, AuthFlow::BearerToken { .. }));
+
+        let bundle =
+            synthesize_from_rpm_bytes("rpmtool", "rpmtool.rpm", &rpm, PolicyMode::AuthorizedDeep)
+                .unwrap();
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert!(validate_clispec(&spec).valid);
+        assert_eq!(bundle.target.base_url, "https://api.rpmtool.dev");
+    }
+
+    #[test]
+    fn appimage_elf_plus_squashfs_zlib_recovers_routes_and_tauri_ipc() {
+        let mut appimage = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        appimage.extend_from_slice(&[0u8; 120]);
+        // SquashFS Type 2 magic `hsqs`
+        appimage.extend_from_slice(b"hsqs");
+        appimage.extend_from_slice(&[0u8; 32]);
+
+        let frontend_js = br#"
+            window.__TAURI_INTERNALS__.invoke("export_diagram", { format: "svg" });
+            const res = await invoke("load_canvas");
+            fetch("https://api.canvasapp.io/api/v1/boards");
+        "#;
+        let desktop_entry = b"[Desktop Entry]\nName=CanvasApp\nExec=canvasapp\n";
+        appimage.extend_from_slice(&zlib_compress(frontend_js));
+        appimage.extend_from_slice(&[0u8; 16]);
+        appimage.extend_from_slice(&zlib_compress(desktop_entry));
+
+        let report = inspect_appimage_bytes(
+            "CanvasApp.AppImage",
+            &appimage,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(report.format, "appimage");
+        assert!(report.origins.contains(&"https://api.canvasapp.io".to_string()));
+        assert!(report.endpoints.contains(&"/api/v1/boards".to_string()));
+        assert!(report.tauri_commands.contains(&"export_diagram".to_string()));
+        assert!(report.tauri_commands.contains(&"load_canvas".to_string()));
+
+        let bundle = synthesize_from_appimage_bytes(
+            "canvasapp",
+            "CanvasApp.AppImage",
+            &appimage,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert!(validate_clispec(&spec).valid);
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path == "tauri export-diagram")
+        );
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path == "tauri load-canvas")
+        );
+    }
+
+    #[test]
+    fn dmg_koly_trailer_and_zlib_blocks_recover_plist_routes_and_tauri() {
+        let info_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>StudioMac</string>
+  <key>CFBundleIdentifier</key><string>io.studiomac.desktop</string>
+  <key>CFBundleShortVersionString</key><string>2.4.0</string>
+  <key>CFBundleExecutable</key><string>StudioMac</string>
+  <key>CFBundleURLSchemes</key><array><string>studiomac</string></array>
+</dict></plist>"#;
+
+        let macho_strings = b"\x00https://api.studiomac.io\x00/api/v1/sessions\x00__TAURI__\x00__cmd__render_scene\x00";
+
+        let mut dmg = Vec::new();
+        dmg.extend_from_slice(&zlib_compress(info_plist));
+        dmg.extend_from_slice(&[0u8; 32]);
+        dmg.extend_from_slice(&zlib_compress(macho_strings));
+        dmg.extend_from_slice(&[0u8; 32]);
+
+        // Append 512-byte Apple UDIF `koly` trailer
+        let mut koly = [0u8; 512];
+        koly[0..4].copy_from_slice(b"koly");
+        koly[4..8].copy_from_slice(&4u32.to_be_bytes());
+        koly[8..12].copy_from_slice(&512u32.to_be_bytes());
+        dmg.extend_from_slice(&koly);
+
+        let report =
+            inspect_dmg_bytes("StudioMac.dmg", &dmg, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.app_name.as_deref(), Some("StudioMac"));
+        assert_eq!(report.bundle_id.as_deref(), Some("io.studiomac.desktop"));
+        assert_eq!(report.version.as_deref(), Some("2.4.0"));
+        assert_eq!(report.url_schemes, vec!["studiomac".to_string()]);
+        assert!(report.tauri_commands.contains(&"render_scene".to_string()));
+        assert!(report.api_routes.contains(&"/api/v1/sessions".to_string()));
+
+        let bundle = synthesize_from_dmg_bytes(
+            "studiomac",
+            "StudioMac.dmg",
+            &dmg,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert!(validate_clispec(&spec).valid);
+        assert_eq!(bundle.target.base_url, "macos-app://io.studiomac.desktop");
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path == "tauri render-scene")
+        );
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path == "url open")
+        );
+    }
+
+    #[test]
+    fn tauri_elf_extracts_mangled_cmd_symbols_ipc_urls_and_embedded_gzip_frontend() {
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(&[0u8; 56]);
+        // Mangled Rust #[tauri::command] symbol + plain symbol + Tauri v2 ipc://localhost URL
+        elf.extend_from_slice(
+            b"\0tauri::ipc\0_ZN6my_app19__cmd__open_project17h0123456789abcdefE\0__cmd__delete_item\0ipc://localhost/sync_cloud\0",
+        );
+        // Embedded gzip-compressed frontend JS bundle calling invoke(...)
+        let embedded_js = br#"
+            import { invoke } from "@tauri-apps/api/core";
+            export const save = () => invoke("save_document", { path: "a.md" });
+            export const info = () => __TAURI__.invoke('get_app_info');
+        "#;
+        elf.extend_from_slice(&gzip_compress(embedded_js));
+
+        let report =
+            inspect_native_binary_bytes("tauri-notes", &elf, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.tauri_commands.contains(&"open_project".to_string()));
+        assert!(report.tauri_commands.contains(&"delete_item".to_string()));
+        assert!(report.tauri_commands.contains(&"sync_cloud".to_string()));
+        assert!(report.tauri_commands.contains(&"save_document".to_string()));
+        assert!(report.tauri_commands.contains(&"get_app_info".to_string()));
+
+        let bundle = synthesize_from_native_binary_bytes(
+            "tauri-notes",
+            "tauri-notes",
+            &elf,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "tauri-ipc://tauri-notes");
+        let spec = compile_target_to_clispec(&bundle.target);
+        assert!(validate_clispec(&spec).valid);
+
+        let cmd_paths: Vec<&str> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| e.command_path.as_str())
+            .collect();
+        assert!(cmd_paths.contains(&"tauri open-project"));
+        assert!(cmd_paths.contains(&"tauri delete-item"));
+        assert!(cmd_paths.contains(&"tauri sync-cloud"));
+        assert!(cmd_paths.contains(&"tauri save-document"));
+        assert!(cmd_paths.contains(&"tauri get-app-info"));
+        // Verify destructive classification on `delete_item`
+        let del_ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "tauri delete-item")
+            .unwrap();
+        assert!(del_ep.destructive);
     }
 }

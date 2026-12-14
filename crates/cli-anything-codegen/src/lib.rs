@@ -17,6 +17,7 @@ use cli_anything_ir::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub use codegen::enrich_clispec;
 pub use dist::{DistArtifacts, generate_dist_artifacts};
 pub use skill::{
     SkillBudget, SkillLintFinding, SkillLintReport, lint_skill, render_minimal_skill,
@@ -188,6 +189,7 @@ mod tests {
                 env_var: "ACME_TODOS_TOKEN".to_string(),
                 refresh_url: None,
             },
+            auth_alternatives: Vec::new(),
             endpoints: vec![
                 EndpointSpec {
                     command_path: "todos list".to_string(),

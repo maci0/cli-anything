@@ -306,33 +306,7 @@ pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> Stri
         55,
     );
 
-    let auth_line = match &target.auth {
-        AuthFlow::None => None,
-        AuthFlow::BearerToken { env_var, .. } => Some(format!(
-            "Auth: set `{env_var}` env var. Check: `{cli} auth status`."
-        )),
-        AuthFlow::BasicAuth { env_var } => Some(format!(
-            "Auth: set `{env_var}` (`user:pass`). Check: `{cli} auth status`."
-        )),
-        AuthFlow::ApiKey { env_var, .. } => Some(format!(
-            "Auth: set `{env_var}` env var. Check: `{cli} auth status`."
-        )),
-        AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => Some(format!(
-            "Auth: set `{env_prefix}_TOKEN` env var. Check: `{cli} auth status`."
-        )),
-        AuthFlow::BrowserSession { .. } => Some(format!(
-            "Auth: set `{env_prefix}_COOKIE` env var. Check: `{cli} auth status`."
-        )),
-        AuthFlow::MutualTls {
-            cert_env_var,
-            key_env_var,
-        } => Some(format!(
-            "Auth: set `{cert_env_var}` and `{key_env_var}`. Check: `{cli} auth status`."
-        )),
-        AuthFlow::HmacSigning { .. } => Some(format!(
-            "Auth: set `{env_prefix}_API_SECRET` env var. Check: `{cli} auth status`."
-        )),
-    };
+    let auth_line = render_compact_auth_line(target, cli, &env_prefix);
 
     let mut header = format!("# {cli}\n\n");
     if let Some(auth) = auth_line {
@@ -435,58 +409,10 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
     out.push_str(&format!(
         "| `{env_prefix}_READ_ONLY` | Set to `1` or `true` to block all mutating commands (`policy_denied`, exit `10`) |\n"
     ));
-    match &target.auth {
-        AuthFlow::None => {}
-        AuthFlow::BearerToken { env_var, .. } => {
-            out.push_str(&format!(
-                "| `{env_var}` | Bearer token sent in `Authorization` header (never pass secrets in argv) |\n"
-            ));
-        }
-        AuthFlow::BasicAuth { env_var } => {
-            out.push_str(&format!(
-                "| `{env_var}` | HTTP Basic credentials (`user:pass`) sent in `Authorization` header (never pass secrets in argv) |\n"
-            ));
-        }
-        AuthFlow::ApiKey {
-            env_var,
-            name,
-            placement,
-        } => {
-            out.push_str(&format!(
-                "| `{env_var}` | API key sent via `{name}` ({placement:?}; never pass secrets in argv) |\n"
-            ));
-        }
-        AuthFlow::OAuth2Pkce { token_url, .. } | AuthFlow::OAuth2DeviceCode { token_url, .. } => {
-            out.push_str(&format!(
-                "| `{env_prefix}_TOKEN` | OAuth2 access token (token endpoint: `{token_url}`) |\n"
-            ));
-        }
-        AuthFlow::BrowserSession { csrf_header, .. } => {
-            out.push_str(&format!(
-                "| `{env_prefix}_COOKIE` | Session cookie header value |\n"
-            ));
-            if let Some(csrf) = csrf_header {
-                out.push_str(&format!(
-                    "| `{env_prefix}_CSRF_TOKEN` | CSRF token sent in `{csrf}` header |\n"
-                ));
-            }
-        }
-        AuthFlow::MutualTls {
-            cert_env_var,
-            key_env_var,
-        } => {
-            out.push_str(&format!(
-                "| `{cert_env_var}` | Client certificate path/material |\n"
-            ));
-            out.push_str(&format!(
-                "| `{key_env_var}` | Client private key path/material |\n"
-            ));
-        }
-        AuthFlow::HmacSigning { algorithm, .. } => {
-            out.push_str(&format!(
-                "| `{env_prefix}_API_SECRET` | HMAC signing secret (`{algorithm}`) |\n"
-            ));
-        }
+    let mut seen_vars: BTreeSet<String> = BTreeSet::new();
+    append_workflow_auth_rows(&target.auth, &env_prefix, false, &mut seen_vars, &mut out);
+    for alt in &target.auth_alternatives {
+        append_workflow_auth_rows(alt, &env_prefix, true, &mut seen_vars, &mut out);
     }
     out.push('\n');
 
@@ -530,6 +456,134 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
     }
 
     out
+}
+
+fn compact_auth_env_token(auth: &AuthFlow, env_prefix: &str) -> Option<String> {
+    match auth {
+        AuthFlow::None => None,
+        AuthFlow::BearerToken { env_var, .. } | AuthFlow::ApiKey { env_var, .. } => {
+            Some(format!("`{env_var}`"))
+        }
+        AuthFlow::BasicAuth { env_var } => Some(format!("`{env_var}` (`user:pass`)")),
+        AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => {
+            Some(format!("`{env_prefix}_TOKEN`"))
+        }
+        AuthFlow::BrowserSession { .. } => Some(format!("`{env_prefix}_COOKIE`")),
+        AuthFlow::MutualTls {
+            cert_env_var,
+            key_env_var,
+        } => Some(format!("`{cert_env_var}`+`{key_env_var}`")),
+        AuthFlow::HmacSigning { .. } => Some(format!("`{env_prefix}_API_SECRET`")),
+    }
+}
+
+fn render_compact_auth_line(target: &TargetSpec, cli: &str, env_prefix: &str) -> Option<String> {
+    let mut env_tokens: Vec<String> = Vec::new();
+    if let Some(tok) = compact_auth_env_token(&target.auth, env_prefix) {
+        env_tokens.push(tok);
+    }
+    for alt in &target.auth_alternatives {
+        if let Some(tok) = compact_auth_env_token(alt, env_prefix)
+            && !env_tokens.contains(&tok)
+        {
+            env_tokens.push(tok);
+        }
+    }
+    let first = env_tokens.first()?;
+    if env_tokens.len() == 1 {
+        Some(format!("Auth: set {first} env var. Check: `{cli} auth status`."))
+    } else {
+        let alts: Vec<&str> = env_tokens.iter().skip(1).take(3).map(String::as_str).collect();
+        Some(format!(
+            "Auth: set {first} (or {}). Check: `{cli} auth status`.",
+            alts.join(", ")
+        ))
+    }
+}
+
+fn append_workflow_auth_rows(
+    auth: &AuthFlow,
+    env_prefix: &str,
+    is_alternative: bool,
+    seen_vars: &mut BTreeSet<String>,
+    out: &mut String,
+) {
+    let suffix = if is_alternative { " (alternative)" } else { "" };
+    match auth {
+        AuthFlow::None => {}
+        AuthFlow::BearerToken { env_var, .. } => {
+            if seen_vars.insert(env_var.clone()) {
+                out.push_str(&format!(
+                    "| `{env_var}` | Bearer token sent in `Authorization` header{suffix} (never pass secrets in argv) |\n"
+                ));
+            }
+        }
+        AuthFlow::BasicAuth { env_var } => {
+            if seen_vars.insert(env_var.clone()) {
+                out.push_str(&format!(
+                    "| `{env_var}` | HTTP Basic credentials (`user:pass`) sent in `Authorization` header{suffix} (never pass secrets in argv) |\n"
+                ));
+            }
+        }
+        AuthFlow::ApiKey {
+            env_var,
+            name,
+            placement,
+        } => {
+            if seen_vars.insert(env_var.clone()) {
+                out.push_str(&format!(
+                    "| `{env_var}` | API key sent via `{name}` ({placement:?}){suffix} (never pass secrets in argv) |\n"
+                ));
+            }
+        }
+        AuthFlow::OAuth2Pkce { token_url, .. } | AuthFlow::OAuth2DeviceCode { token_url, .. } => {
+            let var = format!("{env_prefix}_TOKEN");
+            if seen_vars.insert(var.clone()) {
+                out.push_str(&format!(
+                    "| `{var}` | OAuth2 access token{suffix} (token endpoint: `{token_url}`) |\n"
+                ));
+            }
+        }
+        AuthFlow::BrowserSession { csrf_header, .. } => {
+            let var = format!("{env_prefix}_COOKIE");
+            if seen_vars.insert(var.clone()) {
+                out.push_str(&format!(
+                    "| `{var}` | Session cookie header value{suffix} |\n"
+                ));
+            }
+            if let Some(csrf) = csrf_header {
+                let csrf_var = format!("{env_prefix}_CSRF_TOKEN");
+                if seen_vars.insert(csrf_var.clone()) {
+                    out.push_str(&format!(
+                        "| `{csrf_var}` | CSRF token sent in `{csrf}` header{suffix} |\n"
+                    ));
+                }
+            }
+        }
+        AuthFlow::MutualTls {
+            cert_env_var,
+            key_env_var,
+        } => {
+            if seen_vars.insert(cert_env_var.clone()) {
+                out.push_str(&format!(
+                    "| `{cert_env_var}` | Client certificate path/material{suffix} |\n"
+                ));
+            }
+            if seen_vars.insert(key_env_var.clone()) {
+                out.push_str(&format!(
+                    "| `{key_env_var}` | Client private key path/material{suffix} |\n"
+                ));
+            }
+        }
+        AuthFlow::HmacSigning { algorithm, .. } => {
+            let var = format!("{env_prefix}_API_SECRET");
+            if seen_vars.insert(var.clone()) {
+                out.push_str(&format!(
+                    "| `{var}` | HMAC signing secret (`{algorithm}`){suffix} |\n"
+                ));
+            }
+        }
+    }
 }
 
 fn has_required_secret_flag(ep: &EndpointSpec) -> bool {

@@ -296,6 +296,17 @@ fn render_registry_entry(
     skill_tokens: usize,
     clispec_score: u8,
 ) -> Result<String, ToolError> {
+    let mut alt_kinds: Vec<&'static str> = Vec::new();
+    let primary_kind = auth_kind_str(&target.auth);
+    for alt in &target.auth_alternatives {
+        if !matches!(alt, AuthFlow::None) {
+            let k = auth_kind_str(alt);
+            if k != primary_kind && !alt_kinds.contains(&k) {
+                alt_kinds.push(k);
+            }
+        }
+    }
+
     let entry = json!({
         "schema_version": 1,
         "name": target.cli_name,
@@ -307,7 +318,8 @@ fn render_registry_entry(
         "skill_words": skill_words,
         "skill_tokens": skill_tokens,
         "commands_count": spec.commands.len(),
-        "auth_kind": auth_kind_str(&target.auth),
+        "auth_kind": primary_kind,
+        "auth_alternatives": alt_kinds,
         "target_kind": target_kind_str(target.kind),
         "artifacts": {
             "release_workflow": "dist/release.yml",

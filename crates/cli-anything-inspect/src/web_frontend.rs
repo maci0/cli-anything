@@ -2437,6 +2437,7 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
             base_url,
             extra_origins,
             auth,
+            auth_alternatives: Vec::new(),
             endpoints,
             unknowns,
         },

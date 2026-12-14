@@ -1,16 +1,17 @@
 use crate::safefile::atomic_write_checked;
-use cli_anything_codegen::{GeneratedArtifacts, generate_workspace_artifacts};
+use cli_anything_codegen::{GeneratedArtifacts, enrich_clispec, generate_workspace_artifacts};
 use cli_anything_evidence::{ErrorKind, EvidenceLedger, ToolError, sha256_hex};
 use cli_anything_inspect::desktop::{
-    synthesize_from_asar_bytes, synthesize_from_jvm_archive_bytes, synthesize_from_macos_app_dir,
-    synthesize_from_macos_app_zip_bytes, synthesize_from_tar_gz_bytes,
+    synthesize_from_appimage_bytes, synthesize_from_asar_bytes, synthesize_from_deb_bytes,
+    synthesize_from_dmg_bytes, synthesize_from_jvm_archive_bytes, synthesize_from_macos_app_dir,
+    synthesize_from_macos_app_zip_bytes, synthesize_from_rpm_bytes, synthesize_from_tar_gz_bytes,
 };
 use cli_anything_inspect::{
     SynthesisBundle, WebFrontendOptions, classify_input, detect_native_binary_format,
-    enforce_policy, synthesize_from_apk_bytes, synthesize_from_dbus_xml,
+    enforce_policy, synthesize_from_apk_bytes, synthesize_from_asyncapi, synthesize_from_dbus_xml,
     synthesize_from_graphql_sdl, synthesize_from_har, synthesize_from_ipa_bytes,
     synthesize_from_native_binary_bytes, synthesize_from_openapi, synthesize_from_proto,
-    synthesize_from_sdef_xml, synthesize_from_web_url,
+    synthesize_from_sdef_xml, synthesize_from_web_url, synthesize_from_wsdl,
 };
 use cli_anything_ir::{
     AuthFlow, PolicyMode, TargetKind, TargetSpec, WireBody, WireExchange,
@@ -318,6 +319,106 @@ pub fn synthesize_workspace_with_probe_get(
                 "openapi-3",
             )
         }
+        "asyncapi" => {
+            let raw = fs::read_to_string(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_asyncapi(cli_name, &source_name, &raw, policy)?,
+                "asyncapi",
+            )
+        }
+        "wsdl-soap" => {
+            let raw = fs::read_to_string(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_wsdl(cli_name, &source_name, &raw, policy)?,
+                "wsdl-soap",
+            )
+        }
+        "deb-package" => {
+            if policy != PolicyMode::AuthorizedDeep {
+                return Err(ToolError::new(
+                    ErrorKind::PolicyDenied,
+                    "format 'deb-package' requires --policy authorized-deep",
+                )
+                .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
+            }
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_deb_bytes(cli_name, &source_name, &bytes, policy)?,
+                "deb-package",
+            )
+        }
+        "rpm-package" => {
+            if policy != PolicyMode::AuthorizedDeep {
+                return Err(ToolError::new(
+                    ErrorKind::PolicyDenied,
+                    "format 'rpm-package' requires --policy authorized-deep",
+                )
+                .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
+            }
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_rpm_bytes(cli_name, &source_name, &bytes, policy)?,
+                "rpm-package",
+            )
+        }
+        "appimage-package" => {
+            if policy != PolicyMode::AuthorizedDeep {
+                return Err(ToolError::new(
+                    ErrorKind::PolicyDenied,
+                    "format 'appimage-package' requires --policy authorized-deep",
+                )
+                .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
+            }
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_appimage_bytes(cli_name, &source_name, &bytes, policy)?,
+                "appimage-package",
+            )
+        }
+        "dmg-package" => {
+            if policy != PolicyMode::AuthorizedDeep {
+                return Err(ToolError::new(
+                    ErrorKind::PolicyDenied,
+                    "format 'dmg-package' requires --policy authorized-deep",
+                )
+                .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
+            }
+            let bytes = fs::read(input_path).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::NotFound,
+                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
+                )
+            })?;
+            (
+                synthesize_from_dmg_bytes(cli_name, &source_name, &bytes, policy)?,
+                "dmg-package",
+            )
+        }
         "local-path" => {
             let bytes = fs::read(input_path).map_err(|e| {
                 ToolError::new(
@@ -341,20 +442,20 @@ pub fn synthesize_workspace_with_probe_get(
                 return Err(ToolError::new(
                     ErrorKind::Usage,
                     format!(
-                        "format '{format}' is not yet supported for workspace synthesis; supply a https:// URL, .har, OpenAPI .json, .graphql/.gql, .apk, .ipa, .asar, .sdef, D-Bus .xml, macOS .app.zip, or native ELF/PE/Mach-O binary"
+                        "format '{format}' is not yet supported for workspace synthesis; supply a https:// URL, .har, OpenAPI/AsyncAPI .json/.yaml, WSDL .wsdl/.xml, .graphql/.gql, .apk, .ipa, .asar, .sdef, D-Bus .xml, macOS .app.zip/.dmg, .deb/.rpm/.AppImage, or native ELF/PE/Mach-O binary"
                     ),
                 )
-                .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a live https:// URL, HAR 1.2, OpenAPI 3.x JSON, GraphQL SDL, Android .apk, iOS .ipa, Electron .asar, macOS .sdef/.app.zip, D-Bus .xml, or native ELF/PE/Mach-O binary input"));
+                .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a live https:// URL, HAR 1.2, OpenAPI/AsyncAPI, WSDL/SOAP, GraphQL SDL, .apk, .ipa, .asar, .sdef/.app.zip/.dmg, .deb/.rpm/.AppImage, D-Bus .xml, or native ELF/PE/Mach-O binary input"));
             }
         }
         _ => {
             return Err(ToolError::new(
                 ErrorKind::Usage,
                 format!(
-                    "format '{format}' is not yet supported for workspace synthesis; supply a https:// URL, .har, OpenAPI .json, .graphql/.gql, .apk, .ipa, .asar, .sdef, D-Bus .xml, macOS .app.zip, or native ELF/PE/Mach-O binary"
+                    "format '{format}' is not yet supported for workspace synthesis; supply a https:// URL, .har, OpenAPI/AsyncAPI .json/.yaml, WSDL .wsdl/.xml, .graphql/.gql, .apk, .ipa, .asar, .sdef, D-Bus .xml, macOS .app.zip/.dmg, .deb/.rpm/.AppImage, or native ELF/PE/Mach-O binary"
                 ),
             )
-            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a live https:// URL, HAR 1.2, OpenAPI 3.x JSON, GraphQL SDL, Android .apk, iOS .ipa, Electron .asar, macOS .sdef/.app.zip, D-Bus .xml, or native ELF/PE/Mach-O binary input"));
+            .with_hint("Use 'cli-anything inspect' for static JS bundles or pass a live https:// URL, HAR 1.2, OpenAPI/AsyncAPI, WSDL/SOAP, GraphQL SDL, .apk, .ipa, .asar, .sdef/.app.zip/.dmg, .deb/.rpm/.AppImage, D-Bus .xml, or native ELF/PE/Mach-O binary input"));
         }
     };
 
@@ -914,7 +1015,7 @@ fn persist_workspace_bundle(
         })?
     );
 
-    let clispec = compile_target_to_clispec(&bundle.target);
+    let clispec = enrich_clispec(&bundle.target, &compile_target_to_clispec(&bundle.target));
     let conformance = validate_clispec(&clispec);
     let clispec_json = format!(
         "{}\n",
@@ -1047,31 +1148,48 @@ fn build_obligations_file(bundle: &SynthesisBundle) -> ObligationsFile {
         }
     }
 
-    if !matches!(bundle.target.auth, AuthFlow::None) && seen_ids.insert("auth_flow".to_string()) {
-        let auth_desc = match &bundle.target.auth {
-            AuthFlow::None => "none".to_string(),
-            AuthFlow::ApiKey { name, env_var, .. } => {
-                format!("API key header/query '{name}' sourced from ${env_var}")
+    if (!matches!(bundle.target.auth, AuthFlow::None) || !bundle.target.auth_alternatives.is_empty())
+        && seen_ids.insert("auth_flow".to_string())
+    {
+        let describe_auth = |flow: &AuthFlow| -> String {
+            match flow {
+                AuthFlow::None => "none".to_string(),
+                AuthFlow::ApiKey { name, env_var, .. } => {
+                    format!("API key header/query '{name}' sourced from ${env_var}")
+                }
+                AuthFlow::BearerToken { env_var, .. } => {
+                    format!("Bearer token sourced from ${env_var}")
+                }
+                AuthFlow::BasicAuth { env_var } => {
+                    format!("HTTP Basic Auth credentials sourced from ${env_var}")
+                }
+                AuthFlow::OAuth2Pkce { token_url, .. } => {
+                    format!("OAuth2 PKCE flow ({token_url})")
+                }
+                AuthFlow::OAuth2DeviceCode { token_url, .. } => {
+                    format!("OAuth2 Device Code flow ({token_url})")
+                }
+                AuthFlow::BrowserSession { .. } => {
+                    "Browser session cookies (local keyring)".to_string()
+                }
+                AuthFlow::MutualTls {
+                    cert_env_var,
+                    key_env_var,
+                } => format!("mTLS (${cert_env_var}, ${key_env_var})"),
+                AuthFlow::HmacSigning { algorithm, .. } => format!("HMAC signing ({algorithm})"),
             }
-            AuthFlow::BearerToken { env_var, .. } => {
-                format!("Bearer token sourced from ${env_var}")
-            }
-            AuthFlow::BasicAuth { env_var } => {
-                format!("HTTP Basic Auth credentials sourced from ${env_var}")
-            }
-            AuthFlow::OAuth2Pkce { token_url, .. } => {
-                format!("OAuth2 PKCE flow ({token_url})")
-            }
-            AuthFlow::OAuth2DeviceCode { token_url, .. } => {
-                format!("OAuth2 Device Code flow ({token_url})")
-            }
-            AuthFlow::BrowserSession { .. } => "Browser session cookies (local keyring)".to_string(),
-            AuthFlow::MutualTls {
-                cert_env_var,
-                key_env_var,
-            } => format!("mTLS (${cert_env_var}, ${key_env_var})"),
-            AuthFlow::HmacSigning { algorithm, .. } => format!("HMAC signing ({algorithm})"),
         };
+        let mut auth_desc = describe_auth(&bundle.target.auth);
+        let alt_descs: Vec<String> = bundle
+            .target
+            .auth_alternatives
+            .iter()
+            .filter(|a| !matches!(a, AuthFlow::None))
+            .map(describe_auth)
+            .collect();
+        if !alt_descs.is_empty() {
+            auth_desc.push_str(&format!("; alternatives: {}", alt_descs.join(", ")));
+        }
         items.push(ObligationItem {
             id: "auth_flow".to_string(),
             kind: "auth_contract".to_string(),
@@ -1240,6 +1358,71 @@ mod tests {
         let ir_text =
             fs::read_to_string(ws_dir.join("specs/target-ir.json")).expect("read target-ir");
         assert!(!ir_text.contains(&example_key));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn synthesize_and_generate_produce_byte_identical_clispec() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cli_anything_clispec_drift_regression_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create tmp dir");
+
+        let spec_path = tmp.join("petstore.json");
+        let ws_dir = tmp.join("ws");
+        let openapi_spec = r#"{
+            "openapi": "3.0.3",
+            "info": {
+                "title": "Petstore Drift Check API",
+                "version": "1.2.3"
+            },
+            "servers": [{ "url": "https://api.petstore.example" }],
+            "components": {
+                "securitySchemes": {
+                    "bearerAuth": {
+                        "type": "http",
+                        "scheme": "bearer"
+                    }
+                }
+            },
+            "paths": {
+                "/v1/pets": {
+                    "get": {
+                        "operationId": "listPets",
+                        "summary": "List pets",
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                }
+            }
+        }"#;
+        fs::write(&spec_path, openapi_spec).expect("write openapi spec");
+
+        let synth = synthesize_workspace(&spec_path, "petstore-drift", &ws_dir, PolicyMode::CleanRoom)
+            .expect("synthesize_workspace failed");
+        assert_eq!(synth.clispec_score, 100);
+
+        let clispec_path = ws_dir.join("specs/clispec.v0.3.json");
+        let bytes_after_synth = fs::read(&clispec_path).expect("read clispec after synthesize");
+        let sha_after_synth = sha256_hex(&bytes_after_synth);
+
+        let _gen = generate_for_workspace(&ws_dir).expect("generate_for_workspace failed");
+        let bytes_after_gen = fs::read(&clispec_path).expect("read clispec after generate");
+        let sha_after_gen = sha256_hex(&bytes_after_gen);
+
+        assert_eq!(
+            sha_after_synth, sha_after_gen,
+            "specs/clispec.v0.3.json drifted between synthesize and generate"
+        );
+        assert_eq!(bytes_after_synth, bytes_after_gen);
+
+        // Verify enriched entries (--max-bytes, mcp-serve, auth login) are already present after synthesize.
+        let text = String::from_utf8_lossy(&bytes_after_synth);
+        assert!(text.contains("--max-bytes"));
+        assert!(text.contains("mcp-serve"));
+        assert!(text.contains("auth login"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

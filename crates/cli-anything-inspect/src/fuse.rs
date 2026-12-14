@@ -96,6 +96,17 @@ pub fn fuse_specs(spec_based: &TargetSpec, wire_based: &TargetSpec) -> FusionRes
         }
     }
 
+    let mut auth_alternatives = Vec::new();
+    for alt in wire_based
+        .auth_alternatives
+        .iter()
+        .chain(spec_based.auth_alternatives.iter())
+    {
+        if alt != &auth && !matches!(alt, AuthFlow::None) && !auth_alternatives.contains(alt) {
+            auth_alternatives.push(alt.clone());
+        }
+    }
+
     let merged = TargetSpec {
         schema_version: wire_based.schema_version.max(spec_based.schema_version),
         cli_name: if wire_based.cli_name.is_empty() {
@@ -114,6 +125,7 @@ pub fn fuse_specs(spec_based: &TargetSpec, wire_based: &TargetSpec) -> FusionRes
         base_url,
         extra_origins: extra_origins_set.into_iter().collect(),
         auth,
+        auth_alternatives,
         endpoints: merged_endpoints,
         unknowns,
     };
