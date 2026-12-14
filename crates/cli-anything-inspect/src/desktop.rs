@@ -2658,8 +2658,11 @@ pub fn detect_native_binary_format(bytes: &[u8]) -> Option<&'static str> {
 const PYINSTALLER_MAGIC: &[u8; 8] = b"MEI\x0c\x0b\x0a\x0b\x0e";
 
 /// Auxiliary/dev localhost ports deprioritized when selecting a primary `base_url` if a better
-/// candidate exists: Vite dev (`:1420`), OTLP (`:4317`), Nomad (`:4646`), Ollama (`:11434`).
-const DEPRIORITIZED_LOCALHOST_PORTS: &[u16] = &[1420, 4317, 4646, 11434];
+/// candidate exists: Vite dev (`:1420`), HTTP proxy (`:3128`), OTLP (`:4317`), Nomad (`:4646`), Ollama (`:11434`).
+const DEPRIORITIZED_LOCALHOST_PORTS: &[u16] = &[1420, 3128, 4317, 4646, 11434];
+
+/// Third-party SDK/doc hosts deprioritized in `select_native_base_url` when another origin exists.
+const DEPRIORITIZED_NATIVE_HOSTS: &[&str] = &["s3.amazonaws.com", "agentskills.io"];
 
 /// Inspects a native ELF, PE, or Mach-O binary under `AuthorizedDeep` policy.
 ///
@@ -3497,7 +3500,16 @@ fn select_native_base_url(cli_name: &str, source_name: &str, origins: &[String])
         }
     }
 
-    // 3. Prefer any clean non-loopback origin over deprioritized auxiliary localhost ports.
+    // 3. Prefer any clean non-loopback origin (excluding third-party SDK/doc hosts) over
+    // deprioritized hosts and auxiliary localhost ports.
+    if let Some(first_public) = non_loopback.iter().find(|o| {
+        url::Url::parse(o)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_none_or(|h| !DEPRIORITIZED_NATIVE_HOSTS.iter().any(|d| h == *d || h.ends_with(&format!(".{d}"))))
+    }) {
+        return (*first_public).to_string();
+    }
     if let Some(first_public) = non_loopback.first() {
         return (*first_public).to_string();
     }

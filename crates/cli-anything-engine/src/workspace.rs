@@ -1093,7 +1093,8 @@ fn persist_workspace_bundle(
         }
     }
 
-    // Persist all files atomically.
+    // Acquire exclusive workspace lock before persisting all files atomically.
+    let _ws_lock = crate::safefile::acquire_workspace_lock(out_dir)?;
     write_atomic(&out_dir.join("cli-anything.toml"), ws_config_toml.as_bytes())?;
     write_atomic(
         &out_dir.join("evidence/ledger.jsonl"),
@@ -1244,6 +1245,7 @@ fn build_obligations_file(bundle: &SynthesisBundle) -> ObligationsFile {
 
 /// Loads `specs/target-ir.json` from a synthesized workspace and invokes deterministic codegen.
 pub fn generate_for_workspace(ws_dir: &Path) -> Result<GeneratedArtifacts, ToolError> {
+    let _ws_lock = crate::safefile::acquire_workspace_lock(ws_dir)?;
     let ir_path = ws_dir.join("specs/target-ir.json");
     let raw_bytes = crate::safefile::read_regular_bounded(&ir_path, 32 * 1024 * 1024).map_err(|e| {
         let kind = if e.kind() == std::io::ErrorKind::NotFound {
