@@ -106,7 +106,11 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Desktop, "appimage-package")
     } else if lower.ends_with(".dmg") {
         (TargetKind::Desktop, "dmg-package")
-    } else if lower.ends_with(".zip") {
+    } else if lower.ends_with(".zip")
+        || lower.ends_with(".vsix")
+        || lower.ends_with(".whl")
+        || lower.ends_with(".nupkg")
+    {
         (TargetKind::Desktop, "macos-app-zip")
     } else if lower.ends_with(".tar.gz")
         || lower.ends_with(".tgz")

@@ -10,11 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Pure-Rust decompression for Zstd (`ruzstd`), streaming BCJ-capable XZ (`lzma-rust2`), and Bzip2 (`bzip2-rs`) across `.deb` (`data.tar.zst`/`.xz`/`.bz2`), `.rpm`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.tar.bz2`/`.tbz2`, standalone `.bz2`/`.xz`/`.zst` binaries, and embedded SquashFS/DMG/Tauri compressed streams.
 - RPM v4.12+ stripped CPIO (`07070X`) support via main-header file table resolution (`RPMTAG_BASENAMES`, `RPMTAG_DIRNAMES`, `RPMTAG_DIRINDEXES`, `RPMTAG_FILESIZES`/`RPMTAG_LONGFILESIZES`, `RPMTAG_FILEMODES`).
-- Bounded web-asset JS/MJS/CJS bundle scanning inside compressed tarballs (e.g. `web-assets.tar.gz`) and bounded nested `.jar` scanning for Spring Boot, WAR, and Eclipse OSGi `.zip` archives.
-- ATProto `/xrpc/` endpoint extraction in `web_frontend.rs` and `fuzz_compressed_zstd_xz_bz2_streams` coverage in `fuzz_corpus.rs`.
+- Bounded web-asset JS/MJS/CJS bundle scanning inside compressed tarballs (e.g. `web-assets.tar.gz`), script-bundle zip scanning for `.vsix` (VS Code extensions), `.whl` (Python wheels), and `.nupkg` (NuGet/Squirrel) packages, and bounded nested `.jar` scanning for Spring Boot, WAR, and Eclipse OSGi `.zip` archives.
+- HTML5 `<base href="...">` script/modulepreload URL resolution (Angular/PeerTube/subpath SPAs), ATProto `/xrpc/` endpoint extraction in `web_frontend.rs`, and `fuzz_compressed_zstd_xz_bz2_streams` coverage in `fuzz_corpus.rs`.
 
 ### Fixed
-- Fixed `SKL006`/`SKL013` self-named command detection in `skill.rs`, `LINT002` wide-record `--fields` emission in `export.rs`, DMG `com.apple.*` Swift plist filtering, and third-party/license/root-CA (`aia*`/`crl.`/`ocsp.`, `creativecommons.org`, `amazonaws.com`, `artlibre.org`, `idpf.org`) host deprioritization in `select_native_base_url`.
+- Fixed `SKL006`/`SKL013` self-named command detection in `skill.rs`, `LINT002` wide-record `--fields` emission in `export.rs`, DMG embedded framework plist filtering (`com.apple.*`, `org.python.*`, `org.sparkle-project.*`, etc.), and third-party/license/root-CA (`aia*`/`crl.`/`ocsp.`, `creativecommons.org`, `amazonaws.com`, `artlibre.org`, `idpf.org`) host deprioritization in `select_native_base_url`.
 
 ## [0.2.0] - 2026-12-14
 

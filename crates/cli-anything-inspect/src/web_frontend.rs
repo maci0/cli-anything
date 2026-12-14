@@ -492,6 +492,7 @@ pub fn extract_script_urls(entry_url: &str, html: &str) -> Vec<String> {
 /// Extracts all canonicalized script/modulepreload candidate URLs from HTML without deduplicating,
 /// allowing callers to count duplicate references prior to fetching.
 fn extract_script_urls_raw(entry_url: &str, html: &str) -> Vec<String> {
+    static BASE_TAG_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static SCRIPT_TAG_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static SRC_ATTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static LINK_TAG_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -499,9 +500,26 @@ fn extract_script_urls_raw(entry_url: &str, html: &str) -> Vec<String> {
     static AS_ATTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static HREF_ATTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let Ok(base) = url::Url::parse(entry_url) else {
+    let Ok(entry_parsed) = url::Url::parse(entry_url) else {
         return Vec::new();
     };
+    let href_re_opt = HREF_ATTR_RE
+        .get_or_init(|| {
+            Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#).ok()
+        })
+        .as_ref();
+    // Honor HTML5 `<base href="...">` (critical for Angular / PeerTube / subpath-hosted SPAs
+    // that emit relative `<script src="main-*.js">` resolved against `<base href="/client/en-US/">`).
+    let base = BASE_TAG_RE
+        .get_or_init(|| Regex::new(r#"(?is)<base\b([^>]*)>"#).ok())
+        .as_ref()
+        .and_then(|re| re.captures(html))
+        .and_then(|cap| cap.get(1))
+        .and_then(|attrs| href_re_opt.and_then(|hre| hre.captures(attrs.as_str())))
+        .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+        .and_then(|raw_base| entry_parsed.join(raw_base.as_str().trim()).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .unwrap_or(entry_parsed);
     let mut urls = Vec::new();
 
     // 1. <script ... src="...">
@@ -2936,6 +2954,27 @@ mod tests {
                 "https://app.acme.test/_app/immutable/entry/start.js".to_string(),
                 "https://app.acme.test/assets/main.js".to_string(),
                 "https://app.acme.test/static/app.bundle.js".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_script_urls_honors_html_base_href() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+  <base href="/client/en-US/">
+  <script src="polyfills-3LBCLK2H.js" type="module"></script>
+  <script src="main-252PFTB3.js" type="module"></script>
+</head>
+</html>"#;
+
+        let urls = extract_script_urls("https://framatube.org/", html);
+        assert_eq!(
+            urls,
+            vec![
+                "https://framatube.org/client/en-US/main-252PFTB3.js".to_string(),
+                "https://framatube.org/client/en-US/polyfills-3LBCLK2H.js".to_string(),
             ]
         );
     }

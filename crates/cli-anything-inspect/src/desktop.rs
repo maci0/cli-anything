@@ -1829,15 +1829,97 @@ fn scan_generic_zip_directory(
         }
     }
 
+    // 4. Fallback for script/web-bundle zip packages (`.vsix` VS Code extensions, `.whl` Python
+    // wheels, `.nupkg` NuGet/Squirrel packages, or web-asset `.zip` bundles) when no native
+    // binary, ASAR, or JAR endpoints were discovered.
+    if !scanned_any_payload || (endpoints.is_empty() && asar_report.is_none()) {
+        let mut script_metas: Vec<&ZipEntryMeta> = dir
+            .iter()
+            .filter(|m| {
+                let lower = normalize_zip_entry_name(&m.name).to_ascii_lowercase();
+                !is_ignored_macos_zip_path(&lower)
+                    && !lower.contains("node_modules/")
+                    && !lower.contains(".test.")
+                    && !lower.contains(".spec.")
+                    && (lower.ends_with(".js")
+                        || lower.ends_with(".mjs")
+                        || lower.ends_with(".cjs")
+                        || lower.ends_with(".py"))
+                    && (64..=4 * 1024 * 1024).contains(&m.uncomp_size)
+            })
+            .collect();
+        script_metas.sort_by_key(|m| (Reverse(m.uncomp_size), m.name.as_str()));
+
+        let mut script_routes = BTreeSet::new();
+        let mut script_ipc = BTreeSet::new();
+        let mut script_auth_hints = BTreeSet::new();
+        let mut script_bytes = 0usize;
+        let mut first_script: Option<String> = None;
+
+        for sm in script_metas.into_iter().take(24) {
+            if script_bytes >= 12 * 1024 * 1024 {
+                break;
+            }
+            let Some(payload) = extract_zip_entry(bytes, sm, 4 * 1024 * 1024) else {
+                continue;
+            };
+            script_bytes = script_bytes.saturating_add(payload.len());
+            let norm = normalize_zip_entry_name(&sm.name);
+            if first_script.is_none() {
+                first_script = Some(norm.clone());
+            }
+            let text = String::from_utf8_lossy(&payload);
+            if norm.to_ascii_lowercase().ends_with(".py") {
+                scan_native_binary_ascii_run(&text, &mut origins, &mut endpoints);
+            } else {
+                scan_electron_js(&text, &mut script_ipc, &mut script_routes);
+            }
+            scan_native_auth_hints(&text, &mut script_auth_hints);
+        }
+
+        if !script_routes.is_empty() {
+            let route_vec: Vec<String> = script_routes.iter().cloned().collect();
+            origins.extend(extract_clean_desktop_origins(&route_vec));
+            for route in &route_vec {
+                if let Some(norm) = normalize_desktop_api_route(route) {
+                    endpoints.insert(norm);
+                }
+            }
+        }
+        if !endpoints.is_empty() {
+            scanned_any_payload = true;
+            if detected_format.is_none() {
+                detected_format = Some("script-zip".to_string());
+                detected_executable = first_script;
+            }
+            if auth_detected == AuthFlow::None {
+                let origins_tmp: Vec<String> = origins.iter().take(32).cloned().collect();
+                let eps_tmp: Vec<String> = endpoints
+                    .iter()
+                    .take(MAX_NATIVE_BINARY_ENDPOINTS)
+                    .cloned()
+                    .collect();
+                let base_tmp = select_native_base_url(source_name, source_name, &origins_tmp);
+                auth_detected = infer_native_auth_flow(
+                    source_name,
+                    &base_tmp,
+                    &script_auth_hints,
+                    &eps_tmp,
+                    &origins_tmp,
+                );
+            }
+        }
+    }
+
     if !scanned_any_payload {
         return Err(ToolError::new(
             ErrorKind::Usage,
             format!(
-                "'{source_name}' does not contain a recognized macOS .app bundle, Electron app.asar, JVM .jar, or ELF/PE/Mach-O executable"
+                "'{source_name}' does not contain a recognized macOS .app bundle, Electron app.asar, JVM .jar, script bundle, or ELF/PE/Mach-O executable"
             ),
         )
         .with_hint(
-            "Provide a macOS .app.zip, Electron app.asar, JVM .jar/.war, or archive containing an ELF/PE/Mach-O executable",
+            "Provide a macOS .app.zip, Electron app.asar, JVM .jar/.war, .vsix/.whl/.nupkg, or archive containing an ELF/PE/Mach-O executable",
         ));
     }
 
@@ -7820,7 +7902,15 @@ fn is_dmg_image(bytes: &[u8]) -> bool {
 /// `com.example.App.XPCService`) rather than the main application bundle.
 fn is_dmg_sub_bundle_id(bundle_id: &str) -> bool {
     let low_full = bundle_id.to_ascii_lowercase();
-    if low_full.starts_with("com.apple.") {
+    if low_full.starts_with("com.apple.")
+        || low_full.starts_with("org.python.")
+        || low_full.starts_with("org.sparkle-project.")
+        || low_full.starts_with("org.chromium.")
+        || low_full.starts_with("com.github.electron.")
+        || low_full.starts_with("com.electron.")
+        || low_full.starts_with("io.sentry.")
+        || low_full.starts_with("org.qt-project.")
+    {
         return true;
     }
     bundle_id.split('.').any(|seg| {
