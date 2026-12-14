@@ -504,3 +504,20 @@ fn fuzz_web_js_ast_and_html() {
         let _ = extract_script_urls("https://app.example.com/", &html_mut);
     });
 }
+
+#[test]
+fn fuzz_compressed_zstd_xz_bz2_streams() {
+    const SEED_ZSTD: &[u8] = b"\x28\xb5\x2f\xfd\x20\x04\x21\x00\x00hello";
+    const SEED_XZ: &[u8] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x00\x00\x00\x00\x1c\xdf\x44\x21\x1f\xb6\xf3\x7d\x01\x00\x00\x00\x00\x04\x59\x5a";
+    const SEED_BZ2: &[u8] = b"BZh91AY&SY\x00\x00\x00\x01\x00\x00\x00\x00";
+    run_bounded("zstd_xz_bz2", 0xC11A_000B, |i, rng| {
+        let seed = match i % 3 {
+            0 => SEED_ZSTD,
+            1 => SEED_XZ,
+            _ => SEED_BZ2,
+        };
+        let mut_bytes = mutate_bytes(seed, i, rng);
+        let _ = cli_anything_inspect::desktop::maybe_decompress_single_stream("fuzz.stream", &mut_bytes);
+        let _ = inspect_tar_gz_bytes("fuzz.tar.zst", &mut_bytes, PolicyMode::AuthorizedDeep);
+    });
+}

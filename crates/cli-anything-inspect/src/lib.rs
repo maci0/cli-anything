@@ -108,7 +108,15 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Desktop, "dmg-package")
     } else if lower.ends_with(".zip") {
         (TargetKind::Desktop, "macos-app-zip")
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+    } else if lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tzst")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+    {
         (TargetKind::Desktop, "tar-gz-archive")
     } else if lower.ends_with(".jar") || lower.ends_with(".war") {
         (TargetKind::Desktop, "jvm-archive")

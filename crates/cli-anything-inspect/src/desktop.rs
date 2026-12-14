@@ -1884,15 +1884,23 @@ fn scan_tar_gz_archive(
     bytes: &[u8],
     policy: PolicyMode,
 ) -> Result<TarScanResult, ToolError> {
-    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
-        return Err(ToolError::new(
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        let mut gz = GzDecoder::new(bytes);
+        scan_tar_reader(source_name, &mut gz, policy)
+    } else if bytes.len() >= 4 && bytes[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        scan_tar_zst_archive(source_name, bytes, policy)
+    } else if bytes.len() >= 6 && bytes[0..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
+        scan_tar_xz_archive(source_name, bytes, policy)
+    } else if bytes.len() >= 3 && &bytes[0..3] == b"BZh" {
+        scan_tar_bz2_archive(source_name, bytes, policy)
+    } else {
+        Err(ToolError::new(
             ErrorKind::Usage,
-            format!("'{source_name}' is not a valid gzip-compressed .tar.gz/.tgz archive"),
-        ));
+            format!(
+                "'{source_name}' is not a valid compressed tar archive (expected .tar.gz/.tgz, .tar.xz/.txz, .tar.zst/.tzst, or .tar.bz2/.tbz2)"
+            ),
+        ))
     }
-
-    let mut gz = GzDecoder::new(bytes);
-    scan_tar_reader(source_name, &mut gz, policy)
 }
 
 fn scan_tar_reader<R: Read>(
@@ -6526,7 +6534,9 @@ where
 
         let is_gzip = slice.get(idx..idx + 3) == Some(&[0x1f, 0x8b, 0x08]);
         let is_zlib = slice[idx] == 0x78 && matches!(slice[idx + 1], 0x9c | 0xda);
-        if !is_gzip && !is_zlib {
+        let is_zstd = slice.get(idx..idx + 4) == Some(&[0x28, 0xb5, 0x2f, 0xfd]);
+        let is_xz = slice.get(idx..idx + 6) == Some(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
+        if !is_gzip && !is_zlib && !is_zstd && !is_xz {
             idx += 1;
             continue;
         }
@@ -6541,6 +6551,28 @@ where
             let mut dec = flate2::bufread::GzDecoder::new(&mut slice_ref);
             let res = dec.by_ref().take(limit).read_to_end(&mut out);
             (res.is_ok(), start_len.saturating_sub(slice_ref.len()))
+        } else if is_zstd {
+            match ruzstd::decoding::StreamingDecoder::new(&mut slice_ref) {
+                Ok(dec) => {
+                    let res = dec.take(limit).read_to_end(&mut out);
+                    (res.is_ok(), start_len.saturating_sub(slice_ref.len()))
+                }
+                Err(_) => (false, 0),
+            }
+        } else if is_xz {
+            let mut reader = std::io::Cursor::new(slice_ref);
+            let mut writer = BoundedVecWriter {
+                buf: Vec::new(),
+                max_bytes: cap,
+            };
+            match lzma_rs::xz_decompress(&mut reader, &mut writer) {
+                Ok(()) => {
+                    out = writer.buf;
+                    let used = usize::try_from(reader.position()).unwrap_or(0);
+                    (true, used)
+                }
+                Err(_) => (false, 0),
+            }
         } else {
             let mut dec = flate2::bufread::ZlibDecoder::new(&mut slice_ref);
             let res = dec.by_ref().take(limit).read_to_end(&mut out);
