@@ -2661,8 +2661,13 @@ const PYINSTALLER_MAGIC: &[u8; 8] = b"MEI\x0c\x0b\x0a\x0b\x0e";
 /// candidate exists: Vite dev (`:1420`), HTTP proxy (`:3128`), OTLP (`:4317`), Nomad (`:4646`), Ollama (`:11434`).
 const DEPRIORITIZED_LOCALHOST_PORTS: &[u16] = &[1420, 3128, 4317, 4646, 11434];
 
-/// Third-party SDK/doc hosts deprioritized in `select_native_base_url` when another origin exists.
-const DEPRIORITIZED_NATIVE_HOSTS: &[&str] = &["s3.amazonaws.com", "agentskills.io"];
+/// Third-party SDK/doc/license hosts deprioritized in `select_native_base_url` when another origin exists.
+const DEPRIORITIZED_NATIVE_HOSTS: &[&str] = &[
+    "amazonaws.com",
+    "agentskills.io",
+    "artlibre.org",
+    "idpf.org",
+];
 
 /// Inspects a native ELF, PE, or Mach-O binary under `AuthorizedDeep` policy.
 ///
@@ -7290,6 +7295,10 @@ fn is_dmg_image(bytes: &[u8]) -> bool {
 /// (e.g. `com.example.App.Helper`, `com.example.App.Helper.Renderer`, `com.example.App.Agent`,
 /// `com.example.App.XPCService`) rather than the main application bundle.
 fn is_dmg_sub_bundle_id(bundle_id: &str) -> bool {
+    let low_full = bundle_id.to_ascii_lowercase();
+    if low_full.starts_with("com.apple.") {
+        return true;
+    }
     bundle_id.split('.').any(|seg| {
         let low = seg.to_ascii_lowercase();
         low == "helper"

@@ -1571,6 +1571,7 @@ fn extract_minified_bundle_endpoints(
     static WS_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static NEW_WS_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static NEW_SSE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static ATPROTO_NSID_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     let mut out = Vec::new();
 
@@ -1598,11 +1599,11 @@ fn extract_minified_bundle_endpoints(
         }
     }
 
-    // 2. Quoted relative API paths: "/api/...", "/v1/...", "/graphql", "/trpc/...", "/_next/data/..."
+    // 2. Quoted relative API paths: "/api/...", "/v1/...", "/graphql", "/trpc/...", "/xrpc/...", "/_next/data/..."
     if let Some(re) = QUOTED_API_RE
         .get_or_init(|| {
             Regex::new(
-                r#"["'](/(?:api|v[0-9]+|graphql|trpc|_next/data)(?:/[A-Za-z0-9_.,:{}-]+)*)["']"#,
+                r#"["'](/(?:api|v[0-9]+|graphql|trpc|xrpc|_next/data)(?:/[A-Za-z0-9_.,:{}-]+)*)["']"#,
             )
             .ok()
         })
@@ -1620,6 +1621,42 @@ fn extract_minified_bundle_endpoints(
                         "string_literal",
                     );
                 }
+            }
+        }
+    }
+
+    // 2b. ATProto / Bluesky XRPC NSIDs (`app.bsky.*`, `com.atproto.*`, `chat.bsky.*`) -> `/xrpc/<nsid>`
+    if let Some(re) = ATPROTO_NSID_RE
+        .get_or_init(|| {
+            Regex::new(r#"["']((?:app\.bsky|com\.atproto|chat\.bsky)\.[a-z][a-z0-9]*\.[a-zA-Z][a-zA-Z0-9]*)["']"#)
+                .ok()
+        })
+        .as_ref()
+    {
+        for cap in re.captures_iter(source) {
+            if let Some(m) = cap.get(1) {
+                let nsid = m.as_str();
+                let leaf = nsid.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                let method = if leaf.starts_with("create")
+                    || leaf.starts_with("delete")
+                    || leaf.starts_with("update")
+                    || leaf.starts_with("put")
+                    || leaf.starts_with("send")
+                    || leaf.starts_with("mute")
+                    || leaf.starts_with("unmute")
+                    || leaf.starts_with("upload")
+                    || leaf.starts_with("refresh")
+                    || leaf.starts_with("revoke")
+                {
+                    "POST"
+                } else {
+                    "GET"
+                };
+                out.push(JsEndpointCandidate {
+                    method: method.to_string(),
+                    path: format!("/xrpc/{nsid}"),
+                    call_site: "atproto-xrpc".to_string(),
+                });
             }
         }
     }

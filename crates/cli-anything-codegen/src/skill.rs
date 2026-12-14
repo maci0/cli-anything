@@ -218,7 +218,8 @@ pub fn lint_skill(
         let valid_cmds: BTreeSet<&str> = spec.commands.iter().map(|c| c.name.as_str()).collect();
 
         for cmd_ref in extract_table_commands(body, &spec.name) {
-            if !valid_cmds.contains(cmd_ref.as_str()) {
+            let prefixed = format!("{} {cmd_ref}", spec.name);
+            if !valid_cmds.contains(cmd_ref.as_str()) && !valid_cmds.contains(prefixed.as_str()) {
                 findings.push(SkillLintFinding {
                     code: "SKL006".to_string(),
                     severity: Severity::Error,
@@ -1719,7 +1720,9 @@ fn check_backtick_command_references(
             let mut matched = false;
             for len in (1..=max_prefix).rev() {
                 let cand = cmd_tokens[..len].join(" ");
+                let prefixed = format!("{} {cand}", spec.name);
                 if valid_cmds.contains(cand.as_str())
+                    || valid_cmds.contains(prefixed.as_str())
                     || matches!(cand.as_str(), "version" | "help")
                 {
                     matched = true;

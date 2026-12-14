@@ -185,6 +185,15 @@ pub fn compile_target_to_clispec(target: &TargetSpec) -> CliSpecDocument {
                 "Comma-separated output fields to project",
             );
             fields_arg = Some("--fields".to_string());
+        } else if ep.output_fields.len() > 10 {
+            ensure_arg(
+                &mut args,
+                "--fields",
+                "string[]",
+                None,
+                "Comma-separated output fields to project",
+            );
+            fields_arg = Some("--fields".to_string());
         }
 
         if ep.effects != Effects::ReadOnly {
