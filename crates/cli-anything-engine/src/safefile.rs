@@ -167,6 +167,17 @@ pub fn read_regular_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>
     Ok(buf)
 }
 
+/// Safely reads a regular UTF-8 text file via [`read_regular_bounded`].
+pub fn read_regular_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let bytes = read_regular_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file '{}' is not valid UTF-8: {e}", path.display()),
+        )
+    })
+}
+
 /// Opens a user-supplied input file safely without hanging on FIFOs or reading directories/devices.
 ///
 /// Unlike [`open_read_regular`] (which also sets `O_NOFOLLOW` for workspace-internal files), this

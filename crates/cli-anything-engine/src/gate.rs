@@ -77,9 +77,11 @@ pub fn run_workspace_gate(ws_dir: &Path) -> Result<GateReport, ToolError> {
     Ok(report)
 }
 
+const MAX_GATE_FILE_BYTES: usize = 32 * 1024 * 1024;
+
 fn load_target_spec(ws_dir: &Path) -> Result<TargetSpec, String> {
     let path = ws_dir.join("specs/target-ir.json");
-    let raw = fs::read_to_string(&path)
+    let raw = crate::safefile::read_regular_string_bounded(&path, MAX_GATE_FILE_BYTES)
         .map_err(|e| format!("missing specs/target-ir.json: {e}"))?;
     serde_json::from_str(&raw)
         .map_err(|e| format!("invalid specs/target-ir.json: {e}"))
@@ -87,7 +89,7 @@ fn load_target_spec(ws_dir: &Path) -> Result<TargetSpec, String> {
 
 fn load_clispec(ws_dir: &Path) -> Result<CliSpecDocument, String> {
     let path = ws_dir.join("specs/clispec.v0.3.json");
-    let raw = fs::read_to_string(&path)
+    let raw = crate::safefile::read_regular_string_bounded(&path, MAX_GATE_FILE_BYTES)
         .map_err(|e| format!("missing specs/clispec.v0.3.json: {e}"))?;
     serde_json::from_str(&raw)
         .map_err(|e| format!("invalid specs/clispec.v0.3.json: {e}"))
@@ -103,7 +105,7 @@ fn gate_wire_fidelity(
     // 1. Verify cassettes/cases.json SHA-256 lockfile integrity.
     let cassettes_dir = ws_dir.join("cassettes");
     let cases_path = cassettes_dir.join("cases.json");
-    match fs::read_to_string(&cases_path) {
+    match crate::safefile::read_regular_string_bounded(&cases_path, MAX_GATE_FILE_BYTES) {
         Err(e) => findings.push(format!("missing cassettes/cases.json: {e}")),
         Ok(raw) => match serde_json::from_str::<CassetteLockfile>(&raw) {
             Err(e) => findings.push(format!("invalid cassettes/cases.json: {e}")),
@@ -136,7 +138,7 @@ fn gate_wire_fidelity(
 
     // 2. Load evidence ledger.
     let ledger_path = ws_dir.join("evidence/ledger.jsonl");
-    let ledger = match fs::read_to_string(&ledger_path) {
+    let ledger = match crate::safefile::read_regular_string_bounded(&ledger_path, MAX_GATE_FILE_BYTES) {
         Err(e) => {
             findings.push(format!("missing evidence/ledger.jsonl: {e}"));
             None

@@ -8,20 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Living threat model (`docs/THREAT_MODEL.md`) and CLI contract reference (`docs/CLI.md`).
-- Environment variable template (`.env.example`) covering the complete `ENV_SURFACE_ALLOWLIST`.
-- Supply-chain and documentation governance gates (`cargo xtask deps` and `cargo xtask docs-check`) wired into `cargo xtask ci`.
-- Grouped Dependabot configuration (`.github/dependabot.yml`) and SHA-pinned tag release workflow (`.github/workflows/release.yml`).
+- Pure-Rust parsers for YAML 1.2 (OpenAPI 3.0/3.1 & Swagger 2.0, including multi-line plain/quoted scalars), AsyncAPI 2.x/3.0, WSDL 1.1/2.0 SOAP XML, gRPC `.proto` (`google.api.http`), GraphQL Introspection JSON, and Postman Collection v2.1.
+- Package and runtime extractors for `.deb`, `.rpm`, `.AppImage`, `.dmg`, `.tar.gz`/`.tgz`, generic `.zip`, unpacked `.app` directories, JVM `.jar`/`.war`, PyInstaller CArchive, Tauri v1/v2 IPC (`#[tauri::command]`), Flutter/Hermes/Xamarin `XABA`/Rust JNI/Kotlin-Native Mach-O UTF-16LE, WebSocket/SSE, and HTMX/HTML forms.
+- Multi-auth (`TargetSpec.auth_alternatives`) extraction, runtime fallback, `auth status` reporting, and full `--dry-run` redaction across primary and alternative schemes (`BasicAuth`, `MutualTls`, `HmacSigning`/SigV4, OAuth2/OIDC, API key).
+- Deterministic `SplitMix64` mutation fuzz harness (`crates/cli-anything-inspect/tests/fuzz_corpus.rs`) covering all untrusted parsers.
+- Living threat model (`docs/THREAT_MODEL.md`), CLI contract reference (`docs/CLI.md`), `.env.example`, `cargo xtask deps`, `cargo xtask docs-check`, `.github/dependabot.yml`, and SHA-pinned `.github/workflows/release.yml`.
 
 ### Changed
-- Extended `ENV_SURFACE_ALLOWLIST` with `NO_TUI`, `NO_MOTION`, and `REDUCED_MOTION`.
+- Extended `ENV_SURFACE_ALLOWLIST` with `NO_TUI`, `NO_MOTION`, and `REDUCED_MOTION`; added `cli-anything version` with `build_mode`, pre-parse `--json` intent, `1 MiB` NDJSON line cap, `--idempotency-key` on `non_idempotent` commands, `SPEC039`–`SPEC041`, and `SKL011`–`SKL013`.
+- Bounded speculative web SPA crawl budgets and pre-fetch URL deduplication in `web_frontend.rs`.
 
 ### Fixed
-- Automated verification of `CLAUDE.md` -> `AGENTS.md` symlink integrity, `THREAT_MODEL.md` file pointers, and `CHANGELOG.md` structure.
+- Eliminated `synthesize` vs `generate` `specs/clispec.v0.3.json` drift via shared canonical `enrich_clispec`.
+- Fixed CWE-835 infinite-loop DoS in YAML `FlowCursor` caught by `fuzz_corpus`, HAR 1.2 `-1` aborted status handling, and Go/Rust `.rodata` bleed trimming.
 
 ### Security
-- Enforced 40-character commit-SHA pinning across all `.github/workflows/*.yml` actions.
-- Enforced SPDX license allowlist and zero unreferenced `[workspace.dependencies]` checks in `cargo xtask deps`.
+- Added zero-`unsafe` `safefile` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` `S_IFREG`) and `WorkspaceLock` (`EX_TEMPFAIL` = 75) wired across workspace persistence, codegen, `inspect_path`, plugins, replay, and gate verification.
+- Added control-character join-bypass redaction, `redact_argv`, and live stderr `scrub_privacy_text` (`$HOME` → `~/`, email masking).
+- Enforced 40-character commit-SHA pinning across all `.github/workflows/*.yml` actions and SPDX license / workspace dependency checks in `cargo xtask deps`.
 
 ## [0.1.0] - 2026-12-13
 

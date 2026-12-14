@@ -8,7 +8,6 @@ use cli_anything_wire::{
     WireDiffFinding, WireDiffReport, diff_exchanges, load_cassette_jsonl,
 };
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -32,13 +31,19 @@ pub(crate) fn load_workspace_cassette(
 ) -> Result<(String, Vec<WireExchange>), ToolError> {
     let cassettes_dir = ws_dir.join("cassettes");
     let cases_path = cassettes_dir.join("cases.json");
-    let cases_raw = fs::read_to_string(&cases_path).map_err(|e| {
-        ToolError::new(
-            ErrorKind::NotFound,
-            format!("cannot read cassette lockfile '{}': {e}", cases_path.display()),
-        )
-        .with_hint("Run 'cli-anything synthesize' first to capture and lock workspace cassettes")
-    })?;
+    let cases_raw = crate::safefile::read_regular_string_bounded(&cases_path, 8 * 1024 * 1024)
+        .map_err(|e| {
+            let kind = if e.kind() == std::io::ErrorKind::NotFound {
+                ErrorKind::NotFound
+            } else {
+                ErrorKind::PolicyDenied
+            };
+            ToolError::new(
+                kind,
+                format!("cannot safely read cassette lockfile '{}': {e}", cases_path.display()),
+            )
+            .with_hint("Run 'cli-anything synthesize' first to capture and lock workspace cassettes")
+        })?;
 
     let lockfile: CassetteLockfile = serde_json::from_str(&cases_raw).map_err(|e| {
         ToolError::new(
