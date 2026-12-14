@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 - Pure-Rust parsers for YAML 1.2 (OpenAPI 3.0/3.1 & Swagger 2.0, including multi-line plain/quoted scalars), AsyncAPI 2.x/3.0, WSDL 1.1/2.0 SOAP XML, gRPC `.proto` (`google.api.http`), GraphQL Introspection JSON, and Postman Collection v2.1.
 - Package and runtime extractors for `.deb`, `.rpm`, `.AppImage`, `.dmg`, `.tar.gz`/`.tgz`, generic `.zip`, unpacked `.app` directories, JVM `.jar`/`.war`, PyInstaller CArchive, Tauri v1/v2 IPC (`#[tauri::command]`), Flutter/Hermes/Xamarin `XABA`/Rust JNI/Kotlin-Native Mach-O UTF-16LE, WebSocket/SSE, and HTMX/HTML forms.
