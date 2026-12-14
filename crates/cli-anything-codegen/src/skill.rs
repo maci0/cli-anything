@@ -1074,7 +1074,7 @@ fn extract_recipe_unknown_commands(
                     || tok.starts_with('/')
                     || tok.starts_with('$')
                     || tok.contains('=')
-                    || tok.as_bytes()[0].is_ascii_digit()
+                    || (cmd_tokens.is_empty() && tok.as_bytes()[0].is_ascii_digit())
                 {
                     break;
                 }
@@ -1083,11 +1083,14 @@ fn extract_recipe_unknown_commands(
             if cmd_tokens.is_empty() {
                 continue;
             }
-            let max_prefix = cmd_tokens.len().min(4);
+            let max_prefix = cmd_tokens.len().min(6);
             let mut matched = false;
             for len in (1..=max_prefix).rev() {
                 let candidate = cmd_tokens[..len].join(" ");
-                if valid_cmds.contains(candidate.as_str()) {
+                let prefixed = format!("{cli_name} {candidate}");
+                if valid_cmds.contains(candidate.as_str())
+                    || valid_cmds.contains(prefixed.as_str())
+                {
                     matched = true;
                     break;
                 }
