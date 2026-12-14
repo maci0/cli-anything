@@ -786,9 +786,12 @@ pub fn inspect_macos_app_zip_bytes(
         return inspect_macos_bundle_parts(source_name, &parts, policy);
     }
 
-    // Fallback 1: direct JVM `.jar` / `.war` archive.
-    if is_jvm_zip_directory(&dir) {
-        let jvm = inspect_jvm_zip_directory(source_name, bytes, &dir, policy)?;
+    // Fallback 1: direct JVM `.jar` / `.war` archive (fall through to generic zip if empty,
+    // e.g. hybrid desktop zip bundles containing both `.class` files and native executables/plugins).
+    if is_jvm_zip_directory(&dir)
+        && let Ok(jvm) = inspect_jvm_zip_directory(source_name, bytes, &dir, policy)
+        && (!jvm.endpoints.is_empty() || !jvm.tauri_commands.is_empty())
+    {
         return Ok(native_report_to_macos_app_report(
             source_name,
             &jvm,
@@ -815,9 +818,11 @@ pub fn synthesize_from_macos_app_zip_bytes(
         return synthesize_from_macos_bundle_parts(cli_name, source_name, &parts, policy);
     }
 
-    // Fallback 1: direct JVM `.jar` / `.war` archive.
-    if is_jvm_zip_directory(&dir) {
-        let jvm = inspect_jvm_zip_directory(source_name, bytes, &dir, policy)?;
+    // Fallback 1: direct JVM `.jar` / `.war` archive (fall through to generic zip if empty).
+    if is_jvm_zip_directory(&dir)
+        && let Ok(jvm) = inspect_jvm_zip_directory(source_name, bytes, &dir, policy)
+        && (!jvm.endpoints.is_empty() || !jvm.tauri_commands.is_empty())
+    {
         return synthesize_from_native_report(cli_name, source_name, &jvm, policy);
     }
 
@@ -1721,18 +1726,47 @@ fn scan_generic_zip_directory(
         asar_report = Some(rep);
     }
 
-    // 2. Scan embedded `.jar` / `.war` files (up to 4).
-    let mut jar_metas: Vec<&ZipEntryMeta> = dir
+    // 2. Scan embedded `.jar` / `.war` files (up to 12, prioritizing JARs matching the archive name).
+    let app_token = source_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(source_name)
+        .split(['-', '_', '.'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut jar_metas: Vec<(u8, &ZipEntryMeta)> = dir
         .iter()
-        .filter(|m| {
+        .filter_map(|m| {
             let lower = normalize_zip_entry_name(&m.name).to_ascii_lowercase();
-            !is_ignored_macos_zip_path(&lower)
-                && (lower.ends_with(".jar") || lower.ends_with(".war"))
-                && m.uncomp_size <= MAX_MACOS_ZIP_BINARY_BYTES as u64
+            if is_ignored_macos_zip_path(&lower)
+                || !(lower.ends_with(".jar") || lower.ends_with(".war"))
+                || m.uncomp_size > MAX_MACOS_ZIP_BINARY_BYTES as u64
+            {
+                return None;
+            }
+            let fname = lower.rsplit('/').next().unwrap_or(&lower);
+            let rank = if app_token.len() >= 3 && fname.contains(&app_token) {
+                0u8
+            } else if fname.starts_with("org.eclipse.")
+                || fname.starts_with("javax.")
+                || fname.starts_with("jakarta.")
+                || fname.starts_with("com.sun.")
+                || fname.starts_with("com.ibm.icu")
+                || fname.starts_with("org.apache.")
+            {
+                2u8
+            } else {
+                1u8
+            };
+            Some((rank, m))
         })
         .collect();
-    jar_metas.sort_by_key(|m| (Reverse(m.uncomp_size), m.name.as_str()));
-    for jm in jar_metas.into_iter().take(4) {
+    jar_metas.sort_by_key(|&(rank, m)| (rank, Reverse(m.uncomp_size), m.name.as_str()));
+    for (_, jm) in jar_metas.into_iter().take(12) {
+        if endpoints.len() >= 32 {
+            break;
+        }
         if let Some(payload) = extract_zip_entry(bytes, jm, MAX_MACOS_ZIP_BINARY_BYTES)
             && let Ok(jvm) = inspect_jvm_archive_bytes(&jm.name, &payload, policy)
         {
@@ -1927,6 +1961,12 @@ fn scan_tar_reader<R: Read>(
     let mut auth_detected = AuthFlow::None;
     let mut scanned_binaries = 0usize;
     let mut scanned_jars = 0usize;
+    let mut web_js_scanned = 0usize;
+    let mut web_js_bytes = 0usize;
+    let mut web_js_routes = BTreeSet::new();
+    let mut web_js_ipc = BTreeSet::new();
+    let mut web_js_auth_hints = BTreeSet::new();
+    let mut first_web_js: Option<String> = None;
     let mut scanned_any_generic = false;
 
     // PAX & GNU LongName state
@@ -2051,6 +2091,17 @@ fn scan_tar_reader<R: Read>(
                     && scanned_binaries < MAX_ARCHIVE_NATIVE_BINARIES)
             {
                 Some(MAX_MACOS_ZIP_BINARY_BYTES)
+            } else if (lower.ends_with(".js")
+                || lower.ends_with(".mjs")
+                || lower.ends_with(".cjs"))
+                && !lower.contains("node_modules/")
+                && !lower.contains(".test.")
+                && !lower.contains(".spec.")
+                && (64..=4 * 1024 * 1024).contains(&entry_size)
+                && web_js_scanned < 24
+                && web_js_bytes < 12 * 1024 * 1024
+            {
+                Some(4 * 1024 * 1024)
             } else {
                 None
             };
@@ -2120,6 +2171,18 @@ fn scan_tar_reader<R: Read>(
                         endpoints.extend(native.endpoints);
                         tauri_commands.extend(native.tauri_commands);
                     }
+                } else if lower.ends_with(".js")
+                    || lower.ends_with(".mjs")
+                    || lower.ends_with(".cjs")
+                {
+                    web_js_scanned += 1;
+                    web_js_bytes = web_js_bytes.saturating_add(payload.len());
+                    if first_web_js.is_none() {
+                        first_web_js = Some(norm.clone());
+                    }
+                    let text = String::from_utf8_lossy(&payload);
+                    scan_electron_js(&text, &mut web_js_ipc, &mut web_js_routes);
+                    scan_native_auth_hints(&text, &mut web_js_auth_hints);
                 }
             }
         }
@@ -2151,11 +2214,44 @@ fn scan_tar_reader<R: Read>(
         }));
     }
 
+    if !scanned_any_generic && !web_js_routes.is_empty() {
+        let route_vec: Vec<String> = web_js_routes.iter().cloned().collect();
+        origins.extend(extract_clean_desktop_origins(&route_vec));
+        for route in &route_vec {
+            if let Some(norm) = normalize_desktop_api_route(route) {
+                endpoints.insert(norm);
+            }
+        }
+        if !endpoints.is_empty() {
+            scanned_any_generic = true;
+            if detected_format.is_none() {
+                detected_format = Some("web-bundle-tar".to_string());
+                detected_executable = first_web_js;
+            }
+            if auth_detected == AuthFlow::None {
+                let origins_tmp: Vec<String> = origins.iter().take(32).cloned().collect();
+                let eps_tmp: Vec<String> = endpoints
+                    .iter()
+                    .take(MAX_NATIVE_BINARY_ENDPOINTS)
+                    .cloned()
+                    .collect();
+                let base_tmp = select_native_base_url(source_name, source_name, &origins_tmp);
+                auth_detected = infer_native_auth_flow(
+                    source_name,
+                    &base_tmp,
+                    &web_js_auth_hints,
+                    &eps_tmp,
+                    &origins_tmp,
+                );
+            }
+        }
+    }
+
     if !scanned_any_generic {
         return Err(ToolError::new(
             ErrorKind::Usage,
             format!(
-                "'{source_name}' does not contain a recognized macOS .app bundle, Electron app.asar, JVM .jar, or ELF/PE/Mach-O executable"
+                "'{source_name}' does not contain a recognized macOS .app bundle, Electron app.asar, JVM .jar, web JS bundle, or ELF/PE/Mach-O executable"
             ),
         ));
     }
@@ -2585,6 +2681,84 @@ fn inspect_jvm_zip_directory(
         }
     }
 
+    // 3. Scan bounded nested `.jar` archives (Spring Boot `BOOT-INF/lib/*.jar`, WAR
+    // `WEB-INF/lib/*.jar`, Eclipse OSGi `plugins/*.jar`) when top-level `.class` files yield
+    // few endpoints.
+    if endpoints.len() < 16 {
+        let app_token = source_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(source_name)
+            .split(['-', '_', '.'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut nested_jars: Vec<(u8, usize)> = dir
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, meta)| {
+                let lower = normalize_zip_entry_name(&meta.name).to_ascii_lowercase();
+                if !lower.ends_with(".jar") || meta.uncomp_size == 0 || meta.uncomp_size > 16 * 1024 * 1024 {
+                    return None;
+                }
+                let fname = lower.rsplit('/').next().unwrap_or(&lower);
+                let rank = if app_token.len() >= 3 && fname.contains(&app_token) {
+                    0u8
+                } else if fname.starts_with("org.eclipse.")
+                    || fname.starts_with("javax.")
+                    || fname.starts_with("jakarta.")
+                    || fname.starts_with("com.sun.")
+                    || fname.starts_with("org.apache.commons.")
+                    || fname.starts_with("slf4j")
+                    || fname.starts_with("logback")
+                    || fname.starts_with("guava")
+                    || fname.starts_with("jackson-")
+                {
+                    2u8
+                } else {
+                    1u8
+                };
+                Some((rank, idx))
+            })
+            .collect();
+        nested_jars.sort_by_key(|&(rank, idx)| (rank, idx));
+
+        let mut nested_classes_scanned = 0usize;
+        for &(_, jar_idx) in nested_jars.iter().take(16) {
+            if endpoints.len() >= 32 || nested_classes_scanned >= MAX_JVM_CLASS_FILES {
+                break;
+            }
+            let Some(jar_meta) = dir.get(jar_idx) else {
+                continue;
+            };
+            let Some(jar_bytes) = extract_zip_entry(bytes, jar_meta, 16 * 1024 * 1024) else {
+                continue;
+            };
+            let Ok(inner_dir) = parse_zip_directory(&jar_meta.name, &jar_bytes) else {
+                continue;
+            };
+            for inner_meta in &inner_dir {
+                if nested_classes_scanned >= MAX_JVM_CLASS_FILES {
+                    break;
+                }
+                let lower = normalize_zip_entry_name(&inner_meta.name).to_ascii_lowercase();
+                if !lower.ends_with(".class") || inner_meta.uncomp_size > MAX_JVM_CLASS_BYTES as u64 {
+                    continue;
+                }
+                nested_classes_scanned += 1;
+                let Some(payload) = extract_zip_entry(&jar_bytes, inner_meta, MAX_JVM_CLASS_BYTES) else {
+                    continue;
+                };
+                for s in parse_jvm_class_utf8_strings(&payload) {
+                    if s.len() >= 4 && !is_jvm_internal_class_descriptor(&s) {
+                        scan_native_binary_ascii_run(&s, &mut origins, &mut endpoints);
+                        scan_native_auth_hints(&s, &mut auth_hints);
+                    }
+                }
+            }
+        }
+    }
+
     filter_source_specific_noise(source_name, &mut endpoints);
 
     let origins_vec: Vec<String> = origins.into_iter().take(32).collect();
@@ -2669,13 +2843,39 @@ const PYINSTALLER_MAGIC: &[u8; 8] = b"MEI\x0c\x0b\x0a\x0b\x0e";
 /// candidate exists: Vite dev (`:1420`), HTTP proxy (`:3128`), OTLP (`:4317`), Nomad (`:4646`), Ollama (`:11434`).
 const DEPRIORITIZED_LOCALHOST_PORTS: &[u16] = &[1420, 3128, 4317, 4646, 11434];
 
-/// Third-party SDK/doc/license hosts deprioritized in `select_native_base_url` when another origin exists.
+/// Third-party SDK/doc/license and bundled root CA (AIA/CRL/OCSP) hosts deprioritized in
+/// `select_native_base_url` when another origin exists.
 const DEPRIORITIZED_NATIVE_HOSTS: &[&str] = &[
     "amazonaws.com",
     "agentskills.io",
     "artlibre.org",
+    "comodoca.com",
+    "creativecommons.org",
+    "digicert.com",
+    "entrust.net",
+    "globalsign.com",
+    "identrust.com",
     "idpf.org",
+    "letsencrypt.org",
+    "netlock.hu",
+    "sectigo.com",
+    "usertrust.com",
+    "verisign.com",
 ];
+
+fn is_deprioritized_native_host(host: &str) -> bool {
+    if host.starts_with("aia.")
+        || host.starts_with("aia1.")
+        || host.starts_with("aia2.")
+        || host.starts_with("crl.")
+        || host.starts_with("ocsp.")
+    {
+        return true;
+    }
+    DEPRIORITIZED_NATIVE_HOSTS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
 
 /// Inspects a native ELF, PE, or Mach-O binary under `AuthorizedDeep` policy.
 ///
@@ -3519,7 +3719,7 @@ fn select_native_base_url(cli_name: &str, source_name: &str, origins: &[String])
         url::Url::parse(o)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-            .is_none_or(|h| !DEPRIORITIZED_NATIVE_HOSTS.iter().any(|d| h == *d || h.ends_with(&format!(".{d}"))))
+            .is_none_or(|h| !is_deprioritized_native_host(&h))
     }) {
         return (*first_public).to_string();
     }
@@ -6560,19 +6760,9 @@ where
                 Err(_) => (false, 0),
             }
         } else if is_xz {
-            let mut reader = std::io::Cursor::new(slice_ref);
-            let mut writer = BoundedVecWriter {
-                buf: Vec::new(),
-                max_bytes: cap,
-            };
-            match lzma_rs::xz_decompress(&mut reader, &mut writer) {
-                Ok(()) => {
-                    out = writer.buf;
-                    let used = usize::try_from(reader.position()).unwrap_or(0);
-                    (true, used)
-                }
-                Err(_) => (false, 0),
-            }
+            let dec = lzma_rust2::XzReader::new(&mut slice_ref, false);
+            let res = dec.take(limit).read_to_end(&mut out);
+            (res.is_ok(), start_len.saturating_sub(slice_ref.len()))
         } else {
             let mut dec = flate2::bufread::ZlibDecoder::new(&mut slice_ref);
             let res = dec.by_ref().take(limit).read_to_end(&mut out);
@@ -6907,8 +7097,9 @@ pub fn inspect_rpm_bytes(
 
     // 1. Skip signature header at offset 96 (padded to 8-byte boundary).
     let sig_end = skip_rpm_header(source_name, bytes, 96, true)?;
-    // 2. Skip main header (no trailing alignment padding).
+    // 2. Skip main header (no trailing alignment padding) and extract file table for 07070X stripped CPIO.
     let payload_offset = skip_rpm_header(source_name, bytes, sig_end, false)?;
+    let rpm_files = parse_rpm_file_table(bytes, sig_end);
 
     let Some(payload) = bytes.get(payload_offset..) else {
         return Err(ToolError::new(
@@ -6919,7 +7110,7 @@ pub fn inspect_rpm_bytes(
 
     if payload.len() >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
         let mut gz = GzDecoder::new(payload);
-        scan_newc_cpio_reader(source_name, &mut gz, policy)
+        scan_newc_cpio_reader(source_name, &mut gz, &rpm_files, policy)
     } else if payload.len() >= 4 && payload[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         let mut dec = ruzstd::decoding::StreamingDecoder::new(payload).map_err(|e| {
             ToolError::new(
@@ -6927,17 +7118,20 @@ pub fn inspect_rpm_bytes(
                 format!("'{source_name}' has invalid zstd RPM payload: {e}"),
             )
         })?;
-        scan_newc_cpio_reader(source_name, &mut dec, policy)
+        scan_newc_cpio_reader(source_name, &mut dec, &rpm_files, policy)
     } else if payload.len() >= 6 && payload[0..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
-        let decompressed = decompress_xz_bounded(source_name, payload, MAX_TAR_STREAM_BYTES)?;
-        let mut cursor = std::io::Cursor::new(decompressed);
-        scan_newc_cpio_reader(source_name, &mut cursor, policy)
+        let mut dec = lzma_rust2::XzReader::new(payload, true);
+        scan_newc_cpio_reader(source_name, &mut dec, &rpm_files, policy)
     } else if payload.len() >= 3 && &payload[0..3] == b"BZh" {
         let mut dec = bzip2_rs::DecoderReader::new(payload);
-        scan_newc_cpio_reader(source_name, &mut dec, policy)
-    } else if payload.len() >= 6 && (&payload[0..6] == b"070701" || &payload[0..6] == b"070702") {
+        scan_newc_cpio_reader(source_name, &mut dec, &rpm_files, policy)
+    } else if payload.len() >= 6
+        && (&payload[0..6] == b"070701"
+            || &payload[0..6] == b"070702"
+            || &payload[0..6] == b"07070X")
+    {
         let mut cursor = std::io::Cursor::new(payload);
-        scan_newc_cpio_reader(source_name, &mut cursor, policy)
+        scan_newc_cpio_reader(source_name, &mut cursor, &rpm_files, policy)
     } else {
         Err(ToolError::new(
             ErrorKind::Usage,
@@ -6949,55 +7143,6 @@ pub fn inspect_rpm_bytes(
             "Extract the RPM with `rpm2cpio <file.rpm> | cpio -idmv` and inspect the extracted binary directly",
         ))
     }
-}
-
-struct BoundedVecWriter {
-    buf: Vec<u8>,
-    max_bytes: usize,
-}
-
-impl std::io::Write for BoundedVecWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let remaining = self.max_bytes.saturating_sub(self.buf.len());
-        if remaining == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "decompressed stream exceeds maximum allowed size",
-            ));
-        }
-        let take = data.len().min(remaining);
-        self.buf.extend_from_slice(&data[..take]);
-        if take < data.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "decompressed stream exceeds maximum allowed size",
-            ));
-        }
-        Ok(take)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn decompress_xz_bounded(
-    source_name: &str,
-    xz_bytes: &[u8],
-    max_bytes: usize,
-) -> Result<Vec<u8>, ToolError> {
-    let mut reader = std::io::Cursor::new(xz_bytes);
-    let mut writer = BoundedVecWriter {
-        buf: Vec::new(),
-        max_bytes,
-    };
-    lzma_rs::xz_decompress(&mut reader, &mut writer).map_err(|e| {
-        ToolError::new(
-            ErrorKind::Usage,
-            format!("failed to decompress XZ payload in '{source_name}': {e}"),
-        )
-    })?;
-    Ok(writer.buf)
 }
 
 fn scan_tar_zst_archive(
@@ -7019,9 +7164,8 @@ fn scan_tar_xz_archive(
     xz_bytes: &[u8],
     policy: PolicyMode,
 ) -> Result<TarScanResult, ToolError> {
-    let tar_bytes = decompress_xz_bounded(source_name, xz_bytes, MAX_TAR_STREAM_BYTES)?;
-    let mut cursor = std::io::Cursor::new(tar_bytes);
-    scan_tar_reader(source_name, &mut cursor, policy)
+    let mut dec = lzma_rust2::XzReader::new(xz_bytes, true);
+    scan_tar_reader(source_name, &mut dec, policy)
 }
 
 fn scan_tar_bz2_archive(
@@ -7060,7 +7204,21 @@ pub fn maybe_decompress_single_stream(
         return Ok(Some(out));
     }
     if bytes.len() >= 6 && bytes[0..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
-        return Ok(Some(decompress_xz_bounded(source_name, bytes, max_bytes)?));
+        let mut dec = lzma_rust2::XzReader::new(bytes, true).take((max_bytes as u64).saturating_add(1));
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).map_err(|e| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("failed to decompress xz stream '{source_name}': {e}"),
+            )
+        })?;
+        if out.len() > max_bytes {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("decompressed xz stream '{source_name}' exceeds {max_bytes} bytes"),
+            ));
+        }
+        return Ok(Some(out));
     }
     if bytes.len() >= 4 && bytes[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         let dec = ruzstd::decoding::StreamingDecoder::new(bytes).map_err(|e| {
@@ -7147,6 +7305,146 @@ fn skip_rpm_header(
     Ok(next)
 }
 
+fn parse_rpm_string_array(store: &[u8], offset: usize, count: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(count.min(65536));
+    let mut pos = offset;
+    for _ in 0..count.min(65536) {
+        let Some(slice) = store.get(pos..) else {
+            break;
+        };
+        let Some(nul) = slice.iter().position(|&b| b == 0) else {
+            break;
+        };
+        out.push(String::from_utf8_lossy(&slice[..nul]).into_owned());
+        pos = pos.saturating_add(nul + 1);
+    }
+    out
+}
+
+/// Parses `(full_path, filesize, mode)` entries from an RPM main header so RPM v4.12+ stripped
+/// CPIO (`07070X`) payloads can resolve each entry's path, size, and mode by 0-based index.
+fn parse_rpm_file_table(bytes: &[u8], header_offset: usize) -> Vec<(String, u64, u32)> {
+    let Some(hdr) = bytes.get(header_offset..header_offset.saturating_add(16)) else {
+        return Vec::new();
+    };
+    if &hdr[0..4] != b"\x8e\xad\xe8\x01" {
+        return Vec::new();
+    }
+    let nindex = usize::try_from(u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]])).unwrap_or(0);
+    let hsize = usize::try_from(u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]])).unwrap_or(0);
+    let Some(index_start) = header_offset.checked_add(16) else {
+        return Vec::new();
+    };
+    let Some(index_bytes) = nindex.checked_mul(16) else {
+        return Vec::new();
+    };
+    let Some(store_start) = index_start.checked_add(index_bytes) else {
+        return Vec::new();
+    };
+    let Some(store_end) = store_start.checked_add(hsize) else {
+        return Vec::new();
+    };
+    let Some(store) = bytes.get(store_start..store_end) else {
+        return Vec::new();
+    };
+
+    let mut sizes_u32: Vec<u32> = Vec::new();
+    let mut sizes_u64: Vec<u64> = Vec::new();
+    let mut modes: Vec<u32> = Vec::new();
+    let mut dir_indexes: Vec<u32> = Vec::new();
+    let mut basenames: Vec<String> = Vec::new();
+    let mut dirnames: Vec<String> = Vec::new();
+
+    for i in 0..nindex.min(4096) {
+        let rec_off = index_start.saturating_add(i * 16);
+        let Some(rec) = bytes.get(rec_off..rec_off + 16) else {
+            break;
+        };
+        let tag = u32::from_be_bytes([rec[0], rec[1], rec[2], rec[3]]);
+        let tag_type = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
+        let offset = usize::try_from(u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]])).unwrap_or(usize::MAX);
+        let count = usize::try_from(u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]])).unwrap_or(0);
+
+        match (tag, tag_type) {
+            (1028, 4) => {
+                // RPMTAG_FILESIZES (INT32)
+                let end = offset.saturating_add(count.min(65536).saturating_mul(4));
+                if let Some(slice) = store.get(offset..end) {
+                    sizes_u32 = slice
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_be_bytes(*c))
+                        .collect();
+                }
+            }
+            (5008, 5) => {
+                // RPMTAG_LONGFILESIZES (INT64)
+                let end = offset.saturating_add(count.min(65536).saturating_mul(8));
+                if let Some(slice) = store.get(offset..end) {
+                    sizes_u64 = slice
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| u64::from_be_bytes(*c))
+                        .collect();
+                }
+            }
+            (1030, 3) => {
+                // RPMTAG_FILEMODES (INT16)
+                let end = offset.saturating_add(count.min(65536).saturating_mul(2));
+                if let Some(slice) = store.get(offset..end) {
+                    modes = slice
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from(u16::from_be_bytes(*c)))
+                        .collect();
+                }
+            }
+            (1116, 4) => {
+                // RPMTAG_DIRINDEXES (INT32)
+                let end = offset.saturating_add(count.min(65536).saturating_mul(4));
+                if let Some(slice) = store.get(offset..end) {
+                    dir_indexes = slice
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_be_bytes(*c))
+                        .collect();
+                }
+            }
+            (1117, 8) => {
+                // RPMTAG_BASENAMES (STRING_ARRAY)
+                basenames = parse_rpm_string_array(store, offset, count);
+            }
+            (1118, 8) => {
+                // RPMTAG_DIRNAMES (STRING_ARRAY)
+                dirnames = parse_rpm_string_array(store, offset, count);
+            }
+            _ => {}
+        }
+    }
+
+    let mut table = Vec::with_capacity(basenames.len());
+    for (idx, base) in basenames.iter().enumerate() {
+        let dir = dir_indexes
+            .get(idx)
+            .and_then(|&di| dirnames.get(usize::try_from(di).unwrap_or(usize::MAX)))
+            .map(String::as_str)
+            .unwrap_or("");
+        let full_path = format!("{dir}{base}");
+        let size = sizes_u64
+            .get(idx)
+            .copied()
+            .or_else(|| sizes_u32.get(idx).copied().map(u64::from))
+            .unwrap_or(0);
+        let mode = modes.get(idx).copied().unwrap_or(0);
+        table.push((full_path, size, mode));
+    }
+    table
+}
+
 fn parse_cpio_hex_u32(field: &[u8]) -> Option<usize> {
     let s = std::str::from_utf8(field).ok()?;
     let val = u32::from_str_radix(s, 16).ok()?;
@@ -7156,6 +7454,7 @@ fn parse_cpio_hex_u32(field: &[u8]) -> Option<usize> {
 fn scan_newc_cpio_reader<R: Read>(
     source_name: &str,
     reader: &mut R,
+    rpm_files: &[(String, u64, u32)],
     policy: PolicyMode,
 ) -> Result<NativeBinaryReport, ToolError> {
     let mut origins = BTreeSet::new();
@@ -7168,71 +7467,96 @@ fn scan_newc_cpio_reader<R: Read>(
     let mut scanned_jars = 0usize;
     let mut scanned_any = false;
 
-    let mut hdr = [0u8; 110];
+    let mut magic = [0u8; 6];
     loop {
         if total_read
-            .checked_add(110)
+            .checked_add(16)
             .is_none_or(|n| n > MAX_TAR_STREAM_BYTES)
         {
             break;
         }
-        if !read_exact_tar_payload(reader, &mut hdr)? {
+        if !read_exact_tar_payload(reader, &mut magic)? {
             break;
         }
-        total_read += 110;
+        total_read += 6;
 
-        if &hdr[0..6] != b"070701" && &hdr[0..6] != b"070702" {
+        let (raw_name, filesize, mode) = if &magic == b"07070X" {
+            // RPM v4.12+ stripped CPIO header: "07070X" + 8-hex-digit file index + 2 NUL pad bytes.
+            let mut rest = [0u8; 10];
+            if !read_exact_tar_payload(reader, &mut rest)? {
+                break;
+            }
+            total_read += 10;
+            let file_idx = parse_cpio_hex_u32(&rest[0..8]).ok_or_else(|| {
+                ToolError::new(
+                    ErrorKind::Usage,
+                    format!("'{source_name}' contains malformed stripped CPIO index"),
+                )
+            })?;
+            let Some((path, size_u64, file_mode)) = rpm_files.get(file_idx) else {
+                break;
+            };
+            let sz = usize::try_from(*size_u64).unwrap_or(usize::MAX);
+            (path.clone(), sz, usize::try_from(*file_mode).unwrap_or(0))
+        } else if &magic == b"070701" || &magic == b"070702" {
+            let mut rest = [0u8; 104];
+            if !read_exact_tar_payload(reader, &mut rest)? {
+                break;
+            }
+            total_read += 104;
+
+            let mode = parse_cpio_hex_u32(&rest[8..16]).unwrap_or(0);
+            let filesize = parse_cpio_hex_u32(&rest[48..56]).ok_or_else(|| {
+                ToolError::new(
+                    ErrorKind::Usage,
+                    format!("'{source_name}' contains malformed CPIO filesize"),
+                )
+            })?;
+            let namesize = parse_cpio_hex_u32(&rest[88..96]).ok_or_else(|| {
+                ToolError::new(
+                    ErrorKind::Usage,
+                    format!("'{source_name}' contains malformed CPIO namesize"),
+                )
+            })?;
+
+            if namesize == 0 || namesize > 4096 {
+                return Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!("'{source_name}' contains invalid CPIO filename length ({namesize})"),
+                ));
+            }
+            if total_read
+                .checked_add(namesize)
+                .is_none_or(|n| n > MAX_TAR_STREAM_BYTES)
+            {
+                break;
+            }
+            let mut name_buf = vec![0u8; namesize];
+            if !read_exact_tar_payload(reader, &mut name_buf)? {
+                break;
+            }
+            total_read += namesize;
+            while name_buf.last() == Some(&0) {
+                name_buf.pop();
+            }
+            let raw_name = String::from_utf8_lossy(&name_buf).into_owned();
+
+            let header_and_name = 110usize.saturating_add(namesize);
+            let name_pad = (4 - (header_and_name % 4)) % 4;
+            if name_pad > 0 && !skip_tar_bytes(reader, name_pad as u64, &mut total_read)? {
+                break;
+            }
+
+            if raw_name == "TRAILER!!!" {
+                break;
+            }
+            (raw_name, filesize, mode)
+        } else {
             return Err(ToolError::new(
                 ErrorKind::Usage,
                 format!("'{source_name}' contains malformed SVR4 newc CPIO magic"),
             ));
-        }
-
-        let mode = parse_cpio_hex_u32(&hdr[14..22]).unwrap_or(0);
-        let filesize = parse_cpio_hex_u32(&hdr[54..62]).ok_or_else(|| {
-            ToolError::new(
-                ErrorKind::Usage,
-                format!("'{source_name}' contains malformed CPIO filesize"),
-            )
-        })?;
-        let namesize = parse_cpio_hex_u32(&hdr[94..102]).ok_or_else(|| {
-            ToolError::new(
-                ErrorKind::Usage,
-                format!("'{source_name}' contains malformed CPIO namesize"),
-            )
-        })?;
-
-        if namesize == 0 || namesize > 4096 {
-            return Err(ToolError::new(
-                ErrorKind::Usage,
-                format!("'{source_name}' contains invalid CPIO filename length ({namesize})"),
-            ));
-        }
-        if total_read
-            .checked_add(namesize)
-            .is_none_or(|n| n > MAX_TAR_STREAM_BYTES)
-        {
-            break;
-        }
-        let mut name_buf = vec![0u8; namesize];
-        if !read_exact_tar_payload(reader, &mut name_buf)? {
-            break;
-        }
-        total_read += namesize;
-        while name_buf.last() == Some(&0) {
-            name_buf.pop();
-        }
-        let raw_name = String::from_utf8_lossy(&name_buf).into_owned();
-
-        let header_and_name = 110usize.saturating_add(namesize);
-        let name_pad = (4 - (header_and_name % 4)) % 4;
-        if name_pad > 0 && !skip_tar_bytes(reader, name_pad as u64, &mut total_read)? {
-            break;
-        }
-
-        if raw_name == "TRAILER!!!" {
-            break;
-        }
+        };
 
         let norm = normalize_zip_entry_name(&raw_name);
         let lower = norm.to_ascii_lowercase();
@@ -9852,5 +10176,133 @@ mod tests {
         // Hyphenated / underscored valid identifiers must remain intact.
         assert_eq!(trim_glued_binary_segment_suffix("http-method"), Some("http-method"));
         assert_eq!(trim_glued_binary_segment_suffix("is_invalid"), Some("is_invalid"));
+    }
+
+    #[test]
+    fn web_bundle_tar_gz_synthesizes_routes() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write as _;
+
+        let js = br#"
+            const API = "https://api.tiltdemo.dev";
+            export async function listResources() {
+                return fetch(`${API}/api/v1/resources`, { headers: { Authorization: "Bearer tok" } });
+            }
+            export async function triggerBuild(id) {
+                return fetch(`${API}/api/v1/builds/${id}`, { method: "POST" });
+            }
+        "#;
+        let mut tar = Vec::new();
+        let mut hdr = [0u8; 512];
+        let name = b"web-assets/static/js/main.chunk.js";
+        hdr[..name.len()].copy_from_slice(name);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        let sz_oct = format!("{:011o}\0", js.len());
+        hdr[124..136].copy_from_slice(sz_oct.as_bytes());
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(js);
+        let pad = (512 - (js.len() % 512)) % 512;
+        tar.extend(std::iter::repeat_n(0u8, pad));
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let bundle = synthesize_from_tar_gz_bytes(
+            "tiltdemo",
+            "tilt.web-assets.tar.gz",
+            &gz,
+            PolicyMode::AuthorizedDeep,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "https://api.tiltdemo.dev");
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.path_template.contains("/api/v1/resources")),
+            "expected /api/v1/resources in {:?}",
+            bundle.target.endpoints
+        );
+    }
+
+    #[test]
+    fn rpm_stripped_cpio_07070x_resolves_header_file_table() {
+        // Minimal synthetic ELF containing a clean REST route.
+        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        elf.extend_from_slice(&[0u8; 56]);
+        elf.extend_from_slice(b"\0https://api.rpmdemo.io\0/api/v1/albums\0Authorization: Bearer \0");
+
+        // Build RPM lead (96 bytes) + empty sig header + main header with BASENAMES/DIRNAMES/DIRINDEXES/FILESIZES.
+        let mut rpm = vec![0u8; 96];
+        rpm[0..4].copy_from_slice(b"\xed\xab\xee\xdb");
+        // Empty signature header (16 bytes, already 8-byte aligned).
+        rpm.extend_from_slice(b"\x8e\xad\xe8\x01\0\0\0\0\0\0\0\0\0\0\0\0");
+
+        // Main header store:
+        //   0..4   FILESIZES  (u32 BE) = elf.len()
+        //   4..8   DIRINDEXES (u32 BE) = 0
+        //   8..16  BASENAMES  = "rpmdemo\0"
+        //   16..25 DIRNAMES   = "/usr/bin/\0"
+        let mut store = Vec::new();
+        store.extend_from_slice(&u32::try_from(elf.len()).unwrap().to_be_bytes());
+        store.extend_from_slice(&0u32.to_be_bytes());
+        let base_off = store.len();
+        store.extend_from_slice(b"rpmdemo\0");
+        let dir_off = store.len();
+        store.extend_from_slice(b"/usr/bin/\0");
+
+        let mut main_hdr = Vec::new();
+        main_hdr.extend_from_slice(b"\x8e\xad\xe8\x01\0\0\0\0");
+        main_hdr.extend_from_slice(&4u32.to_be_bytes()); // nindex = 4
+        main_hdr.extend_from_slice(&u32::try_from(store.len()).unwrap().to_be_bytes());
+        for (tag, ttype, off, count) in [
+            (1028u32, 4u32, 0u32, 1u32),
+            (1116, 4, 4, 1),
+            (1117, 8, u32::try_from(base_off).unwrap(), 1),
+            (1118, 8, u32::try_from(dir_off).unwrap(), 1),
+        ] {
+            main_hdr.extend_from_slice(&tag.to_be_bytes());
+            main_hdr.extend_from_slice(&ttype.to_be_bytes());
+            main_hdr.extend_from_slice(&off.to_be_bytes());
+            main_hdr.extend_from_slice(&count.to_be_bytes());
+        }
+        main_hdr.extend_from_slice(&store);
+        rpm.extend_from_slice(&main_hdr);
+
+        // Uncompressed stripped CPIO payload (`07070X00000000\0\0` + elf + 4-byte pad + TRAILER!!!).
+        rpm.extend_from_slice(b"07070X00000000\0\0");
+        rpm.extend_from_slice(&elf);
+        let pad = (4 - (elf.len() % 4)) % 4;
+        rpm.extend(std::iter::repeat_n(0u8, pad));
+        let trailer_name = b"TRAILER!!!\0";
+        let trailer_hdr = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, trailer_name.len(), 0
+        );
+        rpm.extend_from_slice(trailer_hdr.as_bytes());
+        rpm.extend_from_slice(trailer_name);
+
+        let report = inspect_rpm_bytes("rpmdemo.rpm", &rpm, PolicyMode::AuthorizedDeep).unwrap();
+        assert!(report.origins.iter().any(|o| o == "https://api.rpmdemo.io"));
+        assert!(report.endpoints.iter().any(|e| e == "/api/v1/albums"));
+    }
+
+    #[test]
+    fn ca_aia_hosts_are_deprioritized_in_native_base_url() {
+        let origins = vec![
+            "http://aia1.netlock.hu".to_string(),
+            "http://crl.digicert.com".to_string(),
+            "https://api.ente.io".to_string(),
+        ];
+        assert_eq!(
+            select_native_base_url("ente", "ente.rpm", &origins),
+            "https://api.ente.io"
+        );
     }
 }
