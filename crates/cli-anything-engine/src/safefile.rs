@@ -75,6 +75,15 @@ const UNIX_OPEN_REGULAR_FLAGS: i32 = 0x0100 | 0x0004 | 0x1000000; // O_NOFOLLOW 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 const UNIX_OPEN_REGULAR_FLAGS: i32 = 0;
 
+#[cfg(target_os = "linux")]
+const UNIX_OPEN_INPUT_FLAGS: i32 = 0o0004000 | 0o2000000; // O_NONBLOCK | O_CLOEXEC
+
+#[cfg(target_os = "macos")]
+const UNIX_OPEN_INPUT_FLAGS: i32 = 0x0004 | 0x1000000; // O_NONBLOCK | O_CLOEXEC
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const UNIX_OPEN_INPUT_FLAGS: i32 = 0;
+
 /// Opens `path` for reading only if it is a regular file, rejecting symlinks, FIFOs,
 /// sockets, devices, and directories atomically without TOCTOU races.
 ///
@@ -151,6 +160,66 @@ pub fn read_regular_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>
             io::ErrorKind::InvalidData,
             format!(
                 "file '{}' grew beyond maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Opens a user-supplied input file safely without hanging on FIFOs or reading directories/devices.
+///
+/// Unlike [`open_read_regular`] (which also sets `O_NOFOLLOW` for workspace-internal files), this
+/// allows legitimate user symlinks to regular files while still opening with `O_NONBLOCK | O_CLOEXEC`
+/// and verifying `file.metadata()?.file_type().is_file()` on the open descriptor.
+pub fn open_read_input_regular(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_OPEN_INPUT_FLAGS != 0 {
+            opts.custom_flags(UNIX_OPEN_INPUT_FLAGS);
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refused to read non-regular input (FIFO/directory/device/socket) '{}'",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+/// Safely reads a user-supplied regular input file up to `max_bytes` bytes (rejecting FIFOs,
+/// devices, directories, and oversized files).
+pub fn read_input_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = open_read_input_regular(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "input '{}' ({} bytes) exceeds maximum allowed size of {max_bytes} bytes",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(max_bytes).min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "input '{}' grew beyond maximum allowed size of {max_bytes} bytes",
                 path.display()
             ),
         ));
@@ -815,6 +884,32 @@ mod tests {
         assert!(lock2.lock_path().is_file());
         drop(lock2);
         assert!(!ws.join(".cli-anything.lock").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_input_bounded_allows_symlink_and_rejects_planted_fifo() {
+        let dir = temp_dir("input-bounded");
+        let real = dir.join("spec.json");
+        fs::write(&real, b"{\"openapi\":\"3.1.0\"}").unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // User-supplied symlinks to regular files are allowed.
+        let bytes = read_input_bounded(&link, 1024).unwrap();
+        assert_eq!(bytes, b"{\"openapi\":\"3.1.0\"}");
+
+        // Planted FIFOs are still rejected immediately without hanging.
+        let fifo = dir.join("planted.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo must be available on Unix");
+        assert!(status.success(), "mkfifo failed");
+        let err = read_input_bounded(&fifo, 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         let _ = fs::remove_dir_all(&dir);
     }

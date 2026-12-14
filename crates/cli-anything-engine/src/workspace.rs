@@ -23,7 +23,6 @@ use cli_anything_wire::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -121,6 +120,37 @@ pub fn synthesize_workspace(
     synthesize_workspace_with_probe_get(input_path, cli_name, out_dir, policy, false)
 }
 
+const MAX_BINARY_INPUT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_TEXT_INPUT_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_synthesis_bytes(path: &Path, label: &str) -> Result<Vec<u8>, ToolError> {
+    crate::safefile::read_input_bounded(path, MAX_BINARY_INPUT_BYTES).map_err(|e| {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::Usage
+        };
+        ToolError::new(kind, format!("cannot read {label} '{}': {e}", path.display()))
+    })
+}
+
+fn read_synthesis_text(path: &Path, label: &str) -> Result<String, ToolError> {
+    let bytes = crate::safefile::read_input_bounded(path, MAX_TEXT_INPUT_BYTES).map_err(|e| {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else {
+            ErrorKind::Usage
+        };
+        ToolError::new(kind, format!("cannot read {label} '{}': {e}", path.display()))
+    })?;
+    String::from_utf8(bytes).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("{label} '{}' is not valid UTF-8: {e}", path.display()),
+        )
+    })
+}
+
 /// Variant of [`synthesize_workspace`] that optionally enables safe read-only `GET` probing
 /// when synthesizing from a live `http(s)://` web URL.
 pub fn synthesize_workspace_with_probe_get(
@@ -160,12 +190,7 @@ pub fn synthesize_workspace_with_probe_get(
             )
         }
         "android-apk" => {
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_apk_bytes(cli_name, &source_name, &bytes, policy)?,
                 "android-apk",
@@ -182,96 +207,56 @@ pub fn synthesize_workspace_with_probe_get(
             )
         }
         "ios-bundle" => {
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_ipa_bytes(cli_name, &source_name, &bytes, policy)?,
                 "ios-bundle",
             )
         }
         "electron-asar" => {
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_asar_bytes(cli_name, &source_name, &bytes, policy)?,
                 "electron-asar",
             )
         }
         "macos-app-zip" => {
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_macos_app_zip_bytes(cli_name, &source_name, &bytes, policy)?,
                 "macos-app-zip",
             )
         }
         "tar-gz-archive" => {
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_tar_gz_bytes(cli_name, &source_name, &bytes, policy)?,
                 "tar-gz-archive",
             )
         }
         "jvm-archive" => {
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_jvm_archive_bytes(cli_name, &source_name, &bytes, policy)?,
                 "jvm-archive",
             )
         }
         "sdef-xml" => {
-            let raw = fs::read_to_string(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let raw = read_synthesis_text(input_path, "synthesis input")?;
             (
                 synthesize_from_sdef_xml(cli_name, &source_name, &raw, policy)?,
                 "sdef-xml",
             )
         }
         "dbus-xml" => {
-            let raw = fs::read_to_string(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let raw = read_synthesis_text(input_path, "synthesis input")?;
             (
                 synthesize_from_dbus_xml(cli_name, &source_name, &raw, policy)?,
                 "dbus-xml",
             )
         }
         "graphql-sdl" => {
-            let raw = fs::read_to_string(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let raw = read_synthesis_text(input_path, "synthesis input")?;
             (
                 synthesize_from_graphql_sdl(
                     cli_name,
@@ -284,60 +269,35 @@ pub fn synthesize_workspace_with_probe_get(
             )
         }
         "grpc-proto" => {
-            let raw = fs::read_to_string(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let raw = read_synthesis_text(input_path, "synthesis input")?;
             (
                 synthesize_from_proto(cli_name, &source_name, &raw, policy)?,
                 "grpc-proto",
             )
         }
         "har-1.2" => {
-            let raw = fs::read_to_string(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let raw = read_synthesis_text(input_path, "synthesis input")?;
             (
                 synthesize_from_har(cli_name, &source_name, &raw, policy)?,
                 "har-1.2",
             )
         }
         "openapi-or-json" => {
-            let raw = fs::read_to_string(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let raw = read_synthesis_text(input_path, "synthesis input")?;
             (
                 synthesize_from_openapi(cli_name, &source_name, &raw, policy)?,
                 "openapi-3",
             )
         }
         "asyncapi" => {
-            let raw = fs::read_to_string(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let raw = read_synthesis_text(input_path, "synthesis input")?;
             (
                 synthesize_from_asyncapi(cli_name, &source_name, &raw, policy)?,
                 "asyncapi",
             )
         }
         "wsdl-soap" => {
-            let raw = fs::read_to_string(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let raw = read_synthesis_text(input_path, "synthesis input")?;
             (
                 synthesize_from_wsdl(cli_name, &source_name, &raw, policy)?,
                 "wsdl-soap",
@@ -351,12 +311,7 @@ pub fn synthesize_workspace_with_probe_get(
                 )
                 .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
             }
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_deb_bytes(cli_name, &source_name, &bytes, policy)?,
                 "deb-package",
@@ -370,12 +325,7 @@ pub fn synthesize_workspace_with_probe_get(
                 )
                 .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
             }
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_rpm_bytes(cli_name, &source_name, &bytes, policy)?,
                 "rpm-package",
@@ -389,12 +339,7 @@ pub fn synthesize_workspace_with_probe_get(
                 )
                 .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
             }
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_appimage_bytes(cli_name, &source_name, &bytes, policy)?,
                 "appimage-package",
@@ -408,24 +353,14 @@ pub fn synthesize_workspace_with_probe_get(
                 )
                 .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
             }
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             (
                 synthesize_from_dmg_bytes(cli_name, &source_name, &bytes, policy)?,
                 "dmg-package",
             )
         }
         "local-path" => {
-            let bytes = fs::read(input_path).map_err(|e| {
-                ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("cannot read synthesis input '{}': {e}", input_path.display()),
-                )
-            })?;
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
             if let Some(native_fmt) = detect_native_binary_format(&bytes) {
                 enforce_policy("native-binary", policy)?;
                 let resolved = match native_fmt {
@@ -479,12 +414,7 @@ pub fn import_pcap_to_workspace(
 ) -> Result<SynthesizeResult, ToolError> {
     validate_cli_name(cli_name)?;
 
-    let bytes = fs::read(pcap_path).map_err(|e| {
-        ToolError::new(
-            ErrorKind::NotFound,
-            format!("cannot read PCAP input '{}': {e}", pcap_path.display()),
-        )
-    })?;
+    let bytes = read_synthesis_bytes(pcap_path, "PCAP input")?;
 
     let source_name = pcap_path
         .file_name()
@@ -529,12 +459,7 @@ pub fn import_cdp_log_to_workspace(
 ) -> Result<SynthesizeResult, ToolError> {
     validate_cli_name(cli_name)?;
 
-    let raw = fs::read_to_string(cdp_path).map_err(|e| {
-        ToolError::new(
-            ErrorKind::NotFound,
-            format!("cannot read CDP NDJSON input '{}': {e}", cdp_path.display()),
-        )
-    })?;
+    let raw = read_synthesis_text(cdp_path, "CDP NDJSON input")?;
 
     let source_name = cdp_path
         .file_name()
@@ -1336,6 +1261,7 @@ fn is_obligation_satisfied(status: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn aws_doc_example_access_key_redacted_during_workspace_synthesis() {

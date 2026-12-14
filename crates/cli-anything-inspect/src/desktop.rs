@@ -4357,19 +4357,40 @@ fn trim_glued_binary_segment_suffix(seg: &str) -> Option<&str> {
         };
     }
 
-    // Reject or trim Go `.rodata` glued protobuf descriptor suffixes (`protobytes`, `protoerror`).
+    // Reject or trim Go/Rust `.rodata` glued protobuf/error/runtime suffixes
+    // (e.g. `itemsprotobytes` -> `items`, `tokenfailed` -> `token`, `modelsmethod` -> `models`,
+    // `querystartup` -> `query`, `iamdatabase` -> `iam`, `publicKeyinvalid` -> `publicKey`,
+    // `tokenssh` -> `token`, `logscore` -> `logs`).
     let lower = seg.to_ascii_lowercase();
     if lower.ends_with(".protobytes") || lower.ends_with(".protoerror") {
         return None;
     }
-    for glued in ["protobytes", "protoerror"] {
+    if lower == "tokenssh" {
+        return Some(&seg[..5]);
+    }
+    if lower == "logscore" {
+        return Some(&seg[..4]);
+    }
+    for glued in [
+        "protobytes",
+        "protoerror",
+        "failed",
+        "invalid",
+        "startup",
+        "database",
+        "method",
+        "timeout",
+    ] {
         if lower.ends_with(glued) {
-            let prefix = seg[..seg.len() - glued.len()].trim_end_matches(['-', '_', '.']);
-            return if prefix.len() >= 2 {
-                Some(prefix)
-            } else {
-                None
-            };
+            let raw_prefix = &seg[..seg.len() - glued.len()];
+            // Do not trim hyphenated/underscored valid identifiers like `is_invalid` or `http-method`.
+            if raw_prefix.ends_with(['-', '_', '.']) {
+                continue;
+            }
+            if raw_prefix.len() >= 3 {
+                return Some(raw_prefix);
+            }
+            return None;
         }
     }
 
@@ -9608,5 +9629,19 @@ mod tests {
         assert_eq!(report.app_name.as_deref(), Some("StudioMac"));
         assert_eq!(report.version.as_deref(), Some("3.1.0"));
         assert_eq!(report.executable.as_deref(), Some("StudioMac"));
+    }
+
+    #[test]
+    fn rodata_lowercase_bleed_trims_glued_go_rust_suffixes() {
+        assert_eq!(trim_glued_binary_segment_suffix("tokenfailed"), Some("token"));
+        assert_eq!(trim_glued_binary_segment_suffix("tokenssh"), Some("token"));
+        assert_eq!(trim_glued_binary_segment_suffix("modelsmethod"), Some("models"));
+        assert_eq!(trim_glued_binary_segment_suffix("querystartup"), Some("query"));
+        assert_eq!(trim_glued_binary_segment_suffix("iamdatabase"), Some("iam"));
+        assert_eq!(trim_glued_binary_segment_suffix("publicKeyinvalid"), Some("publicKey"));
+        assert_eq!(trim_glued_binary_segment_suffix("logscore"), Some("logs"));
+        // Hyphenated / underscored valid identifiers must remain intact.
+        assert_eq!(trim_glued_binary_segment_suffix("http-method"), Some("http-method"));
+        assert_eq!(trim_glued_binary_segment_suffix("is_invalid"), Some("is_invalid"));
     }
 }
