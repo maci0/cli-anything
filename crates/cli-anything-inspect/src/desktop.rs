@@ -2009,11 +2009,14 @@ fn scan_tar_gz_archive(
         scan_tar_xz_archive(source_name, bytes, policy)
     } else if bytes.len() >= 3 && &bytes[0..3] == b"BZh" {
         scan_tar_bz2_archive(source_name, bytes, policy)
+    } else if bytes.len() >= 512 && &bytes[257..262] == b"ustar" {
+        let mut cursor = std::io::Cursor::new(bytes);
+        scan_tar_reader(source_name, &mut cursor, policy)
     } else {
         Err(ToolError::new(
             ErrorKind::Usage,
             format!(
-                "'{source_name}' is not a valid compressed tar archive (expected .tar.gz/.tgz, .tar.xz/.txz, .tar.zst/.tzst, or .tar.bz2/.tbz2)"
+                "'{source_name}' is not a valid tar archive (expected .tar.gz/.tgz/.crate/.gem, .tar.xz/.txz, .tar.zst/.tzst, or .tar.bz2/.tbz2)"
             ),
         ))
     }
@@ -2173,14 +2176,28 @@ fn scan_tar_reader<R: Read>(
                     && scanned_binaries < MAX_ARCHIVE_NATIVE_BINARIES)
             {
                 Some(MAX_MACOS_ZIP_BINARY_BYTES)
+            } else if lower == "data.tar.gz"
+                && (32..=32 * 1024 * 1024).contains(&entry_size)
+                && !source_name.ends_with(":data.tar.gz")
+            {
+                Some(32 * 1024 * 1024)
             } else if (lower.ends_with(".js")
                 || lower.ends_with(".mjs")
-                || lower.ends_with(".cjs"))
+                || lower.ends_with(".cjs")
+                || (lower.ends_with(".ts") && !lower.ends_with(".d.ts"))
+                || lower.ends_with(".rs")
+                || lower.ends_with(".go")
+                || lower.ends_with(".rb")
+                || lower.ends_with(".py"))
                 && !lower.contains("node_modules/")
+                && !lower.contains("/tests/")
+                && !lower.contains("/test/")
+                && !lower.contains("/spec/")
+                && !lower.contains("/examples/")
                 && !lower.contains(".test.")
                 && !lower.contains(".spec.")
                 && (64..=4 * 1024 * 1024).contains(&entry_size)
-                && web_js_scanned < 24
+                && web_js_scanned < 48
                 && web_js_bytes < 12 * 1024 * 1024
             {
                 Some(4 * 1024 * 1024)
@@ -2200,7 +2217,13 @@ fn scan_tar_reader<R: Read>(
                 total_read += sz_usize;
                 consumed = true;
 
-                if lower.ends_with(".app/contents/info.plist") && !is_nested_macos_subbundle(&lower)
+                if lower == "data.tar.gz" && !source_name.ends_with(":data.tar.gz") {
+                    let nested_name = format!("{source_name}:data.tar.gz");
+                    if let Ok(nested) = scan_tar_gz_archive(&nested_name, &payload, policy) {
+                        return Ok(nested);
+                    }
+                } else if lower.ends_with(".app/contents/info.plist")
+                    && !is_nested_macos_subbundle(&lower)
                 {
                     let depth = norm.matches('/').count();
                     if best_info_plist.as_ref().is_none_or(|(d, _, _)| depth < *d) {
@@ -2256,6 +2279,11 @@ fn scan_tar_reader<R: Read>(
                 } else if lower.ends_with(".js")
                     || lower.ends_with(".mjs")
                     || lower.ends_with(".cjs")
+                    || lower.ends_with(".ts")
+                    || lower.ends_with(".rs")
+                    || lower.ends_with(".go")
+                    || lower.ends_with(".rb")
+                    || lower.ends_with(".py")
                 {
                     web_js_scanned += 1;
                     web_js_bytes = web_js_bytes.saturating_add(payload.len());
@@ -2263,7 +2291,15 @@ fn scan_tar_reader<R: Read>(
                         first_web_js = Some(norm.clone());
                     }
                     let text = String::from_utf8_lossy(&payload);
-                    scan_electron_js(&text, &mut web_js_ipc, &mut web_js_routes);
+                    if lower.ends_with(".rs")
+                        || lower.ends_with(".go")
+                        || lower.ends_with(".rb")
+                        || lower.ends_with(".py")
+                    {
+                        scan_native_binary_ascii_run(&text, &mut origins, &mut endpoints);
+                    } else {
+                        scan_electron_js(&text, &mut web_js_ipc, &mut web_js_routes);
+                    }
                     scan_native_auth_hints(&text, &mut web_js_auth_hints);
                 }
             }
@@ -2296,7 +2332,7 @@ fn scan_tar_reader<R: Read>(
         }));
     }
 
-    if !scanned_any_generic && !web_js_routes.is_empty() {
+    if !scanned_any_generic && (!web_js_routes.is_empty() || !endpoints.is_empty()) {
         let route_vec: Vec<String> = web_js_routes.iter().cloned().collect();
         origins.extend(extract_clean_desktop_origins(&route_vec));
         for route in &route_vec {

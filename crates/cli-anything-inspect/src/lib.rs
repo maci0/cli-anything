@@ -114,6 +114,8 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Desktop, "macos-app-zip")
     } else if lower.ends_with(".tar.gz")
         || lower.ends_with(".tgz")
+        || lower.ends_with(".crate")
+        || lower.ends_with(".gem")
         || lower.ends_with(".tar.xz")
         || lower.ends_with(".txz")
         || lower.ends_with(".tar.zst")
