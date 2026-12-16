@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Deterministic Google OAuth2 / Google Identity Services (`accounts.google.com/gsi/client`, `accounts.google.com/o/oauth2`, `oauth2.googleapis.com/token`, `com.googleusercontent.apps.*`) and Google API scope (`https://www.googleapis.com/auth/*`, `https://mail.google.com/`) extraction in `web_frontend.rs` and `mobile.rs`.
+
+### Fixed
+- Filtered third-party identity and payment SDK hosts (`accounts.google.com`, `apis.google.com`, `appleid.cdn-apple.com`, `js.stripe.com`, `js.braintreegateway.com`) from first-party SPA bundle fetching in `web_frontend.rs`, eliminating false-positive `RC=11` bot-challenge aborts on Google Sign-In sites such as `kaggle.com`.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

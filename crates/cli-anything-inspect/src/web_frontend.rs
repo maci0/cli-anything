@@ -418,6 +418,11 @@ const IGNORED_SCRIPT_HOSTS: &[&str] = &[
     "recaptcha.net",
     "hcaptcha.com",
     "challenges.cloudflare.com",
+    "accounts.google.com",
+    "apis.google.com",
+    "appleid.cdn-apple.com",
+    "js.stripe.com",
+    "js.braintreegateway.com",
 ];
 
 fn host_matches_domain(host_lower: &str, domain: &str) -> bool {
@@ -1265,6 +1270,8 @@ struct SpaAuthSignals {
     has_bearer_header: bool,
     has_explicit_oauth_flow: bool,
     has_oauth_endpoint: bool,
+    has_google_oauth: bool,
+    google_oauth_scopes: BTreeSet<String>,
     has_credentials_include: bool,
     csrf_header: Option<String>,
     login_url: Option<String>,
@@ -1276,6 +1283,28 @@ impl SpaAuthSignals {
         static BEARER_RE: OnceLock<Option<Regex>> = OnceLock::new();
         static CSRF_RE: OnceLock<Option<Regex>> = OnceLock::new();
         static CREDS_RE: OnceLock<Option<Regex>> = OnceLock::new();
+        static GOOGLE_SCOPE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+        if !self.has_google_oauth
+            && (source.contains("accounts.google.com/gsi/client")
+                || source.contains("accounts.google.com/o/oauth2")
+                || source.contains("oauth2.googleapis.com/token")
+                || source.contains("apis.google.com/js/platform.js"))
+        {
+            self.has_google_oauth = true;
+        }
+        if source.contains("googleapis.com/auth/")
+            && let Some(re) = GOOGLE_SCOPE_RE
+                .get_or_init(|| {
+                    Regex::new(r#"https://www\.googleapis\.com/auth/[A-Za-z0-9._-]+"#).ok()
+                })
+                .as_ref()
+        {
+            self.has_google_oauth = true;
+            for m in re.find_iter(source).take(16) {
+                self.google_oauth_scopes.insert(m.as_str().to_string());
+            }
+        }
 
         if !self.has_bearer_header {
             // Look for explicit `Authorization: Bearer ...` or `"Bearer " + ...` / `` `Bearer ${...}` ``
@@ -1387,6 +1416,22 @@ impl SpaAuthSignals {
                 login_url: self.login_url.unwrap_or_default(),
                 cookie_names: vec!["session".to_string()],
                 csrf_header: self.csrf_header,
+            };
+        }
+        if self.has_google_oauth {
+            let scopes = if self.google_oauth_scopes.is_empty() {
+                vec![
+                    "openid".to_string(),
+                    "email".to_string(),
+                    "profile".to_string(),
+                ]
+            } else {
+                self.google_oauth_scopes.into_iter().take(16).collect()
+            };
+            return AuthFlow::OAuth2Pkce {
+                authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+                token_url: "https://oauth2.googleapis.com/token".to_string(),
+                scopes,
             };
         }
         if self.has_oauth_endpoint {

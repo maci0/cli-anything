@@ -92,11 +92,13 @@ const FLUTTER_LIBAPP_PRIORITY: &[&str] = &[
     "lib/x86/libapp.so",
 ];
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct MobileAuthHints {
     has_api_key_header: bool,
     has_basic_auth: bool,
     has_bearer_auth: bool,
+    has_google_oauth: bool,
+    google_oauth_scopes: BTreeSet<String>,
 }
 
 /// Inspects raw Android APK bytes (ZIP archive) under `AuthorizedDeep` policy.
@@ -485,6 +487,27 @@ fn record_auth_hints_from_string(s: &str, hints: &mut MobileAuthHints) {
     {
         hints.has_bearer_auth = true;
     }
+    if lower.contains("accounts.google.com/o/oauth2")
+        || lower.contains("oauth2.googleapis.com/token")
+        || lower.contains("googleapis.com/oauth2/")
+        || lower.contains("com.googleusercontent.apps.")
+    {
+        hints.has_google_oauth = true;
+    }
+    if let Some(idx) = s.find("https://www.googleapis.com/auth/") {
+        let scope: String = s[idx..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '_' | '-'))
+            .collect();
+        if scope.len() > "https://www.googleapis.com/auth/".len() && hints.google_oauth_scopes.len() < 16 {
+            hints.has_google_oauth = true;
+            hints.google_oauth_scopes.insert(scope);
+        }
+    }
+    if s.contains("https://mail.google.com/") && hints.google_oauth_scopes.len() < 16 {
+        hints.has_google_oauth = true;
+        hints.google_oauth_scopes.insert("https://mail.google.com/".to_string());
+    }
 }
 
 fn record_auth_hints_from_text(text: &str, hints: &mut MobileAuthHints) {
@@ -511,6 +534,35 @@ fn record_auth_hints_from_text(text: &str, hints: &mut MobileAuthHints) {
             || text.contains("/api/authorize"))
     {
         hints.has_bearer_auth = true;
+    }
+    if !hints.has_google_oauth
+        && (text.contains("accounts.google.com/o/oauth2")
+            || text.contains("oauth2.googleapis.com/token")
+            || text.contains("googleapis.com/oauth2/")
+            || text.contains("com.googleusercontent.apps."))
+    {
+        hints.has_google_oauth = true;
+    }
+    if text.contains("https://mail.google.com/") && hints.google_oauth_scopes.len() < 16 {
+        hints.has_google_oauth = true;
+        hints.google_oauth_scopes.insert("https://mail.google.com/".to_string());
+    }
+    if text.contains("https://www.googleapis.com/auth/") {
+        let mut cursor = 0usize;
+        while hints.google_oauth_scopes.len() < 16
+            && let Some(rel) = text[cursor..].find("https://www.googleapis.com/auth/")
+        {
+            let start = cursor + rel;
+            let scope: String = text[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '_' | '-'))
+                .collect();
+            if scope.len() > "https://www.googleapis.com/auth/".len() {
+                hints.has_google_oauth = true;
+                hints.google_oauth_scopes.insert(scope);
+            }
+            cursor = start + "https://www.googleapis.com/auth/".len();
+        }
     }
 }
 
@@ -576,10 +628,28 @@ fn infer_mobile_auth_flow(
     if oauth_authorize.is_some() || oauth_token.is_some() {
         let auth_p = oauth_authorize.unwrap_or("/oauth/authorize");
         let tok_p = oauth_token.unwrap_or("/oauth/token");
+        let scopes: Vec<String> = hints.google_oauth_scopes.iter().cloned().collect();
         return AuthFlow::OAuth2Pkce {
             authorize_url: format!("{base}{auth_p}"),
             token_url: format!("{base}{tok_p}"),
-            scopes: Vec::new(),
+            scopes,
+        };
+    }
+
+    if hints.has_google_oauth || base.eq_ignore_ascii_case("https://accounts.google.com") {
+        let scopes = if hints.google_oauth_scopes.is_empty() {
+            vec![
+                "openid".to_string(),
+                "email".to_string(),
+                "profile".to_string(),
+            ]
+        } else {
+            hints.google_oauth_scopes.iter().cloned().collect()
+        };
+        return AuthFlow::OAuth2Pkce {
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+            token_url: "https://oauth2.googleapis.com/token".to_string(),
+            scopes,
         };
     }
 
