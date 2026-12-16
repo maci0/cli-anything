@@ -4,7 +4,8 @@ use cli_anything_evidence::{ErrorKind, EvidenceLedger, ToolError, sha256_hex};
 use cli_anything_inspect::desktop::{
     synthesize_from_appimage_bytes, synthesize_from_asar_bytes, synthesize_from_deb_bytes,
     synthesize_from_dmg_bytes, synthesize_from_jvm_archive_bytes, synthesize_from_macos_app_dir,
-    synthesize_from_macos_app_zip_bytes, synthesize_from_rpm_bytes, synthesize_from_tar_gz_bytes,
+    synthesize_from_macos_app_zip_bytes, synthesize_from_macos_pkg_bytes,
+    synthesize_from_rpm_bytes, synthesize_from_tar_gz_bytes,
 };
 use cli_anything_inspect::{
     SynthesisBundle, WebFrontendOptions, classify_input, detect_native_binary_format,
@@ -329,6 +330,20 @@ pub fn synthesize_workspace_with_probe_get(
             (
                 synthesize_from_rpm_bytes(cli_name, &source_name, &bytes, policy)?,
                 "rpm-package",
+            )
+        }
+        "macos-pkg" => {
+            if policy != PolicyMode::AuthorizedDeep {
+                return Err(ToolError::new(
+                    ErrorKind::PolicyDenied,
+                    "format 'macos-pkg' requires --policy authorized-deep",
+                )
+                .with_hint("Pass --policy authorized-deep for authorized local package inspection"));
+            }
+            let bytes = read_synthesis_bytes(input_path, "synthesis input")?;
+            (
+                synthesize_from_macos_pkg_bytes(cli_name, &source_name, &bytes, policy)?,
+                "macos-pkg",
             )
         }
         "appimage-package" => {

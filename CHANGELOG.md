@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Pure-Rust decompression for Zstd (`ruzstd`), streaming BCJ-capable XZ (`lzma-rust2`), and Bzip2 (`bzip2-rs`) across `.deb` (`data.tar.zst`/`.xz`/`.bz2`), `.rpm`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.tar.bz2`/`.tbz2`, standalone `.bz2`/`.xz`/`.zst` binaries, and embedded SquashFS/DMG/Tauri compressed streams.
 - RPM v4.12+ stripped CPIO (`07070X`) support via main-header file table resolution (`RPMTAG_BASENAMES`, `RPMTAG_DIRNAMES`, `RPMTAG_DIRINDEXES`, `RPMTAG_FILESIZES`/`RPMTAG_LONGFILESIZES`, `RPMTAG_FILEMODES`).
+- Pure-Rust macOS `.pkg` installer inspection and synthesis (`xar!` XAR header + zlib XML TOC + Apple `pbzx` chunked XZ / gzip / xz / bzip2 / zstd + POSIX `odc` `070707` and SVR4 `newc` CPIO `Payload` scanning).
 - Bounded web-asset and SDK source scanning inside compressed/raw tarballs (`.tar.gz`/`.tgz`/`.crate` Rust crates, `.gem` RubyGems with nested `data.tar.gz`), script-bundle zip scanning for `.vsix` (VS Code extensions), `.whl` (Python wheels), and `.nupkg` (NuGet/Squirrel) packages, and bounded nested `.jar` scanning for Spring Boot, WAR, and Eclipse OSGi `.zip` archives.
 - HTML5 `<base href="...">` script/modulepreload URL resolution (Angular/PeerTube/subpath SPAs), ATProto `/xrpc/` endpoint extraction in `web_frontend.rs`, and `fuzz_compressed_zstd_xz_bz2_streams` coverage in `fuzz_corpus.rs`.
 

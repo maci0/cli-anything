@@ -9,8 +9,8 @@ use cli_anything_inspect::{
     extract_js_ast_endpoints, extract_js_routes, extract_script_urls, extract_web_hydration,
     inspect_android_apk_bytes, inspect_appimage_bytes, inspect_deb_bytes, inspect_dmg_bytes,
     inspect_electron_asar_bytes, inspect_ios_ipa_bytes, inspect_jvm_archive_bytes,
-    inspect_macos_app_zip_bytes, inspect_native_binary_bytes, inspect_rpm_bytes,
-    inspect_tar_gz_bytes, parse_yaml_to_json, synthesize_from_asyncapi,
+    inspect_macos_app_zip_bytes, inspect_macos_pkg_bytes, inspect_native_binary_bytes,
+    inspect_rpm_bytes, inspect_tar_gz_bytes, parse_yaml_to_json, synthesize_from_asyncapi,
     synthesize_from_graphql_introspection, synthesize_from_graphql_sdl, synthesize_from_har,
     synthesize_from_openapi, synthesize_from_postman_collection, synthesize_from_proto,
     synthesize_from_wsdl,
@@ -473,6 +473,9 @@ fn fuzz_desktop_archives_and_packages() {
 
         let dmg_mut = mutate_bytes(SEED_DMG, i, rng);
         let _ = inspect_dmg_bytes("fuzz.dmg", &dmg_mut, deep);
+
+        let pkg_mut = mutate_bytes(b"xar!\x00\x1c\x00\x01\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x01\x78\x9c\x03\x00\x00\x00\x00\x01", i, rng);
+        let _ = inspect_macos_pkg_bytes("fuzz.pkg", &pkg_mut, deep);
 
         let asar_mut = mutate_bytes(SEED_ASAR, i, rng);
         let _ = inspect_electron_asar_bytes("fuzz.asar", &asar_mut, deep);

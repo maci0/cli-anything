@@ -7581,6 +7581,12 @@ fn parse_cpio_hex_u32(field: &[u8]) -> Option<usize> {
     usize::try_from(val).ok()
 }
 
+fn parse_cpio_octal_usize(field: &[u8]) -> Option<usize> {
+    let s = std::str::from_utf8(field).ok()?.trim();
+    let val = u64::from_str_radix(s, 8).ok()?;
+    usize::try_from(val).ok()
+}
+
 fn scan_newc_cpio_reader<R: Read>(
     source_name: &str,
     reader: &mut R,
@@ -7610,7 +7616,7 @@ fn scan_newc_cpio_reader<R: Read>(
         }
         total_read += 6;
 
-        let (raw_name, filesize, mode) = if &magic == b"07070X" {
+        let (raw_name, filesize, mode, align_4) = if &magic == b"07070X" {
             // RPM v4.12+ stripped CPIO header: "07070X" + 8-hex-digit file index + 2 NUL pad bytes.
             let mut rest = [0u8; 10];
             if !read_exact_tar_payload(reader, &mut rest)? {
@@ -7627,7 +7633,52 @@ fn scan_newc_cpio_reader<R: Read>(
                 break;
             };
             let sz = usize::try_from(*size_u64).unwrap_or(usize::MAX);
-            (path.clone(), sz, usize::try_from(*file_mode).unwrap_or(0))
+            (path.clone(), sz, usize::try_from(*file_mode).unwrap_or(0), true)
+        } else if &magic == b"070707" {
+            // POSIX portable ASCII `odc` CPIO (76-byte header, no 4-byte alignment padding; used by macOS .pkg).
+            let mut rest = [0u8; 70];
+            if !read_exact_tar_payload(reader, &mut rest)? {
+                break;
+            }
+            total_read += 70;
+            let mode = parse_cpio_octal_usize(&rest[12..18]).unwrap_or(0);
+            let namesize = parse_cpio_octal_usize(&rest[53..59]).ok_or_else(|| {
+                ToolError::new(
+                    ErrorKind::Usage,
+                    format!("'{source_name}' contains malformed odc CPIO namesize"),
+                )
+            })?;
+            let filesize = parse_cpio_octal_usize(&rest[59..70]).ok_or_else(|| {
+                ToolError::new(
+                    ErrorKind::Usage,
+                    format!("'{source_name}' contains malformed odc CPIO filesize"),
+                )
+            })?;
+            if namesize == 0 || namesize > 4096 {
+                return Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!("'{source_name}' contains invalid odc CPIO filename length ({namesize})"),
+                ));
+            }
+            if total_read
+                .checked_add(namesize)
+                .is_none_or(|n| n > MAX_TAR_STREAM_BYTES)
+            {
+                break;
+            }
+            let mut name_buf = vec![0u8; namesize];
+            if !read_exact_tar_payload(reader, &mut name_buf)? {
+                break;
+            }
+            total_read += namesize;
+            while name_buf.last() == Some(&0) {
+                name_buf.pop();
+            }
+            let raw_name = String::from_utf8_lossy(&name_buf).into_owned();
+            if raw_name == "TRAILER!!!" {
+                break;
+            }
+            (raw_name, filesize, mode, false)
         } else if &magic == b"070701" || &magic == b"070702" {
             let mut rest = [0u8; 104];
             if !read_exact_tar_payload(reader, &mut rest)? {
@@ -7680,7 +7731,7 @@ fn scan_newc_cpio_reader<R: Read>(
             if raw_name == "TRAILER!!!" {
                 break;
             }
-            (raw_name, filesize, mode)
+            (raw_name, filesize, mode, true)
         } else {
             return Err(ToolError::new(
                 ErrorKind::Usage,
@@ -7761,7 +7812,7 @@ fn scan_newc_cpio_reader<R: Read>(
         {
             break;
         }
-        let data_pad = (4 - (filesize % 4)) % 4;
+        let data_pad = if align_4 { (4 - (filesize % 4)) % 4 } else { 0 };
         if data_pad > 0 && !skip_tar_bytes(reader, data_pad as u64, &mut total_read)? {
             break;
         }
@@ -7798,6 +7849,273 @@ pub fn synthesize_from_rpm_bytes(
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
     let report = inspect_rpm_bytes(source_name, bytes, policy)?;
+    synthesize_from_native_report(cli_name, source_name, &report, policy)
+}
+
+// ---------------------------------------------------------------------------
+// macOS `.pkg` (XAR `xar!` + zlib TOC + `pbzx`/gzip/xz/bzip2 `odc`/`newc` CPIO)
+// ---------------------------------------------------------------------------
+
+const MAX_XAR_TOC_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PBZX_DECOMPRESSED_BYTES: usize = 192 * 1024 * 1024;
+
+/// Decodes an Apple `pbzx` chunked XZ stream (used by modern macOS `.pkg` `Payload` members)
+/// into a bounded CPIO byte buffer.
+fn decode_pbzx_stream(source_name: &str, bytes: &[u8]) -> Result<Vec<u8>, ToolError> {
+    if bytes.len() < 12 || &bytes[0..4] != b"pbzx" {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' is not a valid pbzx payload stream"),
+        ));
+    }
+    let mut pos = 12usize;
+    let mut out = Vec::new();
+    let mut chunks = 0usize;
+    while pos + 16 <= bytes.len() && chunks < 2048 && out.len() < MAX_PBZX_DECOMPRESSED_BYTES {
+        let _uncomp_flags = u64::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        let comp_len = usize::try_from(u64::from_be_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+            bytes[pos + 12],
+            bytes[pos + 13],
+            bytes[pos + 14],
+            bytes[pos + 15],
+        ]))
+        .unwrap_or(usize::MAX);
+        pos += 16;
+        let Some(chunk) = bytes.get(pos..pos.saturating_add(comp_len)) else {
+            break;
+        };
+        pos = pos.saturating_add(comp_len);
+        chunks += 1;
+        let remaining = MAX_PBZX_DECOMPRESSED_BYTES.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        if chunk.len() >= 6 && chunk[0..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
+            let mut dec = lzma_rust2::XzReader::new(chunk, true).take(remaining as u64);
+            let _ = dec.read_to_end(&mut out);
+        } else {
+            let take = chunk.len().min(remaining);
+            out.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(out)
+}
+
+fn extract_xml_tag_u64(block: &str, tag: &str) -> Option<u64> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)?;
+    block[start..start + end].trim().parse::<u64>().ok()
+}
+
+/// Extracts `(offset, length)` heap ranges for all `<file>` entries named `Payload` in a XAR TOC.
+fn extract_xar_payload_ranges(toc_xml: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = toc_xml[cursor..].find("<name>Payload</name>") {
+        let name_pos = cursor + rel;
+        // In macOS XAR TOCs, `<data>` often precedes `<name>Payload</name>` inside `<file ...>`.
+        let block_start = toc_xml[..name_pos]
+            .rfind("<file")
+            .unwrap_or_else(|| name_pos.saturating_sub(1024));
+        let block_end = toc_xml[name_pos..]
+            .find("</file>")
+            .map(|e| name_pos + e + "</file>".len())
+            .unwrap_or_else(|| toc_xml.len().min(name_pos + 2048));
+        let block = &toc_xml[block_start..block_end];
+        if let Some(data_start) = block.find("<data>") {
+            let data_block = &block[data_start..];
+            if let (Some(off), Some(len)) = (
+                extract_xml_tag_u64(data_block, "offset"),
+                extract_xml_tag_u64(data_block, "length"),
+            ) && let (Ok(off_u), Ok(len_u)) = (usize::try_from(off), usize::try_from(len))
+                && len_u > 0
+            {
+                ranges.push((off_u, len_u));
+            }
+        }
+        cursor = name_pos + "<name>Payload</name>".len();
+        if ranges.len() >= 16 {
+            break;
+        }
+    }
+    ranges
+}
+
+/// Inspects a macOS `.pkg` installer (XAR `xar!` archive with zlib XML TOC and `pbzx`, gzip,
+/// zstd, xz, bzip2, or raw `odc`/`newc` CPIO `Payload` members) under `AuthorizedDeep` policy.
+pub fn inspect_macos_pkg_bytes(
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<NativeBinaryReport, ToolError> {
+    enforce_package_policy("macos-pkg", policy)?;
+
+    if bytes.len() < 28 || &bytes[0..4] != b"xar!" {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' is not a valid macOS .pkg / XAR archive (missing 'xar!' magic)"),
+        ));
+    }
+
+    let hdr_size = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let toc_comp_len = usize::try_from(u64::from_be_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]))
+    .unwrap_or(usize::MAX);
+    if hdr_size < 28 || toc_comp_len == 0 {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' has invalid XAR header dimensions"),
+        ));
+    }
+    let Some(heap_start) = hdr_size.checked_add(toc_comp_len) else {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' XAR TOC length overflows archive bounds"),
+        ));
+    };
+    let Some(toc_comp) = bytes.get(hdr_size..heap_start) else {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' has truncated XAR TOC"),
+        ));
+    };
+
+    let mut toc_bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(toc_comp)
+        .take((MAX_XAR_TOC_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut toc_bytes)
+        .map_err(|e| {
+            ToolError::new(
+                ErrorKind::Usage,
+                format!("'{source_name}' has invalid zlib-compressed XAR TOC: {e}"),
+            )
+        })?;
+    if toc_bytes.len() > MAX_XAR_TOC_BYTES {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' XAR TOC exceeds {MAX_XAR_TOC_BYTES} bytes"),
+        ));
+    }
+    let toc_xml = String::from_utf8_lossy(&toc_bytes);
+    let payload_ranges = extract_xar_payload_ranges(&toc_xml);
+    if payload_ranges.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("'{source_name}' XAR archive does not contain any Payload entries"),
+        ));
+    }
+
+    let mut origins = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut tauri_commands = BTreeSet::new();
+    let mut ipc_channels = BTreeSet::new();
+    let mut auth_detected = AuthFlow::None;
+    let mut scanned_any_payload = false;
+
+    for (off, len) in payload_ranges {
+        let Some(start) = heap_start.checked_add(off) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(len) else {
+            continue;
+        };
+        let Some(payload) = bytes.get(start..end) else {
+            continue;
+        };
+
+        let cpio_res = if payload.len() >= 4 && &payload[0..4] == b"pbzx" {
+            decode_pbzx_stream(source_name, payload).and_then(|decoded| {
+                let mut cursor = std::io::Cursor::new(decoded);
+                scan_newc_cpio_reader(source_name, &mut cursor, &[], policy)
+            })
+        } else if payload.len() >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
+            let mut gz = GzDecoder::new(payload);
+            scan_newc_cpio_reader(source_name, &mut gz, &[], policy)
+        } else if payload.len() >= 6 && payload[0..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
+            let mut dec = lzma_rust2::XzReader::new(payload, true);
+            scan_newc_cpio_reader(source_name, &mut dec, &[], policy)
+        } else if payload.len() >= 3 && &payload[0..3] == b"BZh" {
+            let mut dec = bzip2_rs::DecoderReader::new(payload);
+            scan_newc_cpio_reader(source_name, &mut dec, &[], policy)
+        } else if payload.len() >= 4 && payload[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+            ruzstd::decoding::StreamingDecoder::new(payload)
+                .map_err(|e| {
+                    ToolError::new(
+                        ErrorKind::Usage,
+                        format!("'{source_name}' has invalid zstd Payload: {e}"),
+                    )
+                })
+                .and_then(|mut dec| scan_newc_cpio_reader(source_name, &mut dec, &[], policy))
+        } else if payload.len() >= 6
+            && (&payload[0..6] == b"070707"
+                || &payload[0..6] == b"070701"
+                || &payload[0..6] == b"070702")
+        {
+            let mut cursor = std::io::Cursor::new(payload);
+            scan_newc_cpio_reader(source_name, &mut cursor, &[], policy)
+        } else {
+            continue;
+        };
+
+        if let Ok(rep) = cpio_res {
+            scanned_any_payload = true;
+            origins.extend(rep.origins);
+            endpoints.extend(rep.endpoints);
+            tauri_commands.extend(rep.tauri_commands);
+            ipc_channels.extend(rep.ipc_channels);
+            if auth_detected == AuthFlow::None && rep.auth_detected != AuthFlow::None {
+                auth_detected = rep.auth_detected;
+            }
+        }
+    }
+
+    if !scanned_any_payload {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!(
+                "'{source_name}' does not contain a recognized ELF/PE/Mach-O binary, Electron app.asar, or JVM .jar inside its .pkg Payload"
+            ),
+        ));
+    }
+
+    Ok(NativeBinaryReport {
+        format: "macos-pkg".to_string(),
+        origins: origins.into_iter().take(32).collect(),
+        endpoints: endpoints
+            .into_iter()
+            .take(MAX_NATIVE_BINARY_ENDPOINTS)
+            .collect(),
+        auth_detected,
+        tauri_commands: tauri_commands.into_iter().take(MAX_TAURI_COMMANDS).collect(),
+        ipc_channels: ipc_channels.into_iter().take(MAX_TAURI_COMMANDS).collect(),
+    })
+}
+
+/// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
+/// from a macOS `.pkg` installer under `AuthorizedDeep` policy.
+pub fn synthesize_from_macos_pkg_bytes(
+    cli_name: &str,
+    source_name: &str,
+    bytes: &[u8],
+    policy: PolicyMode,
+) -> Result<SynthesisBundle, ToolError> {
+    let report = inspect_macos_pkg_bytes(source_name, bytes, policy)?;
     synthesize_from_native_report(cli_name, source_name, &report, policy)
 }
 
@@ -10442,5 +10760,65 @@ mod tests {
             select_native_base_url("ente", "ente.rpm", &origins),
             "https://api.ente.io"
         );
+    }
+
+    #[test]
+    fn macos_pkg_xar_odc_cpio_synthesizes_routes() {
+        use flate2::{Compression, write::{GzEncoder, ZlibEncoder}};
+        use std::io::Write as _;
+
+        // Minimal synthetic Mach-O binary containing an API origin and route.
+        let mut macho = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+        macho.extend_from_slice(&[0u8; 56]);
+        macho.extend_from_slice(
+            b"\0https://api.pkgdemo.dev\0/api/v1/tunnels\0Authorization: Bearer \0",
+        );
+
+        // Build POSIX portable ASCII `odc` CPIO (`070707`, 76-byte header, no 4-byte padding).
+        let name = b"./usr/local/bin/pkgdemo\0";
+        let hdr = format!(
+            "070707{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}",
+            0, 1, 0o100755, 0, 0, 1, 0, 0, name.len(), macho.len()
+        );
+        let trailer_name = b"TRAILER!!!\0";
+        let trailer = format!(
+            "070707{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}",
+            0, 0, 0, 0, 0, 1, 0, 0, trailer_name.len(), 0
+        );
+        let mut cpio = Vec::new();
+        cpio.extend_from_slice(hdr.as_bytes());
+        cpio.extend_from_slice(name);
+        cpio.extend_from_slice(&macho);
+        cpio.extend_from_slice(trailer.as_bytes());
+        cpio.extend_from_slice(trailer_name);
+
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_enc.write_all(&cpio).unwrap();
+        let payload_gz = gz_enc.finish().unwrap();
+
+        let toc_xml = format!(
+            "<xar><toc><file id=\"1\"><name>Payload</name><data><length>{}</length><offset>0</offset><size>{}</size></data></file></toc></xar>",
+            payload_gz.len(),
+            cpio.len()
+        );
+        let mut zlib_enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib_enc.write_all(toc_xml.as_bytes()).unwrap();
+        let toc_comp = zlib_enc.finish().unwrap();
+
+        let mut pkg = Vec::new();
+        pkg.extend_from_slice(b"xar!");
+        pkg.extend_from_slice(&28u16.to_be_bytes());
+        pkg.extend_from_slice(&1u16.to_be_bytes());
+        pkg.extend_from_slice(&(toc_comp.len() as u64).to_be_bytes());
+        pkg.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes());
+        pkg.extend_from_slice(&1u32.to_be_bytes());
+        pkg.extend_from_slice(&toc_comp);
+        pkg.extend_from_slice(&payload_gz);
+
+        let report =
+            inspect_macos_pkg_bytes("pkgdemo.pkg", &pkg, PolicyMode::AuthorizedDeep).unwrap();
+        assert_eq!(report.format, "macos-pkg");
+        assert!(report.origins.iter().any(|o| o == "https://api.pkgdemo.dev"));
+        assert!(report.endpoints.iter().any(|e| e == "/api/v1/tunnels"));
     }
 }

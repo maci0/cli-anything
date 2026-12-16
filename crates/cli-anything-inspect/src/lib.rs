@@ -18,12 +18,12 @@ pub use desktop::{
     AsarReport, MacosAppReport, NativeBinaryReport, PersistedFormatReport,
     detect_native_binary_format, inspect_appimage_bytes, inspect_deb_bytes, inspect_dmg_bytes,
     inspect_electron_asar_bytes, inspect_jvm_archive_bytes, inspect_macos_app_dir,
-    inspect_macos_app_zip_bytes, inspect_native_binary_bytes, inspect_persisted_format_bytes,
-    inspect_rpm_bytes, inspect_tar_gz_bytes, introspect_live_dbus,
+    inspect_macos_app_zip_bytes, inspect_macos_pkg_bytes, inspect_native_binary_bytes,
+    inspect_persisted_format_bytes, inspect_rpm_bytes, inspect_tar_gz_bytes, introspect_live_dbus,
     synthesize_from_appimage_bytes, synthesize_from_dbus_xml, synthesize_from_deb_bytes,
     synthesize_from_dmg_bytes, synthesize_from_jvm_archive_bytes, synthesize_from_macos_app_dir,
-    synthesize_from_native_binary_bytes, synthesize_from_rpm_bytes, synthesize_from_sdef_xml,
-    synthesize_from_tar_gz_bytes,
+    synthesize_from_macos_pkg_bytes, synthesize_from_native_binary_bytes,
+    synthesize_from_rpm_bytes, synthesize_from_sdef_xml, synthesize_from_tar_gz_bytes,
 };
 pub use fuse::{FusionConflict, FusionResult, fuse_specs};
 pub use graphql::{parse_apq_manifest, synthesize_from_graphql_sdl};
@@ -106,6 +106,8 @@ pub fn classify_input(input: &str) -> (TargetKind, &'static str) {
         (TargetKind::Desktop, "appimage-package")
     } else if lower.ends_with(".dmg") {
         (TargetKind::Desktop, "dmg-package")
+    } else if lower.ends_with(".pkg") {
+        (TargetKind::Desktop, "macos-pkg")
     } else if lower.ends_with(".zip")
         || lower.ends_with(".vsix")
         || lower.ends_with(".whl")
@@ -163,6 +165,7 @@ pub fn enforce_policy(format: &str, policy: PolicyMode) -> Result<(), ToolError>
             | "rpm-package"
             | "appimage-package"
             | "dmg-package"
+            | "macos-pkg"
             | "macos-app-zip"
             | "tar-gz-archive"
             | "jvm-archive"
@@ -506,6 +509,27 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
                     id: "unk_rpm_package_wire_capture".to_string(),
                     kind: "runtime_wire_capture".to_string(),
                     question: "Static .rpm package inspection discovered candidate endpoints without live wire responses.".to_string(),
+                    suggested_action: "Record an authorized HAR or proxy capture to verify auth and schemas.".to_string(),
+                    resolved: false,
+                }],
+            });
+        }
+        "macos-pkg" => {
+            let bytes = read_inspect_bytes(path, MAX_INSPECT_BINARY_BYTES)?;
+            let report = inspect_macos_pkg_bytes(&path_str, &bytes, policy)?;
+            return Ok(InspectionSummary {
+                input: path_str,
+                detected_kind: kind,
+                format: format.to_string(),
+                policy_used: policy,
+                discovered_origins: report.origins,
+                discovered_endpoints: report.endpoints.len(),
+                auth_detected: report.auth_detected,
+                evidence_count: report.endpoints.len(),
+                residual_unknowns: vec![ResidualUnknown {
+                    id: "unk_macos_pkg_wire_capture".to_string(),
+                    kind: "runtime_wire_capture".to_string(),
+                    question: "Static macOS .pkg installer inspection discovered candidate endpoints without live wire responses.".to_string(),
                     suggested_action: "Record an authorized HAR or proxy capture to verify auth and schemas.".to_string(),
                     resolved: false,
                 }],
