@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
 ### Added
 - Pure-Rust decompression for Zstd (`ruzstd`), streaming BCJ-capable XZ (`lzma-rust2`), and Bzip2 (`bzip2-rs`) across `.deb` (`data.tar.zst`/`.xz`/`.bz2`), `.rpm`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.tar.bz2`/`.tbz2`, standalone `.bz2`/`.xz`/`.zst` binaries, and embedded SquashFS/DMG/Tauri compressed streams.
 - RPM v4.12+ stripped CPIO (`07070X`) support via main-header file table resolution (`RPMTAG_BASENAMES`, `RPMTAG_DIRNAMES`, `RPMTAG_DIRINDEXES`, `RPMTAG_FILESIZES`/`RPMTAG_LONGFILESIZES`, `RPMTAG_FILEMODES`).

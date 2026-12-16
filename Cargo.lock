@@ -249,7 +249,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli-anything"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "cli-anything-codegen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cli-anything-evidence",
  "cli-anything-ir",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "cli-anything-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cli-anything-codegen",
  "cli-anything-evidence",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "cli-anything-evidence"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "cli-anything-inspect"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bzip2-rs",
  "cli-anything-evidence",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "cli-anything-ir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cli-anything-evidence",
  "serde",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "cli-anything-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cli-anything-engine",
  "cli-anything-evidence",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "cli-anything-wire"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "cli-anything-evidence",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "yasna"
