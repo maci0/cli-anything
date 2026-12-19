@@ -57,7 +57,7 @@ pub fn list_workspace_plugins(ws_dir: &Path) -> Result<PluginsReport, ToolError>
         )
     })?;
 
-    let root: toml::Value = raw.parse().map_err(|e| {
+    let root: toml::Value = toml::from_str(&raw).map_err(|e| {
         ToolError::new(
             ErrorKind::Usage,
             format!("invalid TOML in '{}': {e}", config_path.display()),
