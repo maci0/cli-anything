@@ -46,7 +46,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 thiserror = "2"
-toml = "0.8"
+toml = "1.2"
 url = "2"
 wasmi = "0.40"
 
