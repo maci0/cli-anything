@@ -547,7 +547,7 @@ fn has_unsafe_forbid(cargo_toml: &str, main_rs: &str) -> bool {
     if main_rs.contains("#![forbid(unsafe_code)]") {
         return true;
     }
-    if let Ok(parsed) = toml::from_str::<toml::Value>(&cargo_toml)
+    if let Ok(parsed) = toml::from_str::<toml::Value>(cargo_toml)
         && let Some(val) = parsed
             .get("lints")
             .and_then(|l| l.get("rust"))
