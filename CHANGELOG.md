@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Generated CLIs did not follow redirects. They now follow up to 5, drop credentials when a redirect leaves the original origin, and refuse https to http downgrades.
+- Generated CLIs did not accept gzip, so APIs that require it rejected them. They now request gzip and decode it (bounded to 256 MiB).
+- Binary error bodies were printed as raw bytes; they are now summarized by size and content type.
+- Generated CLIs with hundreds of commands overflowed the 8 MiB main-thread stack in debug builds; `main` now runs on a 64 MiB thread.
+- Scripts listed in `<script type="importmap">` were not crawled.
+- Anti-bot "Client Challenge" pages served with HTTP 200 were reported as "no endpoints" instead of `bot_challenge_required`.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

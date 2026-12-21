@@ -68,6 +68,21 @@ fn respond(mut stream: TcpStream, status: &str, cookies: &[&str], body: &str) {
     stream.write_all(text.as_bytes()).unwrap();
 }
 
+fn respond_raw(mut stream: TcpStream, head: &str, body: &[u8]) {
+    let text = format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    stream.write_all(text.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+}
+
+fn gzip(text: &str) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(text.as_bytes()).unwrap();
+    enc.finish().unwrap()
+}
+
+/// Redirect target on another origin, set before the redirect test.
+static ELSEWHERE: Mutex<String> = Mutex::new(String::new());
+
 fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<Request>>>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -76,8 +91,20 @@ fn serve(listener: TcpListener, seen: Arc<Mutex<Vec<Request>>>) {
             let line = req.line.clone();
             let cookie = req.header("cookie").unwrap_or_default().to_string();
             let password_ok = req.body.contains(PASSWORD_MD5);
+            let accepts_gzip = req.header("accept-encoding") == Some("gzip");
             seen.lock().unwrap().push(req);
-            if line.starts_with("POST /api/login") && password_ok {
+            if line.starts_with("GET /api/old ") {
+                respond_raw(stream, "301 Moved Permanently\r\nLocation: /api/me", b"");
+            } else if line.starts_with("GET /api/away ") {
+                let to = ELSEWHERE.lock().unwrap().clone();
+                respond_raw(stream, &format!("302 Found\r\nLocation: {to}/api/me"), b"");
+            } else if line.starts_with("GET /api/gz ") && accepts_gzip {
+                respond_raw(
+                    stream,
+                    "200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip",
+                    &gzip(r#"{"zipped":true}"#),
+                );
+            } else if line.starts_with("POST /api/login") && password_ok {
                 respond(
                     stream,
                     "200 OK",
@@ -128,6 +155,12 @@ fn target() -> TargetSpec {
                 "output_kind": "data",
                 "cardinality": "single"
             },
+            {"command_path": "old get", "description": "Moved", "method": "GET", "path_template": "/api/old",
+             "effects": "read_only", "output_kind": "data", "cardinality": "single"},
+            {"command_path": "away get", "description": "Moved elsewhere", "method": "GET", "path_template": "/api/away",
+             "effects": "read_only", "output_kind": "data", "cardinality": "single"},
+            {"command_path": "gz get", "description": "Compressed", "method": "GET", "path_template": "/api/gz",
+             "effects": "read_only", "output_kind": "data", "cardinality": "single"},
             {
                 "command_path": "logs create",
                 "description": "Add a log",
@@ -350,8 +383,14 @@ fn password_login_session_bodies_and_uploads_work_end_to_end() {
     );
     assert!(!preview.contains("sid=second"), "{preview}");
 
-    // The session goes only to the origin that issued it.
+    // Redirects are followed, and gzip replies decoded.
+    assert!(cli.ok(&["old", "get"], "").contains("\"ok\": true"));
+    assert!(last().line.starts_with("GET /api/me "));
+    assert!(cli.ok(&["gz", "get", "-o", "json"], "").contains("zipped"));
+
+    // The session goes only to the origin that issued it, also across redirects.
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    *ELSEWHERE.lock().unwrap() = format!("http://{}", other.local_addr().unwrap());
     let elsewhere = Cli {
         base_url: format!("http://{}", other.local_addr().unwrap()),
         bin: cli.bin.clone(),
@@ -362,6 +401,10 @@ fn password_login_session_bodies_and_uploads_work_end_to_end() {
     assert_eq!(elsewhere.run(&["me", "get"], "").status.code(), Some(3));
     let leaked = other_seen.lock().unwrap().pop().unwrap();
     assert!(leaked.header("cookie").is_none());
+    assert_eq!(cli.run(&["away", "get"], "").status.code(), Some(3));
+    let redirected = other_seen.lock().unwrap().pop().unwrap();
+    assert!(redirected.line.starts_with("GET /api/me "));
+    assert!(redirected.header("cookie").is_none(), "cookie leaked across a redirect");
 
     // TLS is attempted for https origins and a non-TLS peer is a network error.
     let plain = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -367,6 +367,7 @@ description = "{desc}"
 [dependencies]
 clap = {{ version = "4", features = ["derive"] }}
 rustls = {{ version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }}
+flate2 = "1"
 rustls-native-certs = "0.8"
 serde_json = {{ version = "1", features = ["preserve_order", "float_roundtrip"] }}
 {extra_deps}
@@ -910,7 +911,19 @@ enum Commands {{
 {auth_variant_decl}{root_variants}}}
 
 {extra_enums}{arg_structs}
+/// Parses and runs on a thread with a 64 MiB stack: clap's command tree for a CLI with
+/// hundreds of subcommands overflows the default 8 MiB main-thread stack in debug builds.
 fn main() {{
+    let worker = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(run_main);
+    match worker.map(std::thread::JoinHandle::join) {{
+        Ok(Ok(())) => {{}}
+        _ => std::process::exit(13),
+    }}
+}}
+
+fn run_main() {{
     let raw_argv: Vec<String> = std::env::args().skip(1).collect();
     let cli = match Cli::try_parse() {{
         Ok(c) => c,
@@ -2168,11 +2181,86 @@ mod runtime {
         })
     }
 
+    /// Sends `req`, following up to five redirects. Credentials are dropped when a redirect
+    /// leaves the original origin, and https never downgrades to http.
     pub fn execute_http11(
         req: &WireRequestSpec,
         non_idempotent_without_key: bool,
     ) -> Result<HttpResponse, CliError> {
         check_rate_limit_cooldown(super::CLI_NAME)?;
+        let origin_of = |url: &str| -> String {
+            let rest = url.split_once("://").map_or("", |(_, r)| r);
+            let scheme = url.split_once("://").map_or("", |(s, _)| s);
+            format!("{scheme}://{}", rest.split('/').next().unwrap_or_default())
+        };
+        let first_origin = origin_of(&req.base_url);
+        let mut current = WireRequestSpec {
+            command: req.command,
+            method: req.method,
+            base_url: req.base_url.clone(),
+            path_and_query: req.path_and_query.clone(),
+            headers: req.headers.clone(),
+            body: req.body.clone(),
+            raw_body: req.raw_body.clone(),
+        };
+        for _ in 0..5 {
+            let resp = execute_once(&current, non_idempotent_without_key)?;
+            if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+                return Ok(resp);
+            }
+            let Some(location) = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.trim().to_string())
+            else {
+                return Ok(resp);
+            };
+            let current_origin = origin_of(&current.base_url);
+            let (next_origin, path) = if location.starts_with("http://") || location.starts_with("https://") {
+                let origin = origin_of(&location);
+                let path = location[origin.len()..].to_string();
+                (origin, if path.is_empty() { "/".to_string() } else { path })
+            } else if location.starts_with('/') {
+                (current_origin.clone(), location)
+            } else {
+                return Ok(resp);
+            };
+            if current_origin.starts_with("https://") && next_origin.starts_with("http://") {
+                return Err(CliError::new(
+                    ErrorKind::Network,
+                    format!("refusing redirect from https to {next_origin}"),
+                )
+                .with_retryable(false));
+            }
+            if next_origin != first_origin {
+                current.headers.retain(|(k, _)| {
+                    !["authorization", "cookie", "proxy-authorization"]
+                        .contains(&k.to_ascii_lowercase().as_str())
+                        && !super::REDACT_AUTH_HEADERS
+                            .iter()
+                            .any(|h| h.eq_ignore_ascii_case(k))
+                });
+            }
+            // 303, and 301/302 after POST, continue as a bodiless GET, as browsers do.
+            if resp.status == 303 || (matches!(resp.status, 301 | 302) && current.method == "POST") {
+                current.method = "GET";
+                current.body = None;
+                current.raw_body = None;
+                current
+                    .headers
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+            }
+            current.base_url = next_origin;
+            current.path_and_query = path;
+        }
+        Err(CliError::new(ErrorKind::Network, "too many redirects (more than 5)"))
+    }
+
+    fn execute_once(
+        req: &WireRequestSpec,
+        non_idempotent_without_key: bool,
+    ) -> Result<HttpResponse, CliError> {
         let BaseUrl {
             tls,
             host,
@@ -2261,6 +2349,9 @@ mod runtime {
             .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
         if !has_conn {
             wire.push_str("Connection: close\r\n");
+        }
+        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding")) {
+            wire.push_str("Accept-Encoding: gzip\r\n");
         }
         wire.push_str("\r\n");
 
@@ -2549,6 +2640,20 @@ mod runtime {
             buf
         };
 
+        let gzipped = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-encoding") && v.trim().eq_ignore_ascii_case("gzip")
+        });
+        let body = if gzipped && !body.is_empty() {
+            let mut out = Vec::new();
+            // Bounded so a small compressed reply cannot expand without limit.
+            flate2::read::GzDecoder::new(body.as_slice())
+                .take(256 * 1024 * 1024)
+                .read_to_end(&mut out)
+                .map_err(|e| CliError::new(ErrorKind::Network, format!("invalid gzip body: {e}")))?;
+            out
+        } else {
+            body
+        };
         Ok(HttpResponse {
             status,
             headers,
@@ -2588,8 +2693,17 @@ mod runtime {
         if (200..=299).contains(&resp.status) {
             return None;
         }
-        let body_text = String::from_utf8_lossy(&resp.body);
-        let snippet: String = body_text.chars().take(240).collect();
+        let snippet: String = match std::str::from_utf8(&resp.body) {
+            Ok(text) if !text.contains('\0') => text.chars().take(240).collect(),
+            _ => {
+                let ctype = resp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map_or("unknown type", |(_, v)| v.as_str());
+                format!("({} bytes of binary {ctype})", resp.body.len())
+            }
+        };
         let kind = match resp.status {
             400 | 422 => ErrorKind::Usage,
             401 | 403 => ErrorKind::Auth,

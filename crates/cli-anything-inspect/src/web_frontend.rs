@@ -380,6 +380,7 @@ fn check_bot_challenge_with_ctype(
         "ddos-guard",
         "perimeterx",
         "datadome",
+        "<title>client challenge</title>",
     ];
     if challenge_markers.iter().any(|m| prefix.contains(m)) {
         return Err(ToolError::new(
@@ -628,6 +629,33 @@ fn extract_script_urls_raw(entry_url: &str, html: &str) -> Vec<String> {
                 };
                 if is_modulepreload || is_as_script || is_ts_or_js_asset {
                     maybe_push_script_url(&base, href_trimmed, &mut urls);
+                }
+            }
+        }
+    }
+
+    // 3. `<script type="importmap">` module specifiers (Rails importmap, es-module-shims).
+    static IMPORTMAP_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = IMPORTMAP_RE
+        .get_or_init(|| {
+            Regex::new(r#"(?is)<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>(.*?)</script>"#).ok()
+        })
+        .as_ref()
+    {
+        for cap in re.captures_iter(html) {
+            let Some(Ok(map)) = cap.get(1).map(|m| serde_json::from_str::<serde_json::Value>(m.as_str())) else {
+                continue;
+            };
+            let scoped = map
+                .get("scopes")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flat_map(|scopes| scopes.values());
+            for imports in std::iter::once(map.get("imports")).flatten().chain(scoped) {
+                for target in imports.as_object().into_iter().flat_map(|o| o.values()) {
+                    if let Some(raw) = target.as_str() {
+                        maybe_push_script_url(&base, raw.trim(), &mut urls);
+                    }
                 }
             }
         }
@@ -3371,6 +3399,23 @@ mod tests {
                 "https://app.acme.test/static/app.bundle.js".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn importmap_modules_are_bundles_and_client_challenge_pages_are_refused() {
+        let html = r#"<script type="importmap" data-turbo-track="reload">{"imports":{"application":"https://assets.example.test/app-1.js","lib/api":"/assets/api-2.js"},"scopes":{"/x/":{"y":"/assets/y-3.js"}}}</script>"#;
+        let urls = extract_script_urls("https://app.example.test/", html);
+        for want in [
+            "https://assets.example.test/app-1.js",
+            "https://app.example.test/assets/api-2.js",
+            "https://app.example.test/assets/y-3.js",
+        ] {
+            assert!(urls.iter().any(|u| u == want), "missing {want} in {urls:?}");
+        }
+        let page = "<!doctype html><html><head><title>Client Challenge</title></head></html>";
+        let err = check_bot_challenge_with_ctype("https://app.example.test/", 200, Some("text/html"), page)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::BotChallengeRequired);
     }
 
     #[test]
