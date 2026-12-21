@@ -1,6 +1,6 @@
 use crate::skill::env_var_prefix;
 use cli_anything_ir::{
-    ArgSpec, AuthFlow, Cardinality, CliSpecDocument, CommandSpec, Effects, EndpointSpec, FieldType,
+    ArgSpec, AuthFlow, ParamSpec, Cardinality, CliSpecDocument, CommandSpec, Effects, EndpointSpec, FieldType,
     GlobalArg, OutputField, OutputKind, PaginationStyle, ParamLocation, TargetSpec,
     clispec::FieldItems,
 };
@@ -41,6 +41,7 @@ fn auth_scheme_name(auth: &AuthFlow) -> &'static str {
         AuthFlow::OAuth2Pkce { .. } => "oauth2_pkce",
         AuthFlow::OAuth2DeviceCode { .. } => "oauth2_device_code",
         AuthFlow::BrowserSession { .. } => "browser_session",
+        AuthFlow::PasswordLogin { .. } => "password_login",
         AuthFlow::MutualTls { .. } => "mutual_tls",
         AuthFlow::HmacSigning { .. } => "hmac_signing",
     }
@@ -95,6 +96,9 @@ pub fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> CliSpecDoc
     }
 
     if !all_auth_flows(target).is_empty() {
+        let password_login = all_auth_flows(target)
+            .iter()
+            .any(|a| matches!(a, AuthFlow::PasswordLogin { .. }));
         if !spec.commands.iter().any(|c| c.name == "auth status") {
             spec.commands.push(CommandSpec {
                 name: "auth status".to_string(),
@@ -135,7 +139,11 @@ pub fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> CliSpecDoc
         if !spec.commands.iter().any(|c| c.name == "auth login") {
             spec.commands.push(CommandSpec {
                 name: "auth login".to_string(),
-                description: "Store credentials securely via --token-stdin or env var".to_string(),
+                description: if password_login {
+                    "Log in with username and password and store the session".to_string()
+                } else {
+                    "Store credentials securely via --token-stdin or env var".to_string()
+                },
                 effects: Effects::Idempotent,
                 output_kind: OutputKind::Data,
                 cardinality: Some(Cardinality::Single),
@@ -148,14 +156,18 @@ pub fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> CliSpecDoc
                 requires_tty: false,
                 args: vec![
                     ArgSpec {
-                        name: "--token-stdin".to_string(),
+                        name: if password_login { "--password-stdin" } else { "--token-stdin" }.to_string(),
                         short: None,
                         arg_type: "boolean".to_string(),
                         required: false,
                         default: Some(serde_json::json!(false)),
                         description: Some(
-                            "Read credential token from stdin (never pass secrets in argv)"
-                                .to_string(),
+                            if password_login {
+                                "Read the password from the first line of stdin (never pass secrets in argv)"
+                            } else {
+                                "Read credential token from stdin (never pass secrets in argv)"
+                            }
+                            .to_string(),
                         ),
                     },
                     ArgSpec {
@@ -196,6 +208,22 @@ pub fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> CliSpecDoc
                 stdout_schema: None,
                 errors: vec!["usage".to_string(), "internal".to_string()],
             });
+        }
+        if password_login
+            && let Some(login) = spec.commands.iter_mut().find(|c| c.name == "auth login")
+            && !login.args.iter().any(|a| a.name == "--username")
+        {
+            login.args.insert(
+                0,
+                ArgSpec {
+                    name: "--username".to_string(),
+                    short: None,
+                    arg_type: "string".to_string(),
+                    required: false,
+                    default: None,
+                    description: Some("Account username or email".to_string()),
+                },
+            );
         }
         if !spec.commands.iter().any(|c| c.name == "auth logout") {
             spec.commands.push(CommandSpec {
@@ -322,6 +350,10 @@ pub(crate) fn render_generated_cargo_toml(target: &TargetSpec) -> String {
         target.version.trim()
     };
     let desc = escape_toml_string(&target.description);
+    let mut extra_deps = String::new();
+    if needs_secret_input(target) {
+        extra_deps.push_str("md5 = \"0.8\"\nrpassword = \"7\"\n");
+    }
 
     format!(
         r#"[package]
@@ -334,8 +366,10 @@ description = "{desc}"
 
 [dependencies]
 clap = {{ version = "4", features = ["derive"] }}
+rustls = {{ version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }}
+rustls-native-certs = "0.8"
 serde_json = {{ version = "1", features = ["preserve_order", "float_roundtrip"] }}
-
+{extra_deps}
 [lints.rust]
 unsafe_code = "forbid"
 
@@ -348,6 +382,22 @@ unimplemented = "deny"
 todo = "deny"
 "#
     )
+}
+
+/// `true` when the generated CLI reads passwords or tokens from stdin or a TTY prompt.
+fn needs_secret_input(target: &TargetSpec) -> bool {
+    all_auth_flows(target)
+        .iter()
+        .any(|a| matches!(a, AuthFlow::PasswordLogin { .. }))
+        || target
+            .endpoints
+            .iter()
+            .flat_map(|e| &e.params)
+            .any(is_secret_param)
+}
+
+fn is_secret_param(p: &ParamSpec) -> bool {
+    matches!(p.param_type.as_str(), "secret" | "secret_md5")
 }
 
 #[derive(Debug, Default)]
@@ -375,6 +425,12 @@ enum BindingKind {
         wire_name: String,
         location: ParamLocation,
     },
+    /// Boolean flag whose value is read from stdin or a prompt and written to every
+    /// `(body field, send as MD5)` target.
+    Secret {
+        targets: Vec<(String, bool)>,
+        required: bool,
+    },
     Fields,
     DryRun,
     Yes,
@@ -387,6 +443,9 @@ struct FieldBinding {
     clap_long: Option<String>,
     rust_type: RustArgType,
     help: String,
+    /// [`ParamSpec::param_type`] of an endpoint parameter; empty for built-in flags.
+    param_type: String,
+    default: Option<serde_json::Value>,
     kind: BindingKind,
 }
 
@@ -467,6 +526,11 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let mut root_match_arms = String::new();
     let mut type_counter = 0usize;
 
+    let password_flow = auth_flows
+        .iter()
+        .copied()
+        .find(|a| matches!(a, AuthFlow::PasswordLogin { .. }));
+
     // Built-in Auth enum (when target.auth != None)
     if has_auth {
         let mut auth_variants = String::new();
@@ -476,12 +540,21 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         );
         auth_arms.push_str("        AuthCommands::Status { profile } => handle_auth_status(profile.as_deref()),\n");
 
+        if password_flow.is_some() {
+            auth_variants.push_str(
+                "    /// Log in with username and password and store the session\n    #[command(name = \"login\")]\n    Login {\n        /// Account username or email (default: username environment variable, then prompt)\n        #[arg(long = \"username\")]\n        username: Option<String>,\n        /// Read the password from the first line of stdin (never pass secrets in argv)\n        #[arg(long = \"password-stdin\")]\n        password_stdin: bool,\n        /// Profile name to save the session under\n        #[arg(long = \"profile\", default_value = \"default\")]\n        profile: String,\n    },\n",
+            );
+            auth_arms.push_str(
+                "        AuthCommands::Login { username, password_stdin, profile } => handle_password_login(username, password_stdin, &profile, global),\n",
+            );
+        } else {
         auth_variants.push_str(
             "    /// Store credentials securely via --token-stdin or environment variable\n    #[command(name = \"login\")]\n    Login {\n        /// Read credential token from stdin (never pass secrets in argv)\n        #[arg(long = \"token-stdin\")]\n        token_stdin: bool,\n        /// Profile name to save credentials under\n        #[arg(long = \"profile\", default_value = \"default\")]\n        profile: String,\n    },\n",
         );
         auth_arms.push_str(
             "        AuthCommands::Login { token_stdin, profile } => handle_auth_login(token_stdin, &profile),\n",
         );
+        }
 
         auth_variants.push_str(
             "    /// Remove stored credentials for a profile\n    #[command(name = \"logout\")]\n    Logout {\n        /// Profile name to remove\n        #[arg(long = \"profile\", default_value = \"default\")]\n        profile: String,\n    },\n",
@@ -545,7 +618,13 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
         &[]
     };
     let auth_check_body = render_auth_check_fn(primary_flow, alt_flows, &env_prefix);
-    let auth_apply_body = render_auth_apply_fn(primary_flow, alt_flows, &env_prefix);
+    let mut auth_apply_body = render_auth_apply_fn(primary_flow, alt_flows, &env_prefix);
+    if let Some(flow) = password_flow {
+        auth_apply_body.push_str(&render_password_login_fn(flow, &env_prefix));
+    }
+    if needs_secret_input(target) {
+        auth_apply_body.push_str(SECRETS_MODULE);
+    }
     let primary_auth_env = primary_auth_env_var(primary_flow, &env_prefix);
     let primary_auth_scheme = auth_scheme_name(primary_flow);
     let completion_slice = completion_cmds
@@ -741,6 +820,15 @@ const MTLS_KEY_ENV: &str = {mtls_key_env_lit};
 const HMAC_ALGORITHM: &str = {hmac_algorithm_lit};
 #[allow(dead_code)]
 const HMAC_SIGNED_HEADERS: &[&str] = &[{hmac_signed_headers_slice}];
+
+/// `true` when the generator filled in this auth setting.
+fn is_configured(setting: &str) -> bool {{
+    !setting.is_empty()
+}}
+
+fn has_entries(settings: &[&str]) -> bool {{
+    !settings.is_empty()
+}}
 const COMPLETION_COMMANDS: &[&str] = &[{completion_slice}];
 const EMBEDDED_CLISPEC: &str = {raw_spec_lit};
 
@@ -957,6 +1045,9 @@ fn handle_doctor(global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime:
 
 #[allow(dead_code)]
 fn auth_login_hint(auth_kind: &str) -> String {{
+    if PRIMARY_AUTH_SCHEME == "password_login" {{
+        return format!("Run `{{CLI_NAME}} auth login --username <user> --password-stdin`");
+    }}
     let sample = if auth_kind == "basic_auth" {{
         "user:pass"
     }} else {{
@@ -966,25 +1057,25 @@ fn auth_login_hint(auth_kind: &str) -> String {{
         "Run `printf '%s' \"{{sample}}\" | {{CLI_NAME}} auth login --token-stdin` or set {{PRIMARY_AUTH_ENV}}"
     );
     let mut meta: Vec<String> = Vec::new();
-    if !OAUTH_AUTHORIZE_URL.is_empty() {{
+    if is_configured(OAUTH_AUTHORIZE_URL) {{
         meta.push(format!("authorize_url={{OAUTH_AUTHORIZE_URL}}"));
     }}
-    if !OAUTH_TOKEN_URL.is_empty() {{
+    if is_configured(OAUTH_TOKEN_URL) {{
         meta.push(format!("token_url={{OAUTH_TOKEN_URL}}"));
     }}
-    if !OAUTH_SCOPES.is_empty() {{
+    if has_entries(OAUTH_SCOPES) {{
         meta.push(format!("scopes={{}}", OAUTH_SCOPES.join(" ")));
     }}
-    if !AUTH_REFRESH_URL.is_empty() {{
+    if is_configured(AUTH_REFRESH_URL) {{
         meta.push(format!("refresh_url={{AUTH_REFRESH_URL}}"));
     }}
-    if !MTLS_CERT_ENV.is_empty() || !MTLS_KEY_ENV.is_empty() {{
+    if is_configured(MTLS_CERT_ENV) || is_configured(MTLS_KEY_ENV) {{
         meta.push(format!("cert_env={{MTLS_CERT_ENV}}, key_env={{MTLS_KEY_ENV}}"));
     }}
-    if !HMAC_ALGORITHM.is_empty() {{
+    if is_configured(HMAC_ALGORITHM) {{
         meta.push(format!("algorithm={{HMAC_ALGORITHM}}"));
     }}
-    if !HMAC_SIGNED_HEADERS.is_empty() {{
+    if has_entries(HMAC_SIGNED_HEADERS) {{
         meta.push(format!("signed_headers={{}}", HMAC_SIGNED_HEADERS.join(";")));
     }}
     if !meta.is_empty() {{
@@ -1019,36 +1110,41 @@ fn handle_auth_status(profile: Option<&str>) -> Result<runtime::CommandOutput, r
     payload.insert("env_var".to_string(), json!(PRIMARY_AUTH_ENV));
     payload.insert("configured".to_string(), json!(primary_env_ok || stored_ok));
     payload.insert("alternatives".to_string(), Value::Array(auth_alternatives_status()));
-    if !OAUTH_AUTHORIZE_URL.is_empty() {{
+    if let Some((_, entry)) = runtime::auth_store_entry(CLI_NAME, Some(&target_profile))
+        && let Some(claims) = entry.get("claims")
+    {{
+        payload.insert("claims".to_string(), claims.clone());
+    }}
+    if is_configured(OAUTH_AUTHORIZE_URL) {{
         payload.insert("authorize_url".to_string(), json!(OAUTH_AUTHORIZE_URL));
     }}
-    if !OAUTH_TOKEN_URL.is_empty() {{
+    if is_configured(OAUTH_TOKEN_URL) {{
         payload.insert("token_url".to_string(), json!(OAUTH_TOKEN_URL));
     }}
-    if !OAUTH_SCOPES.is_empty() {{
+    if has_entries(OAUTH_SCOPES) {{
         payload.insert("scopes".to_string(), json!(OAUTH_SCOPES));
     }}
-    if !AUTH_REFRESH_URL.is_empty() {{
+    if is_configured(AUTH_REFRESH_URL) {{
         payload.insert("refresh_url".to_string(), json!(AUTH_REFRESH_URL));
     }}
-    if !MTLS_CERT_ENV.is_empty() {{
+    if is_configured(MTLS_CERT_ENV) {{
         let cert_ok = std::env::var(MTLS_CERT_ENV)
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
         payload.insert("cert_env".to_string(), json!(MTLS_CERT_ENV));
         payload.insert("cert_configured".to_string(), json!(cert_ok));
     }}
-    if !MTLS_KEY_ENV.is_empty() {{
+    if is_configured(MTLS_KEY_ENV) {{
         let key_ok = std::env::var(MTLS_KEY_ENV)
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
         payload.insert("key_env".to_string(), json!(MTLS_KEY_ENV));
         payload.insert("key_configured".to_string(), json!(key_ok));
     }}
-    if !HMAC_ALGORITHM.is_empty() {{
+    if is_configured(HMAC_ALGORITHM) {{
         payload.insert("algorithm".to_string(), json!(HMAC_ALGORITHM));
     }}
-    if !HMAC_SIGNED_HEADERS.is_empty() {{
+    if has_entries(HMAC_SIGNED_HEADERS) {{
         payload.insert("signed_headers".to_string(), json!(HMAC_SIGNED_HEADERS));
     }}
     Ok(runtime::CommandOutput::Data(Value::Object(payload)))
@@ -1071,7 +1167,7 @@ fn handle_auth_login(token_stdin: bool, profile: &str) -> Result<runtime::Comman
             .with_hint(auth_login_hint(auth_kind)));
         }}
         trimmed
-    }} else if !PRIMARY_AUTH_ENV.is_empty()
+    }} else if is_configured(PRIMARY_AUTH_ENV)
         && let Ok(env_val) = std::env::var(PRIMARY_AUTH_ENV)
         && !env_val.trim().is_empty()
     {{
@@ -1911,7 +2007,7 @@ mod runtime {
     }
 
     pub fn redact_query_url(url: &str) -> String {
-        if super::REDACT_AUTH_QUERY_PARAMS.is_empty() {
+        if !super::has_entries(super::REDACT_AUTH_QUERY_PARAMS) {
             return url.to_string();
         }
         let Some((base, query)) = url.split_once('?') else {
@@ -1954,6 +2050,22 @@ mod runtime {
     }
 
     #[allow(dead_code)]
+    fn media_type_for(file_name: &str) -> &'static str {
+        let ext = file_name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+        match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "heic" => "image/heic",
+            "mp4" => "video/mp4",
+            "mov" => "video/quicktime",
+            "pdf" => "application/pdf",
+            _ => "application/octet-stream",
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn build_multipart_body(
         fields: &[(String, String)],
         boundary: &str,
@@ -1976,7 +2088,8 @@ mod runtime {
                     .replace(['"', '\r', '\n'], "_");
                 out.extend_from_slice(
                     format!(
-                        "Content-Disposition: form-data; name=\"{clean_name}\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                        "Content-Disposition: form-data; name=\"{clean_name}\"; filename=\"{file_name}\"\r\nContent-Type: {}\r\n\r\n",
+                        media_type_for(&file_name)
                     )
                     .as_bytes(),
                 );
@@ -2060,7 +2173,13 @@ mod runtime {
         non_idempotent_without_key: bool,
     ) -> Result<HttpResponse, CliError> {
         check_rate_limit_cooldown(super::CLI_NAME)?;
-        let (host_header, connect_addr, base_prefix) = parse_http_base_url(&req.base_url)?;
+        let BaseUrl {
+            tls,
+            host,
+            authority: host_header,
+            connect_addr,
+            prefix: base_prefix,
+        } = parse_http_base_url(&req.base_url)?;
         let target = if base_prefix.is_empty() || base_prefix == "/" {
             req.path_and_query.clone()
         } else {
@@ -2095,18 +2214,14 @@ mod runtime {
                 err
             })?
             .collect();
-        let addr = addrs.first().copied().ok_or_else(|| {
-            let mut err = CliError::new(
-                ErrorKind::Network,
-                format!("no socket address resolved for '{connect_addr}'"),
-            );
-            if non_idempotent_without_key {
-                err = err.with_retryable(false);
+        let mut connected = Err(std::io::Error::other("no socket address resolved"));
+        for addr in &addrs {
+            connected = TcpStream::connect_timeout(addr, Duration::from_secs(15));
+            if connected.is_ok() {
+                break;
             }
-            err
-        })?;
-
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| {
+        }
+        let tcp = connected.map_err(|e| {
             let mut err = CliError::new(
                 ErrorKind::Network,
                 format!("failed to connect to '{connect_addr}': {e}"),
@@ -2116,8 +2231,13 @@ mod runtime {
             }
             err
         })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+        let mut stream: Box<dyn Transport> = if tls {
+            Box::new(tls_connect(&host, tcp)?)
+        } else {
+            Box::new(tcp)
+        };
 
         let mut wire = format!("{} {target} HTTP/1.1\r\n", req.method);
         let has_host = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
@@ -2131,7 +2251,8 @@ mod runtime {
             .headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
-        if !body_bytes.is_empty() && !has_cl {
+        let sends_length = !body_bytes.is_empty() || matches!(req.method, "POST" | "PUT" | "PATCH");
+        if sends_length && !has_cl {
             wire.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
         }
         let has_conn = req
@@ -2168,24 +2289,67 @@ mod runtime {
         s.chars().filter(|&c| c != '\r' && c != '\n').collect()
     }
 
-    fn parse_http_base_url(base_url: &str) -> Result<(String, String, String), CliError> {
-        let trimmed = base_url.trim();
-        if trimmed.starts_with("https://") {
-            return Err(CliError::new(
-                ErrorKind::Network,
-                format!("HTTPS transport for '{trimmed}' is not enabled in standalone HTTP/1.1 mode"),
-            )
-            .with_hint(format!(
-                "Set {}=http://127.0.0.1:<port> for offline replay or local TLS-terminating proxy",
-                super::BASE_URL_ENV
-            )));
+    trait Transport: Read + Write {}
+    impl<T: Read + Write> Transport for T {}
+
+    /// Opens TLS 1.2/1.3 against the system trust store (`SSL_CERT_FILE` and `SSL_CERT_DIR` override it).
+    fn tls_connect(
+        host: &str,
+        tcp: TcpStream,
+    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, CliError> {
+        let tls_err = |what: &str, e: String| {
+            CliError::new(ErrorKind::Network, format!("TLS {what} failed for '{host}': {e}"))
+                .with_retryable(false)
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        if roots.is_empty() {
+            return Err(tls_err("setup", "no trusted CA certificates found".to_string())
+                .with_hint("Install the system CA bundle or set SSL_CERT_FILE"));
         }
-        let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
-            CliError::new(
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| tls_err("setup", e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|e| tls_err("setup", e.to_string()))?;
+        let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), name)
+            .map_err(|e| tls_err("setup", e.to_string()))?;
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        while stream.conn.is_handshaking() {
+            stream
+                .conn
+                .complete_io(&mut stream.sock)
+                .map_err(|e| tls_err("handshake", e.to_string()))?;
+        }
+        Ok(stream)
+    }
+
+    struct BaseUrl {
+        tls: bool,
+        /// Host without port or IPv6 brackets.
+        host: String,
+        /// `Host` header value.
+        authority: String,
+        connect_addr: String,
+        prefix: String,
+    }
+
+    fn parse_http_base_url(base_url: &str) -> Result<BaseUrl, CliError> {
+        let trimmed = base_url.trim();
+        let (tls, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            return Err(CliError::new(
                 ErrorKind::Usage,
-                format!("invalid base URL '{trimmed}'; expected http://host[:port]"),
-            )
-        })?;
+                format!("invalid base URL '{trimmed}'; expected http(s)://host[:port]"),
+            ));
+        };
         let (authority, prefix) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, ""),
@@ -2196,22 +2360,126 @@ mod runtime {
                 format!("missing host in base URL '{trimmed}'"),
             ));
         }
-        let connect_addr = if authority.starts_with('[') {
-            if authority.contains("]:") {
-                authority.to_string()
-            } else {
-                format!("{authority}:80")
-            }
-        } else if authority.contains(':') {
-            authority.to_string()
-        } else {
-            format!("{authority}:80")
+        let default_port = if tls { 443 } else { 80 };
+        let has_port = match authority.rfind(']') {
+            Some(end) => authority[end..].contains(':'),
+            None => authority.contains(':'),
         };
-        Ok((authority.to_string(), connect_addr, prefix.to_string()))
+        let (host, connect_addr) = if has_port {
+            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+            (host, authority.to_string())
+        } else {
+            (authority, format!("{authority}:{default_port}"))
+        };
+        Ok(BaseUrl {
+            tls,
+            host: host.trim_matches(['[', ']']).to_string(),
+            authority: authority.to_string(),
+            connect_addr,
+            prefix: prefix.to_string(),
+        })
+    }
+
+    /// Writes `value` at `name`: an RFC 6901 pointer when it starts with `/`, else a top-level field.
+    #[allow(dead_code)]
+    pub fn body_set(body: &mut Map<String, Value>, name: &str, value: Value) {
+        let Some(pointer) = name.strip_prefix('/') else {
+            body.insert(name.to_string(), value);
+            return;
+        };
+        let mut tokens: Vec<String> = pointer
+            .split('/')
+            .map(|t| t.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let Some(leaf) = tokens.pop() else { return };
+        let mut target = body;
+        for token in tokens {
+            let slot = target.entry(token).or_insert_with(|| Value::Object(Map::new()));
+            if !slot.is_object() {
+                *slot = Value::Object(Map::new());
+            }
+            match slot.as_object_mut() {
+                Some(next) => target = next,
+                None => return,
+            }
+        }
+        target.insert(leaf, value);
+    }
+
+    #[allow(dead_code)]
+    pub fn json_or_string(raw: &str) -> Value {
+        serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+    }
+
+    /// Parses a JSON object given inline, as `@path`, or as `-` for stdin.
+    #[allow(dead_code)]
+    pub fn parse_json_object(flag: &str, raw: &str) -> Result<Map<String, Value>, CliError> {
+        let usage = |msg: String| CliError::new(ErrorKind::Usage, format!("{flag}: {msg}"));
+        let text = if raw == "-" {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| usage(format!("failed reading stdin: {e}")))?;
+            buf
+        } else if let Some(path) = raw.strip_prefix('@') {
+            fs::read_to_string(path).map_err(|e| usage(format!("failed reading '{path}': {e}")))?
+        } else {
+            raw.to_string()
+        };
+        match serde_json::from_str(&text) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err(usage("expected a JSON object".to_string())),
+            Err(e) => Err(usage(format!("invalid JSON: {e}"))),
+        }
+    }
+
+    /// Parses a JSON array, or a comma-separated list whose items are JSON scalars or strings.
+    #[allow(dead_code)]
+    pub fn parse_json_array(flag: &str, raw: &str) -> Result<Value, CliError> {
+        if raw.trim_start().starts_with('[') {
+            return serde_json::from_str(raw)
+                .map_err(|e| CliError::new(ErrorKind::Usage, format!("{flag}: invalid JSON: {e}")));
+        }
+        Ok(Value::Array(
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(json_or_string)
+                .collect(),
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub fn parse_query_string(raw: &str) -> Vec<(String, String)> {
+        raw.trim_start_matches('?')
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                (k.to_string(), v.to_string())
+            })
+            .collect()
+    }
+
+    /// Expands one multipart field; names ending in `[]` repeat per comma-separated value.
+    #[allow(dead_code)]
+    pub fn form_values(name: &str, value: &Value) -> Vec<(String, String)> {
+        let text = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+        if !name.ends_with("[]") {
+            return vec![(name.to_string(), text)];
+        }
+        let is_file = text.starts_with('@');
+        text.trim_start_matches('@')
+            .split(',')
+            .map(|v| {
+                let v = if is_file { format!("@{v}") } else { v.to_string() };
+                (name.to_string(), v)
+            })
+            .collect()
     }
 
     fn read_http11_response(
-        stream: TcpStream,
+        stream: Box<dyn Transport>,
         non_idempotent_without_key: bool,
     ) -> Result<HttpResponse, CliError> {
         let mut reader = BufReader::new(stream);
@@ -2333,8 +2601,17 @@ mod runtime {
         };
         let mut err = CliError::new(
             kind,
-            format!("HTTP {} from server: {}", resp.status, snippet.trim()),
+            match snippet.trim() {
+                "" => format!("HTTP {} from server", resp.status),
+                text => format!("HTTP {} from server: {text}", resp.status),
+            },
         );
+        if kind == ErrorKind::Auth && super::PRIMARY_AUTH_SCHEME == "password_login" {
+            err = err.with_hint(format!(
+                "Run `{} auth login`; if you are logged in, the session expired or lacks access",
+                super::CLI_NAME
+            ));
+        }
         if resp.status == 429 {
             let ra_opt = resp
                 .headers
@@ -2469,9 +2746,14 @@ mod runtime {
             next_deterministic_u64()
         ));
         {
-            let mut f = OpenOptions::new()
-                .create_new(true)
-                .write(true)
+            let mut options = OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut f = options
                 .open(&tmp_path)
                 .map_err(|e| {
                     CliError::new(
@@ -2570,6 +2852,21 @@ mod runtime {
         token: &str,
         auth_kind: &str,
     ) -> Result<(), CliError> {
+        auth_store_save_entry(
+            cli_name,
+            profile,
+            json!({
+                "token": token,
+                "auth_kind": auth_kind,
+            }),
+        )
+    }
+
+    pub fn auth_store_save_entry(
+        cli_name: &str,
+        profile: &str,
+        entry: Value,
+    ) -> Result<(), CliError> {
         let dir = xdg_config_dir(cli_name);
         let _lock = AuthLock::acquire(&dir)?;
         let auth_path = dir.join("auth.json");
@@ -2586,19 +2883,86 @@ mod runtime {
                 *profiles = Value::Object(Map::new());
             }
             if let Some(pmap) = profiles.as_object_mut() {
-                pmap.insert(
-                    profile.to_string(),
-                    json!({
-                        "token": token,
-                        "auth_kind": auth_kind,
-                    }),
-                );
+                pmap.insert(profile.to_string(), entry);
             }
         }
         let encoded = serde_json::to_vec_pretty(&doc).map_err(|e| {
             CliError::new(ErrorKind::Internal, format!("failed to encode auth store: {e}"))
         })?;
         write_atomic_secure(&auth_path, &encoded)
+    }
+
+    /// Stored entry of `profile`, or of the active profile.
+    #[allow(dead_code)]
+    pub fn auth_store_entry(cli_name: &str, profile: Option<&str>) -> Option<(String, Value)> {
+        let doc = read_auth_doc(&xdg_config_dir(cli_name).join("auth.json"));
+        let name = profile
+            .or_else(|| doc.get("active_profile").and_then(Value::as_str))
+            .unwrap_or("default")
+            .to_string();
+        let entry = doc.get("profiles")?.get(&name)?.clone();
+        Some((name, entry))
+    }
+
+    /// Applies `Set-Cookie` headers to a `Cookie` header value.
+    #[allow(dead_code)]
+    pub fn merge_set_cookies(cookie_header: &str, headers: &[(String, String)]) -> String {
+        let mut jar: Vec<(String, String)> = cookie_header
+            .split(';')
+            .filter_map(|p| p.trim().split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        for (_, raw) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")) {
+            let mut attrs = raw.split(';');
+            let Some((name, value)) = attrs.next().and_then(|p| p.trim().split_once('=')) else {
+                continue;
+            };
+            let expired = attrs.any(|a| {
+                let a = a.trim().to_ascii_lowercase();
+                a.strip_prefix("max-age=")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .is_some_and(|n| n <= 0)
+                    || a.starts_with("expires=thu, 01 jan 1970")
+                    || a.starts_with("expires=thu, 01-jan-1970")
+            });
+            jar.retain(|(k, _)| k != name);
+            if !expired && !value.is_empty() {
+                jar.push((name.to_string(), value.to_string()));
+            }
+        }
+        jar.iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Persists cookies the server rotated during a stored password-login session.
+    pub fn auth_store_update_cookies(cli_name: &str, headers: &[(String, String)]) {
+        if super::PRIMARY_AUTH_SCHEME != "password_login"
+            || super::check_primary_auth_env_state().1
+            || !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        {
+            return;
+        }
+        let Some((profile, mut entry)) = auth_store_entry(cli_name, None) else {
+            return;
+        };
+        if entry.get("session").and_then(Value::as_str) != Some("cookie")
+            || entry.get("base_url").and_then(Value::as_str) != Some(super::effective_base_url().as_str())
+        {
+            return;
+        }
+        let current = entry.get("token").and_then(Value::as_str).unwrap_or_default().to_string();
+        let merged = merge_set_cookies(&current, headers);
+        if merged == current {
+            return;
+        }
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("token".to_string(), Value::String(merged));
+        }
+        if let Err(e) = auth_store_save_entry(cli_name, &profile, entry) {
+            eprintln!("warning: session cookies were rotated but not saved: {}", e.message);
+        }
     }
 
     pub fn auth_store_remove(cli_name: &str, profile: &str) -> Result<(), CliError> {
@@ -3183,7 +3547,34 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
         .collect();
     let mut used_fields: BTreeSet<String> = BTreeSet::new();
 
-    for p in &ep.params {
+    for p in ep.params.iter().filter(|p| p.param_type != "const") {
+        if is_secret_param(p) {
+            let long = p.cli_flag.trim_start_matches('-').to_string();
+            let target = (p.name.clone(), p.param_type == "secret_md5");
+            if let Some(BindingKind::Secret { targets, required }) = bindings
+                .iter_mut()
+                .find(|b: &&mut FieldBinding| b.clap_long.as_deref() == Some(long.as_str()))
+                .map(|b| &mut b.kind)
+            {
+                targets.push(target);
+                *required |= p.required;
+                continue;
+            }
+            used_flags.insert(long.clone());
+            bindings.push(FieldBinding {
+                field_ident: unique_arg_field(&long, &mut used_fields),
+                clap_long: Some(long),
+                rust_type: RustArgType::BoolFlag,
+                help: p.description.clone().unwrap_or_default(),
+                param_type: p.param_type.clone(),
+                default: None,
+                kind: BindingKind::Secret {
+                    targets: vec![target],
+                    required: p.required,
+                },
+            });
+            continue;
+        }
         let help = p
             .description
             .clone()
@@ -3235,6 +3626,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
 
         let field_ident = unique_arg_field(&raw_field_base, &mut used_fields);
         bindings.push(FieldBinding {
+            param_type: p.param_type.clone(),
+            default: p.default.clone(),
             field_ident,
             clap_long,
             rust_type,
@@ -3251,6 +3644,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
         if used_flags.insert("limit".to_string()) {
             let field_ident = unique_arg_field("limit", &mut used_fields);
             bindings.push(FieldBinding {
+                param_type: String::new(),
+                default: None,
                 field_ident,
                 clap_long: Some("limit".to_string()),
                 rust_type: RustArgType::I64Opt,
@@ -3270,6 +3665,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
                             let wire_name = long.replace('-', "_");
                             let field_ident = unique_arg_field(&long, &mut used_fields);
                             bindings.push(FieldBinding {
+                                param_type: String::new(),
+                                default: None,
                                 field_ident,
                                 clap_long: Some(long),
                                 rust_type: RustArgType::StringOpt,
@@ -3289,6 +3686,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
                             let wire_name = long.replace('-', "_");
                             let field_ident = unique_arg_field(&long, &mut used_fields);
                             bindings.push(FieldBinding {
+                                param_type: String::new(),
+                                default: None,
                                 field_ident,
                                 clap_long: Some(long),
                                 rust_type: RustArgType::I64Opt,
@@ -3307,6 +3706,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
         if used_flags.insert("fields".to_string()) {
             let field_ident = unique_arg_field("fields", &mut used_fields);
             bindings.push(FieldBinding {
+                param_type: String::new(),
+                default: None,
                 field_ident,
                 clap_long: Some("fields".to_string()),
                 rust_type: RustArgType::StringOpt,
@@ -3319,6 +3720,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
     if ep.effects != Effects::ReadOnly && used_flags.insert("dry-run".to_string()) {
         let field_ident = unique_arg_field("dry-run", &mut used_fields);
         bindings.push(FieldBinding {
+            param_type: String::new(),
+            default: None,
             field_ident,
             clap_long: Some("dry-run".to_string()),
             rust_type: RustArgType::BoolFlag,
@@ -3330,6 +3733,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
     if ep.destructive && used_flags.insert("yes".to_string()) {
         let field_ident = unique_arg_field("yes", &mut used_fields);
         bindings.push(FieldBinding {
+            param_type: String::new(),
+            default: None,
             field_ident,
             clap_long: Some("yes".to_string()),
             rust_type: RustArgType::BoolFlag,
@@ -3354,6 +3759,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
     {
         let field_ident = unique_arg_field("file", &mut used_fields);
         bindings.push(FieldBinding {
+            param_type: String::new(),
+            default: None,
             field_ident,
             clap_long: Some("file".to_string()),
             rust_type: RustArgType::StringOpt,
@@ -3368,6 +3775,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
     if ep.effects == Effects::NonIdempotent && used_flags.insert("idempotency-key".to_string()) {
         let field_ident = unique_arg_field("idempotency-key", &mut used_fields);
         bindings.push(FieldBinding {
+            param_type: String::new(),
+            default: None,
             field_ident,
             clap_long: Some("idempotency-key".to_string()),
             rust_type: RustArgType::StringOpt,
@@ -3425,6 +3834,15 @@ fn emit_endpoint_struct_and_handler(
             (Some(long), _) => format!("#[arg(long = {}, help = {help_lit})]", rust_str_lit(long)),
             (None, _) => format!("#[arg(help = {help_lit})]"),
         };
+        let attr = match &b.default {
+            Some(default) => {
+                let text = default
+                    .as_str()
+                    .map_or_else(|| default.to_string(), str::to_string);
+                attr.replacen("#[arg(", &format!("#[arg(default_value = {}, ", rust_str_lit(&text)), 1)
+            }
+            None => attr,
+        };
         arg_structs.push_str(&format!("    {attr}\n    {}: {ty_str},\n", b.field_ident));
     }
     arg_structs.push_str("}\n\n");
@@ -3448,15 +3866,23 @@ fn emit_endpoint_struct_and_handler(
             }
         )
     });
-    let has_body_params = plan.bindings.iter().any(|b| {
-        matches!(
-            b.kind,
-            BindingKind::Param {
-                location: ParamLocation::Body,
-                ..
-            }
-        )
-    });
+    let body_constants: Vec<(&str, String)> = ep
+        .params
+        .iter()
+        .filter(|p| p.param_type == "const" && p.location == ParamLocation::Body)
+        .filter_map(|p| p.default.as_ref().map(|d| (p.name.as_str(), d.to_string())))
+        .collect();
+    let has_body_params = !body_constants.is_empty()
+        || plan.bindings.iter().any(|b| {
+            matches!(
+                b.kind,
+                BindingKind::Secret { .. }
+                    | BindingKind::Param {
+                        location: ParamLocation::Body,
+                        ..
+                    }
+            )
+        });
 
     let mut body = String::new();
     body.push_str(&format!(
@@ -3482,6 +3908,13 @@ fn emit_endpoint_struct_and_handler(
     body.push_str("    let mut cookies: Vec<String> = Vec::new();\n");
     if has_body_params {
         body.push_str("    let mut body_map: serde_json::Map<String, Value> = serde_json::Map::new();\n");
+        for (name, json_text) in &body_constants {
+            body.push_str(&format!(
+                "    runtime::body_set(&mut body_map, {}, serde_json::from_str({}).unwrap_or(Value::Null));\n",
+                rust_str_lit(name),
+                rust_str_lit(json_text)
+            ));
+        }
     }
 
     for (hk, hv) in &ep.static_headers {
@@ -3494,14 +3927,38 @@ fn emit_endpoint_struct_and_handler(
 
     body.push_str("    apply_auth_to_request(&mut headers, &mut query_pairs, &mut cookies);\n");
 
-    let mut dry_run_field: Option<String> = None;
+    let dry_run_field: Option<String> = plan
+        .bindings
+        .iter()
+        .find(|b| matches!(b.kind, BindingKind::DryRun))
+        .map(|b| b.field_ident.clone());
     let mut yes_field: Option<String> = None;
     let mut fields_field: Option<String> = None;
     let mut idem_field: Option<String> = None;
 
     for b in &plan.bindings {
         match &b.kind {
-            BindingKind::DryRun => dry_run_field = Some(b.field_ident.clone()),
+            BindingKind::DryRun => {}
+            BindingKind::Secret { targets, required } => {
+                let f = &b.field_ident;
+                let flag = b.clap_long.as_deref().unwrap_or_default();
+                let label = rust_str_lit(flag.trim_end_matches("-stdin"));
+                let guard = if *required { "true".to_string() } else { format!("args.{f}") };
+                let preview = dry_run_field
+                    .as_ref()
+                    .map_or_else(|| "false".to_string(), |d| format!("args.{d}"));
+                body.push_str(&format!(
+                    "    if {guard} {{\n        let secret = if {preview} {{\n            None\n        }} else {{\n            Some(secrets::read_secret({label}, args.{f}, global.no_input)?)\n        }};\n"
+                ));
+                for (name, md5) in targets {
+                    let value = if *md5 { "secrets::md5_hex(s)" } else { "s.clone()" };
+                    body.push_str(&format!(
+                        "        runtime::body_set(&mut body_map, {}, Value::String(secret.as_ref().map_or_else(|| \"<REDACTED>\".to_string(), |s| {value})));\n",
+                        rust_str_lit(name)
+                    ));
+                }
+                body.push_str("    }\n");
+            }
             BindingKind::Yes => yes_field = Some(b.field_ident.clone()),
             BindingKind::Fields => fields_field = Some(b.field_ident.clone()),
             BindingKind::IdempotencyKey => idem_field = Some(b.field_ident.clone()),
@@ -3531,6 +3988,15 @@ fn emit_endpoint_struct_and_handler(
                                 "    path = path.replace({placeholder_lit}, &runtime::percent_encode(&args.{f}.to_string()));\n"
                             ));
                         }
+                    }
+                    ParamLocation::Query if matches!(b.param_type.as_str(), "string[]" | "query_string") => {
+                        let push = if b.param_type == "string[]" {
+                            format!("for item in v.split(',').filter(|s| !s.is_empty()) {{\n            query_pairs.push(({wire_lit}.to_string(), item.to_string()));\n        }}")
+                        } else {
+                            "query_pairs.extend(runtime::parse_query_string(v));".to_string()
+                        };
+                        let source = if is_opt { format!("&args.{f}") } else { format!("Some(&args.{f})") };
+                        body.push_str(&format!("    if let Some(v) = {source} {{\n        {push}\n    }}\n"));
                     }
                     ParamLocation::Query => {
                         if is_opt {
@@ -3566,13 +4032,27 @@ fn emit_endpoint_struct_and_handler(
                         }
                     }
                     ParamLocation::Body => {
+                        let flag_lit = rust_str_lit(&format!("--{}", b.clap_long.as_deref().unwrap_or(f)));
+                        let set = match b.param_type.as_str() {
+                            "json_body" => format!("body_map.extend(runtime::parse_json_object({flag_lit}, v)?);"),
+                            other => {
+                                let value = match other {
+                                    "json" => "runtime::json_or_string(v)".to_string(),
+                                    "object" => format!("Value::Object(runtime::parse_json_object({flag_lit}, v)?)"),
+                                    "array" => format!("runtime::parse_json_array({flag_lit}, v)?"),
+                                    "file" => "Value::String(format!(\"@{}\", v.trim_start_matches('@')))".to_string(),
+                                    _ => "json!(v)".to_string(),
+                                };
+                                format!("runtime::body_set(&mut body_map, {wire_lit}, {value});")
+                            }
+                        };
                         if is_opt {
                             body.push_str(&format!(
-                                "    if let Some(ref v) = args.{f} {{\n        body_map.insert({wire_lit}.to_string(), json!(v));\n    }}\n"
+                                "    if let Some(ref v) = args.{f} {{\n        {set}\n    }}\n"
                             ));
                         } else {
                             body.push_str(&format!(
-                                "    body_map.insert({wire_lit}.to_string(), json!(args.{f}));\n"
+                                "    {{\n        let v = &args.{f};\n        {set}\n    }}\n"
                             ));
                         }
                     }
@@ -3627,20 +4107,28 @@ fn emit_endpoint_struct_and_handler(
             "    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"accept\")) {\n        headers.push((\"Accept\".to_string(), \"text/event-stream\".to_string()));\n    }\n",
         );
     }
+    let sends_empty_object = matches!(ep.method.as_str(), "POST" | "PUT" | "PATCH")
+        && ep
+            .media_type
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("application/json"));
     if has_body_params {
         if is_multipart {
             body.push_str(
-                "    let (body_val, raw_body_val) = if body_map.is_empty() {\n        (None, None)\n    } else {\n        let boundary = \"----cli-anything-boundary\";\n        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"content-type\")) {\n            headers.push((\"Content-Type\".to_string(), format!(\"multipart/form-data; boundary={boundary}\")));\n        }\n        let form_fields: Vec<(String, String)> = body_map\n            .iter()\n            .map(|(k, v)| {\n                let s = match v {\n                    Value::String(st) => st.clone(),\n                    other => other.to_string(),\n                };\n                (k.clone(), s)\n            })\n            .collect();\n        let raw_bytes = runtime::build_multipart_body(&form_fields, boundary)?;\n        (Some(Value::Object(body_map)), Some(raw_bytes))\n    };\n",
+                "    let (body_val, raw_body_val) = if body_map.is_empty() {\n        (None, None)\n    } else {\n        let boundary = \"----cli-anything-boundary\";\n        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"content-type\")) {\n            headers.push((\"Content-Type\".to_string(), format!(\"multipart/form-data; boundary={boundary}\")));\n        }\n        let form_fields: Vec<(String, String)> = body_map\n            .iter()\n            .flat_map(|(k, v)| runtime::form_values(k, v))\n            .collect();\n        let raw_bytes = runtime::build_multipart_body(&form_fields, boundary)?;\n        (Some(Value::Object(body_map)), Some(raw_bytes))\n    };\n",
             );
         } else if is_form_urlencoded {
             body.push_str(
                 "    let (body_val, raw_body_val) = if body_map.is_empty() {\n        (None, None)\n    } else {\n        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"content-type\")) {\n            headers.push((\"Content-Type\".to_string(), \"application/x-www-form-urlencoded\".to_string()));\n        }\n        let form_fields: Vec<(String, String)> = body_map\n            .iter()\n            .map(|(k, v)| {\n                let s = match v {\n                    Value::String(st) => st.clone(),\n                    other => other.to_string(),\n                };\n                (k.clone(), s)\n            })\n            .collect();\n        let raw_bytes = runtime::build_form_urlencoded_body(&form_fields);\n        (Some(Value::Object(body_map)), Some(raw_bytes))\n    };\n",
             );
         } else {
-            body.push_str(
-                "    let raw_body_val: Option<Vec<u8>> = None;\n    let body_val = if body_map.is_empty() {\n        None\n    } else {\n        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"content-type\")) {\n            headers.push((\"Content-Type\".to_string(), \"application/json\".to_string()));\n        }\n        Some(Value::Object(body_map))\n    };\n",
-            );
+            let empty = if sends_empty_object { "false" } else { "body_map.is_empty()" };
+            body.push_str(&format!(
+                "    let raw_body_val: Option<Vec<u8>> = None;\n    let body_val = if {empty} {{\n        None\n    }} else {{\n        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"content-type\")) {{\n            headers.push((\"Content-Type\".to_string(), \"application/json\".to_string()));\n        }}\n        Some(Value::Object(body_map))\n    }};\n",
+            ));
         }
+    } else if sends_empty_object {
+        body.push_str("    headers.push((\"Content-Type\".to_string(), \"application/json\".to_string()));\n    let body_val: Option<Value> = Some(json!({}));\n    let raw_body_val: Option<Vec<u8>> = None;\n");
     } else {
         body.push_str("    let body_val: Option<Value> = None;\n    let raw_body_val: Option<Vec<u8>> = None;\n");
     }
@@ -3679,7 +4167,7 @@ fn emit_endpoint_struct_and_handler(
         "false"
     };
     body.push_str(&format!(
-        "    let _ = has_idem_key;\n    let resp = runtime::execute_http11(&req, {non_idemp_flag})?;\n    if let Some(err) = runtime::map_http_status_error(&resp) {{\n        return Err(err);\n    }}\n"
+        "    let _ = has_idem_key;\n    let resp = runtime::execute_http11(&req, {non_idemp_flag})?;\n    runtime::auth_store_update_cookies(CLI_NAME, &resp.headers);\n    if let Some(err) = runtime::map_http_status_error(&resp) {{\n        return Err(err);\n    }}\n"
     ));
 
     match ep.output_kind {
@@ -3742,7 +4230,9 @@ fn primary_auth_env_var(auth: &AuthFlow, env_prefix: &str) -> String {
         AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => {
             format!("{env_prefix}_TOKEN")
         }
-        AuthFlow::BrowserSession { .. } => format!("{env_prefix}_COOKIE"),
+        AuthFlow::BrowserSession { .. } | AuthFlow::PasswordLogin { .. } => {
+            format!("{env_prefix}_COOKIE")
+        }
         AuthFlow::MutualTls { cert_env_var, .. } => cert_env_var.clone(),
         AuthFlow::HmacSigning { .. } => format!("{env_prefix}_API_SECRET"),
     };
@@ -3762,7 +4252,7 @@ fn render_single_auth_env_check_expr(auth: &AuthFlow, env_prefix: &str) -> Strin
             "std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())",
             rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_TOKEN")))
         ),
-        AuthFlow::BrowserSession { .. } => format!(
+        AuthFlow::BrowserSession { .. } | AuthFlow::PasswordLogin { .. } => format!(
             "std::env::var({}).ok().is_some_and(|v| !v.trim().is_empty())",
             rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_COOKIE")))
         ),
@@ -3914,6 +4404,12 @@ fn render_single_auth_env_apply(auth: &AuthFlow, env_prefix: &str) -> String {
                 ParamLocation::Path | ParamLocation::Body => String::new(),
             }
         }
+        AuthFlow::PasswordLogin { .. } => {
+            let cookie_env = rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_COOKIE")));
+            format!(
+                "    if let Some(cookie) = std::env::var({cookie_env}).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {{\n        cookies.push(cookie);\n        return;\n    }}\n"
+            )
+        }
         AuthFlow::BrowserSession { csrf_header, .. } => {
             let cookie_env = rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_COOKIE")));
             let csrf_block = if let Some(csrf) = csrf_header {
@@ -3959,6 +4455,10 @@ fn render_stored_token_apply(primary: &AuthFlow, env_prefix: &str) -> String {
                 ),
                 ParamLocation::Path | ParamLocation::Body => String::new(),
             }
+        }
+        // Session credentials go only to the origin that issued them.
+        AuthFlow::PasswordLogin { .. } => {
+            "    if let Some((_, entry)) = runtime::auth_store_entry(CLI_NAME, None)\n        && entry.get(\"base_url\").and_then(Value::as_str) == Some(effective_base_url().as_str())\n        && let Some(tok) = entry.get(\"token\").and_then(Value::as_str).filter(|t| !t.is_empty())\n    {\n        if entry.get(\"session\").and_then(Value::as_str) == Some(\"bearer\") {\n            headers.push((\"Authorization\".to_string(), format!(\"Bearer {tok}\")));\n        } else {\n            cookies.push(tok.to_string());\n        }\n    }\n".to_string()
         }
         AuthFlow::BrowserSession { csrf_header, .. } => {
             let csrf_block = if let Some(csrf) = csrf_header {
@@ -4015,6 +4515,216 @@ fn render_auth_apply_fn(primary: &AuthFlow, alternatives: &[&AuthFlow], env_pref
     }
     body.push_str(&render_stored_token_apply(primary, env_prefix));
     format!("{sig}{body}}}\n")
+}
+
+const SECRETS_MODULE: &str = r##"
+mod secrets {
+    use super::runtime::{CliError, ErrorKind};
+    use std::io::{BufRead, IsTerminal};
+
+    /// Reads one line of stdin when `from_stdin`, otherwise prompts without echo.
+    pub fn read_secret(label: &str, from_stdin: bool, no_input: bool) -> Result<String, CliError> {
+        let io_err = |e: std::io::Error| {
+            CliError::new(ErrorKind::Internal, format!("failed reading {label}: {e}"))
+        };
+        let raw = if from_stdin {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line).map_err(io_err)?;
+            line
+        } else if !no_input && std::io::stdin().is_terminal() {
+            // Exiting on a pasted leading newline would hand the rest of the secret to the shell.
+            let mut line = String::new();
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    eprintln!("nothing received; many terminals paste with Ctrl+Shift+V");
+                }
+                line = rpassword::prompt_password(format!("{label}: ")).map_err(io_err)?;
+                if !line.is_empty() {
+                    break;
+                }
+            }
+            line
+        } else {
+            return Err(CliError::new(
+                ErrorKind::TtyRequired,
+                format!("{label} required, but no TTY is available to prompt on"),
+            )
+            .with_hint(format!("Pipe it on stdin and pass --{label}-stdin")));
+        };
+        let secret = raw.trim_end_matches(['\r', '\n']).to_string();
+        if secret.is_empty() {
+            return Err(CliError::new(ErrorKind::Usage, format!("empty {label}")));
+        }
+        Ok(secret)
+    }
+
+    /// Some APIs accept only the MD5 of a password; this is their wire format, not storage.
+    #[allow(dead_code)]
+    pub fn md5_hex(input: &str) -> String {
+        format!("{:x}", md5::compute(input.as_bytes()))
+    }
+}
+"##;
+
+/// Renders `auth login` for [`AuthFlow::PasswordLogin`].
+fn render_password_login_fn(flow: &AuthFlow, env_prefix: &str) -> String {
+    let AuthFlow::PasswordLogin {
+        login_path,
+        username_field,
+        password_field,
+        password_md5,
+        static_fields,
+        bearer,
+    } = flow
+    else {
+        return String::new();
+    };
+    let user_env = rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_USERNAME")));
+    let pass_env = rust_str_lit(&sanitize_env_var(&format!("{env_prefix}_PASSWORD")));
+    let path_lit = rust_str_lit(login_path);
+    let user_field = rust_str_lit(username_field);
+    let pass_field = rust_str_lit(password_field);
+    let wire_password = if *password_md5 {
+        "secrets::md5_hex(&password)"
+    } else {
+        "password"
+    };
+    let bearer_arm = if *bearer { "Some(tok)" } else { "Some(tok) if cookies.is_empty()" };
+    let statics: String = static_fields
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "    runtime::body_set(&mut body, {}, serde_json::from_str({}).unwrap_or(Value::Null));\n",
+                rust_str_lit(name),
+                rust_str_lit(&value.to_string())
+            )
+        })
+        .collect();
+    format!(
+        r##"
+fn handle_password_login(
+    username: Option<String>,
+    password_stdin: bool,
+    profile: &str,
+    global: &GlobalOpts,
+) -> Result<runtime::CommandOutput, runtime::CliError> {{
+    let env_value = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let username = match username.or_else(|| env_value({user_env})) {{
+        Some(u) => u,
+        None if runtime::tui_enabled(global.no_input) && std::io::stdin().is_terminal() => {{
+            eprint!("username: ");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).map_err(|e| {{
+                runtime::CliError::new(runtime::ErrorKind::Internal, format!("failed reading username: {{e}}"))
+            }})?;
+            line.trim().to_string()
+        }}
+        None => {{
+            return Err(runtime::CliError::new(runtime::ErrorKind::Usage, "username required")
+                .with_hint(auth_login_hint(PRIMARY_AUTH_SCHEME)));
+        }}
+    }};
+    let password = match env_value({pass_env}) {{
+        Some(p) if !password_stdin => p,
+        _ => secrets::read_secret("password", password_stdin, global.no_input)?,
+    }};
+    let mut body = serde_json::Map::new();
+{statics}    runtime::body_set(&mut body, {user_field}, Value::String(username));
+    runtime::body_set(&mut body, {pass_field}, Value::String({wire_password}));
+    let base_url = effective_base_url();
+    let req = runtime::WireRequestSpec {{
+        command: "auth login",
+        method: "POST",
+        base_url: base_url.clone(),
+        path_and_query: {path_lit}.to_string(),
+        headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+        body: Some(Value::Object(body)),
+        raw_body: None,
+    }};
+    let resp = runtime::execute_http11(&req, true)?;
+    if matches!(resp.status, 401 | 403) {{
+        return Err(runtime::CliError::new(
+            runtime::ErrorKind::Auth,
+            format!("login rejected (HTTP {{}}): check username and password", resp.status),
+        ));
+    }}
+    if let Some(err) = runtime::map_http_status_error(&resp) {{
+        return Err(err);
+    }}
+
+    let reply: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    let access_token = [&reply, &reply["data"]].into_iter().find_map(|v| {{
+        ["accessToken", "access_token", "token", "jwt"]
+            .iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str))
+    }});
+    let cookies = runtime::merge_set_cookies("", &resp.headers);
+    let (session, credential) = match access_token {{
+        {bearer_arm} => ("bearer", tok.to_string()),
+        _ => ("cookie", cookies),
+    }};
+    if credential.is_empty() {{
+        return Err(runtime::CliError::new(
+            runtime::ErrorKind::Auth,
+            "login succeeded but the response carried no session cookie or token",
+        ));
+    }}
+    let claims = access_token.map(jwt_claims).unwrap_or(Value::Null);
+    let mut entry = json!({{
+        "token": credential,
+        "auth_kind": PRIMARY_AUTH_SCHEME,
+        "session": session,
+        "base_url": base_url,
+    }});
+    if let Some(obj) = entry.as_object_mut()
+        && !claims.is_null()
+    {{
+        obj.insert("claims".to_string(), claims.clone());
+    }}
+    runtime::auth_store_save_entry(CLI_NAME, profile, entry)?;
+    Ok(runtime::CommandOutput::Data(json!({{
+        "authenticated": true,
+        "profile": profile,
+        "auth_kind": PRIMARY_AUTH_SCHEME,
+        "session": session,
+        "claims": claims,
+    }})))
+}}
+
+/// Scalar claims of a JWT (user id, username, expiry), unverified and for display only.
+fn jwt_claims(token: &str) -> Value {{
+    let Some(payload) = token.split('.').nth(1) else {{
+        return Value::Null;
+    }};
+    let mut bytes = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in payload.bytes() {{
+        let v = match c {{
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => continue,
+        }};
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {{
+            bits -= 8;
+            bytes.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }}
+    }}
+    match serde_json::from_slice(&bytes) {{
+        Ok(Value::Object(mut map)) => {{
+            map.retain(|_, v| !v.is_object() && !v.is_array());
+            Value::Object(map)
+        }}
+        _ => Value::Null,
+    }}
+}}
+"##
+    )
 }
 
 /// Renders `generated/tests/conformance.rs` verifying embedded `schema` JSON and `--help` mentions `schema`.
@@ -4273,6 +4983,7 @@ mod tests {
         let mut params: Vec<ParamSpec> = colliding_names
             .iter()
             .map(|name| ParamSpec {
+                default: None,
                 name: (*name).to_string(),
                 cli_flag: format!("--{name}"),
                 location: ParamLocation::Query,
@@ -4283,6 +4994,7 @@ mod tests {
             .collect();
         // Also add a duplicate parameter name to ensure disambiguation instead of dropping.
         params.push(ParamSpec {
+            default: None,
             name: "output".to_string(),
             cli_flag: "--output".to_string(),
             location: ParamLocation::Header,
@@ -4358,6 +5070,7 @@ mod tests {
             static_headers: Vec::new(),
             params: vec![
                 ParamSpec {
+                    default: None,
                     name: "user".to_string(),
                     cli_flag: "--user".to_string(),
                     location: ParamLocation::Path,
@@ -4366,6 +5079,7 @@ mod tests {
                     description: None,
                 },
                 ParamSpec {
+                    default: None,
                     name: "passwd".to_string(),
                     cli_flag: "--passwd".to_string(),
                     location: ParamLocation::Path,

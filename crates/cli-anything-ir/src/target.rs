@@ -62,6 +62,22 @@ pub enum AuthFlow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         csrf_header: Option<String>,
     },
+    /// Username/password form posted to `login_path`. The session is the cookies the response sets,
+    /// or the token in its body when it sets none (or when `bearer` is true).
+    PasswordLogin {
+        login_path: String,
+        /// Body field names, as RFC 6901 JSON pointers.
+        username_field: String,
+        password_field: String,
+        /// Send the lowercase hex MD5 of the password instead of the password.
+        #[serde(default)]
+        password_md5: bool,
+        /// Literal body fields the login request also carries.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        static_fields: Vec<(String, serde_json::Value)>,
+        #[serde(default)]
+        bearer: bool,
+    },
     MutualTls {
         cert_env_var: String,
         key_env_var: String,
@@ -84,6 +100,17 @@ pub enum ParamLocation {
 }
 
 /// Parameter specification for an endpoint/command.
+///
+/// A `Body` parameter whose `name` starts with `/` is an RFC 6901 JSON pointer into the request body;
+/// any other name is a top-level field. Besides the JSON Schema scalar types, `param_type` may be:
+///
+/// - `json`: parsed as JSON when valid, otherwise sent as a string
+/// - `object`, `array`: JSON text (`array` also accepts a comma-separated list)
+/// - `json_body`: the whole request body as JSON text; more specific fields override it
+/// - `query_string`: raw `k=v&k=v` pairs appended to the query
+/// - `file`: path of a multipart upload
+/// - `secret`, `secret_md5`: read from stdin or a TTY prompt, never from argv; `cli_flag` is a boolean
+/// - `const`: always sent as `default`, with no flag
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParamSpec {
     pub name: String,
@@ -94,6 +121,9 @@ pub struct ParamSpec {
     pub required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Value sent when the flag is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
 }
 
 /// Discovered API/IPC endpoint mapped into a CLI command.

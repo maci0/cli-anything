@@ -600,6 +600,7 @@ fn push_electron_ipc_endpoint(
         idempotency_header: None,
         static_headers: Vec::new(),
         params: vec![ParamSpec {
+            default: None,
             name: "payload".to_string(),
             cli_flag: "--payload".to_string(),
             location: ParamLocation::Body,
@@ -674,6 +675,7 @@ fn push_tauri_ipc_endpoint(
         idempotency_header: None,
         static_headers: Vec::new(),
         params: vec![ParamSpec {
+            default: None,
             name: "payload".to_string(),
             cli_flag: "--payload".to_string(),
             location: ParamLocation::Body,
@@ -1416,6 +1418,7 @@ fn synthesize_from_macos_bundle_parts(
             idempotency_header: None,
             static_headers: Vec::new(),
             params: vec![ParamSpec {
+                default: None,
                 name: "url".to_string(),
                 cli_flag: "--url".to_string(),
                 location: ParamLocation::Body,
@@ -3883,6 +3886,7 @@ fn push_native_binary_http_endpoint(
         if let Some(param_raw) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             let cli_flag = unique_param_flag(param_raw, &mut seen_flags);
             params.push(ParamSpec {
+                default: None,
                 name: param_raw.to_string(),
                 cli_flag,
                 location: ParamLocation::Path,
@@ -4943,6 +4947,7 @@ pub fn synthesize_from_dbus_xml(
                 } else {
                     let cli_flag = unique_param_flag(&arg_name, &mut seen_flags);
                     params.push(ParamSpec {
+                        default: None,
                         cli_flag,
                         name: arg_name,
                         location: ParamLocation::Body,
@@ -5111,6 +5116,7 @@ pub fn synthesize_from_sdef_xml(
             let optional = attr_value(d_attrs, "optional").is_some_and(|v| v == "yes");
             let cli_flag = unique_param_flag("target", &mut seen_flags);
             params.push(ParamSpec {
+                default: None,
                 name: "target".to_string(),
                 cli_flag,
                 location: ParamLocation::Body,
@@ -5130,6 +5136,7 @@ pub fn synthesize_from_sdef_xml(
             let optional = attr_value(p_attrs, "optional").is_some_and(|v| v == "yes");
             let cli_flag = unique_param_flag(&pname, &mut seen_flags);
             params.push(ParamSpec {
+                default: None,
                 cli_flag,
                 name: pname,
                 location: ParamLocation::Body,
@@ -8655,6 +8662,7 @@ pub fn synthesize_from_dmg_bytes(
             idempotency_header: None,
             static_headers: Vec::new(),
             params: vec![ParamSpec {
+                default: None,
                 name: "url".to_string(),
                 cli_flag: "--url".to_string(),
                 location: ParamLocation::Body,

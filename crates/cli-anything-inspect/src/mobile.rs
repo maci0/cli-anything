@@ -953,6 +953,7 @@ fn extract_path_params(path_template: &str) -> Vec<ParamSpec> {
         let cli_flag = format!("--{flag_name}");
         if seen_flags.insert(cli_flag.clone()) {
             params.push(ParamSpec {
+                default: None,
                 name: inner.to_string(),
                 cli_flag,
                 location: ParamLocation::Path,

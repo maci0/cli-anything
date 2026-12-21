@@ -486,7 +486,9 @@ fn compact_auth_env_token(auth: &AuthFlow, env_prefix: &str) -> Option<String> {
         AuthFlow::OAuth2Pkce { .. } | AuthFlow::OAuth2DeviceCode { .. } => {
             Some(format!("`{env_prefix}_TOKEN`"))
         }
-        AuthFlow::BrowserSession { .. } => Some(format!("`{env_prefix}_COOKIE`")),
+        AuthFlow::BrowserSession { .. } | AuthFlow::PasswordLogin { .. } => {
+            Some(format!("`{env_prefix}_COOKIE`"))
+        }
         AuthFlow::MutualTls {
             cert_env_var,
             key_env_var,
@@ -496,6 +498,11 @@ fn compact_auth_env_token(auth: &AuthFlow, env_prefix: &str) -> Option<String> {
 }
 
 fn render_compact_auth_line(target: &TargetSpec, cli: &str, env_prefix: &str) -> Option<String> {
+    if matches!(target.auth, AuthFlow::PasswordLogin { .. }) {
+        return Some(format!(
+            "Auth: `{cli} auth login --username <user> --password-stdin`. Check: `{cli} auth status`."
+        ));
+    }
     let mut env_tokens: Vec<String> = Vec::new();
     if let Some(tok) = compact_auth_env_token(&target.auth, env_prefix) {
         env_tokens.push(tok);
@@ -560,6 +567,18 @@ fn append_workflow_auth_rows(
                 out.push_str(&format!(
                     "| `{var}` | OAuth2 access token{suffix} (token endpoint: `{token_url}`) |\n"
                 ));
+            }
+        }
+        AuthFlow::PasswordLogin { login_path, .. } => {
+            for (name, meaning) in [
+                ("USERNAME", "Default username for `auth login`"),
+                ("PASSWORD", "Password for `auth login` when `--password-stdin` is absent"),
+                ("COOKIE", "Session cookie header overriding the stored session"),
+            ] {
+                let var = format!("{env_prefix}_{name}");
+                if seen_vars.insert(var.clone()) {
+                    out.push_str(&format!("| `{var}` | {meaning}{suffix} (`{login_path}`) |\n"));
+                }
             }
         }
         AuthFlow::BrowserSession { csrf_header, .. } => {

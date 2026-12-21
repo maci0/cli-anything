@@ -9,6 +9,7 @@ pub mod fuse;
 pub mod graphql;
 pub mod ipc_pipes;
 pub mod js_ast;
+pub mod js_shapes;
 pub mod mobile;
 pub mod taint;
 pub mod web_frontend;
@@ -1829,6 +1830,7 @@ fn extract_schema_body_params(
                 .map(ToString::to_string)
                 .or_else(|| Some(format!("JSON request body field '{prop_name}'")));
             params.push(ParamSpec {
+                default: None,
                 name: prop_name.clone(),
                 cli_flag: flag,
                 location: ParamLocation::Body,
@@ -1880,6 +1882,7 @@ fn extract_openapi_params(
             .and_then(serde_json::Value::as_str)
             .map(ToString::to_string);
         params.push(ParamSpec {
+            default: None,
             name: name.to_string(),
             cli_flag: flag,
             location: ParamLocation::Path,
@@ -1895,6 +1898,7 @@ fn extract_openapi_params(
             let flag = to_kebab_flag(inner);
             if seen_flags.insert(flag.clone()) {
                 params.push(ParamSpec {
+                    default: None,
                     name: inner.to_string(),
                     cli_flag: flag,
                     location: ParamLocation::Path,
@@ -1936,6 +1940,7 @@ fn extract_openapi_params(
                     .and_then(serde_json::Value::as_str)
                     .map(ToString::to_string);
                 params.push(ParamSpec {
+                    default: None,
                     name: name.to_string(),
                     cli_flag: flag,
                     location,
@@ -1968,6 +1973,7 @@ fn extract_openapi_params(
                     .and_then(serde_json::Value::as_str)
                     .map(ToString::to_string);
                 params.push(ParamSpec {
+                    default: None,
                     name: name.to_string(),
                     cli_flag: flag,
                     location: ParamLocation::Body,
@@ -2001,6 +2007,7 @@ fn extract_openapi_params(
                             .map(ToString::to_string)
                             .or_else(|| Some(format!("Request body parameter '{name}'")));
                         params.push(ParamSpec {
+                            default: None,
                             name: name.to_string(),
                             cli_flag: flag,
                             location: ParamLocation::Body,
@@ -2561,6 +2568,7 @@ fn extract_params(
             let flag = format!("--{}", inner.replace('_', "-"));
             if seen.insert(flag.clone()) {
                 params.push(ParamSpec {
+                    default: None,
                     name: inner.to_string(),
                     cli_flag: flag,
                     location: ParamLocation::Path,
@@ -2585,6 +2593,7 @@ fn extract_params(
                         "string"
                     };
                     params.push(ParamSpec {
+                        default: None,
                         name: k.into_owned(),
                         cli_flag: flag,
                         location: ParamLocation::Query,
@@ -2610,6 +2619,7 @@ fn extract_params(
                         _ => "string",
                     };
                     params.push(ParamSpec {
+                        default: None,
                         name: k.clone(),
                         cli_flag: flag,
                         location: ParamLocation::Body,
@@ -2631,6 +2641,7 @@ fn extract_params(
                 let name = flag.trim_start_matches('-').replace('-', "_");
                 let ptype = if flag == "--cursor" { "string" } else { "integer" };
                 params.push(ParamSpec {
+                    default: None,
                     name,
                     cli_flag: flag.clone(),
                     location: ParamLocation::Query,
@@ -3856,6 +3867,7 @@ fn synthesize_from_graphql_introspection_value(
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
                     params.push(ParamSpec {
+                        default: None,
                         name: arg_name.to_string(),
                         cli_flag: flag,
                         location: ParamLocation::Body,
@@ -4223,6 +4235,7 @@ fn walk_postman_items(
                 let flag = to_kebab_flag(k);
                 if seen_flags.insert(flag.clone()) {
                     params.push(ParamSpec {
+                        default: None,
                         name: k.to_string(),
                         cli_flag: flag,
                         location: ParamLocation::Path,
@@ -4241,6 +4254,7 @@ fn walk_postman_items(
                 let flag = to_kebab_flag(inner);
                 if seen_flags.insert(flag.clone()) {
                     params.push(ParamSpec {
+                        default: None,
                         name: inner.to_string(),
                         cli_flag: flag,
                         location: ParamLocation::Path,
@@ -4270,6 +4284,7 @@ fn walk_postman_items(
                 let flag = to_kebab_flag(k);
                 if seen_flags.insert(flag.clone()) {
                     params.push(ParamSpec {
+                        default: None,
                         name: k.to_string(),
                         cli_flag: flag,
                         location: ParamLocation::Query,
@@ -4287,6 +4302,7 @@ fn walk_postman_items(
                 let flag = to_kebab_flag(&k);
                 if seen_flags.insert(flag.clone()) {
                     params.push(ParamSpec {
+                        default: None,
                         name: k.into_owned(),
                         cli_flag: flag,
                         location: ParamLocation::Query,
@@ -4361,6 +4377,7 @@ fn walk_postman_items(
                                     _ => "string",
                                 };
                                 params.push(ParamSpec {
+                                    default: None,
                                     name: bk,
                                     cli_flag: flag,
                                     location: ParamLocation::Body,
@@ -4384,6 +4401,7 @@ fn walk_postman_items(
                             let flag = to_kebab_flag(fk);
                             if seen_flags.insert(flag.clone()) {
                                 params.push(ParamSpec {
+                                    default: None,
                                     name: fk.to_string(),
                                     cli_flag: flag,
                                     location: ParamLocation::Body,
@@ -4406,6 +4424,7 @@ fn walk_postman_items(
                             let flag = to_kebab_flag(fk);
                             if seen_flags.insert(flag.clone()) {
                                 params.push(ParamSpec {
+                                    default: None,
                                     name: fk.to_string(),
                                     cli_flag: flag,
                                     location: ParamLocation::Body,
@@ -4816,6 +4835,7 @@ pub fn synthesize_from_proto(
                     let flag = to_kebab_flag(inner);
                     if seen_flags.insert(flag.clone()) {
                         params.push(ParamSpec {
+                            default: None,
                             name: inner.to_string(),
                             cli_flag: flag,
                             location: ParamLocation::Path,
@@ -4837,6 +4857,7 @@ pub fn synthesize_from_proto(
                     let flag = to_kebab_flag(fname);
                     if seen_flags.insert(flag.clone()) {
                         params.push(ParamSpec {
+                            default: None,
                             name: fname.clone(),
                             cli_flag: flag,
                             location: loc,
@@ -5240,6 +5261,7 @@ fn extract_asyncapi_channel_params(
                 .to_string();
             if seen.insert(key.to_string()) {
                 params.push(ParamSpec {
+                    default: None,
                     name: key.to_string(),
                     cli_flag: to_kebab_flag(key),
                     location: ParamLocation::Path,
@@ -5261,6 +5283,7 @@ fn extract_asyncapi_channel_params(
         let p_name = after_open[..close].trim();
         if !p_name.is_empty() && seen.insert(p_name.to_string()) {
             params.push(ParamSpec {
+                default: None,
                 name: p_name.to_string(),
                 cli_flag: to_kebab_flag(p_name),
                 location: ParamLocation::Path,
@@ -5342,6 +5365,7 @@ fn extract_asyncapi_payload_params(
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 out.push(ParamSpec {
+                    default: None,
                     name: prop_name.to_string(),
                     cli_flag: flag,
                     location: ParamLocation::Body,
@@ -6210,6 +6234,7 @@ pub fn synthesize_from_wsdl(
         }
 
         let mut params = vec![ParamSpec {
+            default: None,
             name: "SOAPAction".to_string(),
             cli_flag: "--soap-action".to_string(),
             location: ParamLocation::Header,
@@ -6230,6 +6255,7 @@ pub fn synthesize_from_wsdl(
                 let flag = to_kebab_flag(part_name);
                 if seen_flags.insert(flag.clone()) {
                     params.push(ParamSpec {
+                        default: None,
                         name: part_name.clone(),
                         cli_flag: flag,
                         location: ParamLocation::Body,

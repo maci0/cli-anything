@@ -214,6 +214,7 @@ mod tests {
                     ],
                     params: vec![
                         ParamSpec {
+                            default: None,
                             name: "limit".to_string(),
                             cli_flag: "--limit".to_string(),
                             location: ParamLocation::Query,
@@ -222,6 +223,7 @@ mod tests {
                             description: Some("Page size".to_string()),
                         },
                         ParamSpec {
+                            default: None,
                             name: "cursor".to_string(),
                             cli_flag: "--cursor".to_string(),
                             location: ParamLocation::Query,
@@ -272,6 +274,7 @@ mod tests {
                     idempotency_header: None,
                     static_headers: vec![("Accept".to_string(), "application/json".to_string())],
                     params: vec![ParamSpec {
+                        default: None,
                         name: "todo_id".to_string(),
                         cli_flag: "--todo-id".to_string(),
                         location: ParamLocation::Path,
@@ -308,6 +311,7 @@ mod tests {
                     ],
                     params: vec![
                         ParamSpec {
+                            default: None,
                             name: "title".to_string(),
                             cli_flag: "--title".to_string(),
                             location: ParamLocation::Body,
@@ -316,6 +320,7 @@ mod tests {
                             description: Some("Todo title".to_string()),
                         },
                         ParamSpec {
+                            default: None,
                             name: "priority".to_string(),
                             cli_flag: "--priority".to_string(),
                             location: ParamLocation::Body,
@@ -348,6 +353,7 @@ mod tests {
                     idempotency_header: None,
                     static_headers: vec![("Accept".to_string(), "application/json".to_string())],
                     params: vec![ParamSpec {
+                        default: None,
                         name: "todo_id".to_string(),
                         cli_flag: "--todo-id".to_string(),
                         location: ParamLocation::Path,
@@ -578,6 +584,7 @@ mod tests {
         let mut wide_target = sample_todo_target();
         wide_target.endpoints[2].params.extend([
             ParamSpec {
+                default: None,
                 name: "alpha".to_string(),
                 cli_flag: "--alpha".to_string(),
                 location: ParamLocation::Body,
@@ -586,6 +593,7 @@ mod tests {
                 description: None,
             },
             ParamSpec {
+                default: None,
                 name: "beta".to_string(),
                 cli_flag: "--beta".to_string(),
                 location: ParamLocation::Body,
@@ -594,6 +602,7 @@ mod tests {
                 description: None,
             },
             ParamSpec {
+                default: None,
                 name: "gamma".to_string(),
                 cli_flag: "--gamma".to_string(),
                 location: ParamLocation::Body,
@@ -602,6 +611,7 @@ mod tests {
                 description: None,
             },
             ParamSpec {
+                default: None,
                 name: "delta".to_string(),
                 cli_flag: "--delta".to_string(),
                 location: ParamLocation::Body,
@@ -682,6 +692,7 @@ mod tests {
             static_headers: Vec::new(),
             params: vec![
                 ParamSpec {
+                    default: None,
                     name: "type".to_string(),
                     cli_flag: "--type".to_string(),
                     location: ParamLocation::Path,
@@ -690,6 +701,7 @@ mod tests {
                     description: None,
                 },
                 ParamSpec {
+                    default: None,
                     name: "output".to_string(),
                     cli_flag: "--output".to_string(),
                     location: ParamLocation::Query,

@@ -122,6 +122,7 @@ Models legitimate, user-authorized authentication flows declaratively rather tha
 - `None`
 - `ApiKey { placement: Header | Query, name, env_var, keyring_key }`
 - `BearerToken { env_var, keyring_key, refresh_endpoint? }`
+- `PasswordLogin { login_path, username_field, password_field, password_md5, static_fields, bearer }`
 - `OAuth2Pkce { authorize_url, token_url, scopes, redirect_uri, token_refresh }`
 - `OAuth2DeviceCode { device_code_url, token_url, scopes }`
 - `BrowserSession { login_url, cookie_domains, csrf_header?, csrf_cookie?, check_endpoint }` (user authenticates themselves in their own browser; session stored `chmod 600` or OS keyring; bounded 3-step refresh: memory -> reload disk -> fail with structured `auth` error + hint)

@@ -713,7 +713,7 @@ fn extract_nuxt_url_arg(
     None
 }
 
-fn exact_http_verb(name: &str) -> Option<&'static str> {
+pub(crate) fn exact_http_verb(name: &str) -> Option<&'static str> {
     match name {
         "get" => Some("GET"),
         "post" => Some("POST"),
@@ -726,7 +726,7 @@ fn exact_http_verb(name: &str) -> Option<&'static str> {
     }
 }
 
-fn prefixed_http_helper_verb(name: &str) -> Option<&'static str> {
+pub(crate) fn prefixed_http_helper_verb(name: &str) -> Option<&'static str> {
     for (prefix, verb) in [
         ("get", "GET"),
         ("post", "POST"),
@@ -925,7 +925,7 @@ fn render_template_literal(tpl: &TemplateLiteral<'_>, consts: &BTreeMap<String, 
     out
 }
 
-fn extract_placeholder_name(expr: &Expression<'_>) -> String {
+pub(crate) fn extract_placeholder_name(expr: &Expression<'_>) -> String {
     match expr {
         Expression::Identifier(id) => id.name.as_str().to_string(),
         Expression::StaticMemberExpression(m) => m.property.name.as_str().to_string(),
@@ -938,6 +938,11 @@ fn extract_placeholder_name(expr: &Expression<'_>) -> String {
         Expression::ParenthesizedExpression(p) => extract_placeholder_name(&p.expression),
         Expression::TSAsExpression(t) => extract_placeholder_name(&t.expression),
         Expression::TSNonNullExpression(t) => extract_placeholder_name(&t.expression),
+        // `v?.id` is named like `v.id`.
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::StaticMemberExpression(m) => m.property.name.as_str().to_string(),
+            _ => "param".to_string(),
+        },
         _ => "param".to_string(),
     }
 }

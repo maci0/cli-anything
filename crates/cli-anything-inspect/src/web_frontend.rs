@@ -12,6 +12,10 @@ use crate::js_ast::{
     JsEndpointCandidate, JsGraphqlOperation, extract_js_ast_endpoints,
     extract_js_graphql_operations,
 };
+use crate::js_shapes::{
+    FieldShape, FieldType, RequestShape, ShapeCollector, is_password_name, login_constants,
+    login_fields, structural_key,
+};
 use crate::{
     SynthesisBundle, deduplicate_command_paths, derive_command_path, describe_verb,
     infer_cardinality_and_pagination, infer_output_fields, to_kebab_flag,
@@ -80,6 +84,12 @@ pub struct WebFrontendOptions {
     pub timeout_secs: u64,
     pub probe_get: bool,
     pub max_probes: usize,
+    /// Same-origin pages, besides the entry URL, whose scripts are also analyzed.
+    #[serde(default)]
+    pub extra_pages: Vec<String>,
+    /// Path prefixes (`/api/admin`) whose endpoints are left out.
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
 }
 
 impl Default for WebFrontendOptions {
@@ -93,6 +103,8 @@ impl Default for WebFrontendOptions {
             timeout_secs: 15,
             probe_get: false,
             max_probes: 6,
+            extra_pages: Vec::new(),
+            exclude_paths: Vec::new(),
         }
     }
 }
@@ -168,6 +180,9 @@ pub struct WebFrontendReport {
     pub bundles_fetched: Vec<String>,
     pub api_origins: Vec<String>,
     pub endpoints: Vec<JsEndpointCandidate>,
+    /// Query, body, and multipart fields recovered from bundle call sites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_shapes: Vec<RequestShape>,
     pub hydration: HydrationExtraction,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphql_operations: Vec<JsGraphqlOperation>,
@@ -814,12 +829,49 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         ));
     }
 
+    // Route-split apps load most API clients from other pages' chunks.
+    let mut pages = vec![(entry_url.to_string(), html_resp.body.clone())];
+    for raw in &opts.extra_pages {
+        let page = parsed_entry
+            .join(raw)
+            .ok()
+            .filter(|u| u.origin() == parsed_entry.origin())
+            .ok_or_else(|| {
+                ToolError::new(
+                    ErrorKind::Usage,
+                    format!("page '{raw}' is not a path or URL on {entry_origin}"),
+                )
+            })?;
+        let resp = fetcher.fetch(
+            page.as_str(),
+            Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            crawl_cfg.max_bundle_bytes,
+            opts.timeout_secs,
+        )?;
+        check_bot_challenge_with_ctype(
+            page.as_str(),
+            resp.status,
+            resp.content_type.as_deref(),
+            &resp.body,
+        )?;
+        if !(200..300).contains(&resp.status) {
+            return Err(ToolError::new(
+                ErrorKind::Network,
+                format!("page '{page}' returned HTTP {}", resp.status),
+            ));
+        }
+        pages.push((page.to_string(), resp.body));
+    }
+
     let hydration = extract_web_hydration(&html_resp.body);
 
     let mut crawl_stats = WebFrontendCrawlStats::default();
     let mut seen_urls: BTreeSet<String> = BTreeSet::new();
     let mut unique_hop0_urls: Vec<String> = Vec::new();
-    for raw_url in extract_script_urls_raw(entry_url, &html_resp.body) {
+    for raw_url in pages
+        .iter()
+        .flat_map(|(url, html)| extract_script_urls_raw(url, html))
+    {
         let canon = canonicalize_bundle_url(&raw_url);
         if seen_urls.insert(canon.clone()) {
             crawl_stats.bundles_discovered += 1;
@@ -913,6 +965,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     };
     let hop0_initial_cap = crawl_cfg.max_bundles.saturating_sub(hop1_reserve);
 
+    let mut shapes = ShapeCollector::default();
     let mut hop1_chunk_urls: BTreeSet<String> = BTreeSet::new();
     let mut deferred_hop0: Vec<String> = Vec::new();
 
@@ -938,6 +991,8 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             })
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "bundle.js".to_string());
+
+        shapes.add_source(body, &filename);
 
         // (a) Real oxc_parser AST extraction.
         if let Ok(ast_cands) = extract_js_ast_endpoints(body, &filename) {
@@ -1136,9 +1191,53 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         }
     }
 
+    let mut request_shapes: Vec<RequestShape> = Vec::new();
+    for mut shape in shapes.finish() {
+        if let Some((origin_opt, clean_path)) =
+            normalize_and_filter_api_candidate(&shape.path, &entry_origin, &entry_host)
+        {
+            if let Some(origin) = origin_opt
+                && is_valid_api_origin(&origin)
+            {
+                api_origins.insert(origin);
+            }
+            shape.path = clean_path;
+            record_candidate(
+                &mut endpoint_map,
+                shape.method.clone(),
+                shape.path.clone(),
+                format!("ast:{}", shape.operation.as_deref().unwrap_or("call")),
+            );
+            request_shapes.push(shape);
+        }
+    }
+    // A bare string is only a guess at `GET`; drop it once a call site shows the real verb.
+    let resolved: BTreeSet<String> = request_shapes
+        .iter()
+        .map(|s| structural_key(&s.path))
+        .collect();
+    endpoint_map.retain(|(method, path), cand| {
+        let is_guess = cand.call_site.ends_with(":string_literal")
+            || cand.call_site.ends_with(":template_literal");
+        !is_guess
+            || !resolved.contains(&structural_key(path))
+            || request_shapes
+                .iter()
+                .any(|s| s.method == *method && structural_key(&s.path) == structural_key(path))
+    });
+    endpoint_map.retain(|(_, path), _| {
+        !opts.exclude_paths.iter().any(|prefix| {
+            path.strip_prefix(prefix.trim_end_matches('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    });
+
     let endpoints = deduplicate_structural_candidates(endpoint_map.into_values().collect());
     auth_signals.scan_endpoints(&endpoints, &entry_origin);
-    let auth_detected = auth_signals.into_auth_flow("API");
+    let auth_detected = match detect_password_login(&request_shapes, auth_signals.has_bearer_header) {
+        Some(login) => login,
+        None => auth_signals.into_auth_flow("API"),
+    };
     crawl_stats.crawl_elapsed_ms =
         u64::try_from(crawl_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1147,6 +1246,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         bundles_fetched,
         api_origins: api_origins.into_iter().collect(),
         endpoints,
+        request_shapes,
         hydration,
         graphql_operations: graphql_ops.into_iter().collect(),
         auth_detected,
@@ -1897,7 +1997,20 @@ fn extract_minified_bundle_endpoints(
 }
 
 fn normalize_template_placeholders(raw: &str) -> String {
-    let no_query = raw.split(['?', '#']).next().unwrap_or(raw).trim();
+    // Cut the query string, but not at a `?` inside `${a?.id}`.
+    let mut in_expr = false;
+    let cut = raw
+        .char_indices()
+        .find(|&(i, c)| {
+            match c {
+                '{' if raw[..i].ends_with('$') => in_expr = true,
+                '}' => in_expr = false,
+                _ => {}
+            }
+            !in_expr && matches!(c, '?' | '#')
+        })
+        .map_or(raw.len(), |(i, _)| i);
+    let no_query = raw[..cut].trim();
     let mut out = String::with_capacity(no_query.len());
     let mut rest = no_query;
     let mut counter = 0usize;
@@ -2156,6 +2269,8 @@ fn is_minified_param_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (bytes.len() == 1 && bytes[0].is_ascii_alphabetic())
         || (bytes.len() == 2 && bytes[0].is_ascii_uppercase() && bytes[1].is_ascii_digit())
+        // Placeholder for an expression that has no name of its own.
+        || name == "param"
 }
 
 fn semantic_param_name_for_minified(normalized_segments: &[String]) -> String {
@@ -2186,6 +2301,26 @@ fn semantic_param_name_for_minified(normalized_segments: &[String]) -> String {
 
 /// Validates, normalizes, and filters a candidate API path or URL.
 /// Returns `Some((optional_origin, normalized_path))` if it is a clean API endpoint.
+/// `true` for UUIDs and hex ids of 16 or more digits.
+fn is_resource_id_literal(seg: &str) -> bool {
+    let hex = seg.chars().filter(char::is_ascii_hexdigit).count();
+    let dashes = seg.matches('-').count();
+    let is_uuid = seg.len() == 36 && dashes == 4 && hex == 32;
+    let is_long_hex = seg.len() >= 16 && hex == seg.len() && seg.chars().any(|c| c.is_ascii_digit());
+    is_uuid || is_long_hex
+}
+
+/// Field names that hold text, so `--username 12345` stays a string when the bundle gives no type.
+fn is_text_field_name(leaf: &str) -> bool {
+    let flag = to_kebab_flag(leaf);
+    let last = flag.rsplit('-').next().unwrap_or_default();
+    matches!(
+        last,
+        "name" | "username" | "email" | "message" | "content" | "description" | "text" | "title" | "code"
+            | "comment" | "note" | "notes" | "caption" | "url" | "country" | "confirm" | "phone" | "reason"
+    )
+}
+
 fn normalize_and_filter_api_candidate(
     raw: &str,
     entry_origin: &str,
@@ -2359,6 +2494,10 @@ fn normalize_and_filter_api_candidate(
             } else {
                 return None;
             }
+        } else if !normalized_segments.is_empty() && is_resource_id_literal(seg) {
+            // A hardcoded record id is one instance of a parameterized route.
+            let param_name = semantic_param_name_for_minified(&normalized_segments);
+            normalized_segments.push(format!("{{{param_name}}}"));
         } else {
             normalized_segments.push(seg.to_string());
         }
@@ -2470,6 +2609,7 @@ fn extract_web_path_params(path_template: &str) -> Vec<ParamSpec> {
                 }
             }
             params.push(ParamSpec {
+                default: None,
                 name: inner.to_string(),
                 cli_flag: flag,
                 location: ParamLocation::Path,
@@ -2480,6 +2620,191 @@ fn extract_web_path_params(path_template: &str) -> Vec<ParamSpec> {
         }
     }
     params
+}
+
+fn detect_password_login(shapes: &[RequestShape], bearer: bool) -> Option<AuthFlow> {
+    shapes.iter().find_map(|shape| {
+        let (username, password) = login_fields(shape)?;
+        Some(AuthFlow::PasswordLogin {
+            login_path: shape.path.clone(),
+            username_field: username.name.clone(),
+            password_field: password.name.clone(),
+            password_md5: password.ty == FieldType::Md5,
+            static_fields: login_constants(shape),
+            bearer,
+        })
+    })
+}
+
+/// Converts recovered request fields into CLI parameters, appending to `params`.
+fn append_shape_params(shape: &RequestShape, params: &mut Vec<ParamSpec>) {
+    // Whole documents first, then parents before children, so specific flags win.
+    let mut body: Vec<&FieldShape> = shape.body.iter().collect();
+    body.sort_by_key(|f| f.name.matches('/').count());
+    let fields = shape
+        .query
+        .iter()
+        .map(|f| (f, ParamLocation::Query))
+        .chain(body.into_iter().map(|f| (f, ParamLocation::Body)));
+    for (field, location) in fields {
+        let in_body = location == ParamLocation::Body;
+        let segments: Vec<String> = field
+            .name
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let leaf = if in_body {
+            segments.last().cloned().unwrap_or_default()
+        } else {
+            field.name.clone()
+        };
+
+        let is_password = in_body && is_password_name(&leaf);
+        if is_password || (in_body && leaf.to_ascii_lowercase().ends_with("token")) {
+            let kind = if is_password { "password" } else { "token" };
+            params.push(match &field.constant {
+                Some(value) => ParamSpec {
+                    name: field.name.clone(),
+                    cli_flag: format!("--{kind}-stdin"),
+                    location,
+                    param_type: "const".to_string(),
+                    required: false,
+                    description: None,
+                    default: Some(value.clone()),
+                },
+                None => ParamSpec {
+                    name: field.name.clone(),
+                    cli_flag: format!("--{kind}-stdin"),
+                    location,
+                    param_type: if field.ty == FieldType::Md5 { "secret_md5" } else { "secret" }.to_string(),
+                    required: field.required,
+                    description: Some(format!("Read the {kind} from one line of stdin")),
+                    default: None,
+                },
+            });
+            continue;
+        }
+
+        let (base_flag, param_type, description) = if field.name.is_empty() {
+            if in_body {
+                (
+                    "--body".to_string(),
+                    "json_body",
+                    "Request body as a JSON object, @file, or - for stdin".to_string(),
+                )
+            } else {
+                (
+                    "--query".to_string(),
+                    "query_string",
+                    "Extra query string, e.g. 'a=1&b=2'".to_string(),
+                )
+            }
+        } else {
+            let label = segments.join(".");
+            let is_file = shape.multipart
+                && in_body
+                && matches!(field.ty, FieldType::Unknown)
+                && (leaf.starts_with("attachment") || leaf.starts_with("file") || shape.body.len() == 1);
+            let ptype = match field.ty {
+                _ if is_file => "file",
+                FieldType::Array if !in_body => "string[]",
+                _ if !in_body && leaf.ends_with("[]") => "string[]",
+                FieldType::Unknown if in_body && !shape.multipart && !is_text_field_name(&leaf) => "json",
+                FieldType::Unknown | FieldType::String | FieldType::Md5 | FieldType::Object if !in_body => "string",
+                FieldType::Unknown | FieldType::String | FieldType::Md5 => "string",
+                FieldType::Integer => "integer",
+                FieldType::Number => "number",
+                FieldType::Boolean => "boolean",
+                FieldType::Array => "array",
+                FieldType::Object => "object",
+            };
+            let what = match ptype {
+                "file" => "file path to upload",
+                "json" => "JSON value or plain text",
+                "object" => "JSON object, @file, or - for stdin",
+                "array" => "JSON array or comma-separated list",
+                "string[]" => "comma-separated list",
+                other => other,
+            };
+            let place = if in_body { "Body field" } else { "Query parameter" };
+            // `data.exercise.id` reads as `--exercise-id`; a bare `--id` would look like the route's id.
+            let flag_name = match segments.as_slice() {
+                [.., parent, id] if in_body && id == "id" => format!("{parent}_id"),
+                _ => leaf.clone(),
+            };
+            (to_kebab_flag(&flag_name), ptype, format!("{place} '{label}' ({what})"))
+        };
+
+        let taken = |flag: &str, params: &[ParamSpec]| {
+            params.iter().any(|p| p.cli_flag == flag)
+                || (RESERVED_FLAGS.contains(&flag) && !matches!(flag, "--limit" | "--offset" | "--cursor"))
+                || flag == "--dry-run"
+        };
+        let mut flag = base_flag.clone();
+        if taken(&flag, params) {
+            flag = if segments.len() > 1 {
+                to_kebab_flag(&segments.join("-"))
+            } else {
+                format!("--param-{}", base_flag.trim_start_matches('-'))
+            };
+        }
+        let mut idx = 2usize;
+        let stem = flag.clone();
+        while taken(&flag, params) {
+            flag = format!("{stem}-{idx}");
+            idx += 1;
+        }
+        params.push(ParamSpec {
+            name: field.name.clone(),
+            cli_flag: flag,
+            location,
+            param_type: param_type.to_string(),
+            required: field.required && field.constant.is_none(),
+            description: Some(description),
+            default: field.constant.clone(),
+        });
+    }
+}
+
+/// Replaces colliding command names with ones that include every static path segment, so
+/// `/posts/{id}/like` and `/comments/{id}/like` become `posts-like` and `comments-like`.
+fn qualify_colliding_command_paths(endpoints: &mut [EndpointSpec]) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for ep in endpoints.iter() {
+        *counts.entry(ep.command_path.clone()).or_default() += 1;
+    }
+    for ep in endpoints.iter_mut() {
+        if counts.get(&ep.command_path).copied().unwrap_or(0) < 2 {
+            continue;
+        }
+        let Some((_, verb)) = ep.command_path.rsplit_once(' ') else {
+            continue;
+        };
+        let verb = verb.to_string();
+        let segments: Vec<String> = ep
+            .path_template
+            .split('/')
+            .filter(|s| !s.is_empty() && !s.starts_with('{') && *s != "api")
+            .filter(|s| !(s.starts_with('v') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit())))
+            .map(|s| to_kebab_flag(s).trim_start_matches('-').to_string())
+            .collect();
+        let resource = segments.join("-");
+        if resource.is_empty() || RESERVED_COMMAND_ROOTS.contains(&resource.as_str()) {
+            continue;
+        }
+        ep.command_path = format!("{resource} {verb}");
+    }
+}
+
+/// `credentialLogin` -> `Credential login`
+fn humanize_operation(name: &str) -> String {
+    let words = to_kebab_flag(name).trim_start_matches('-').replace('-', " ");
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string() + chars.as_str())
+        .unwrap_or_default()
 }
 
 /// Synthesizes a canonical [`SynthesisBundle`] from a live web URL using [`CurlWebFetcher`].
@@ -2537,7 +2862,24 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
     let mut redactor = Redactor::new();
     let mut probes_performed = 0usize;
 
+    let shapes: BTreeMap<(String, String), &RequestShape> = report
+        .request_shapes
+        .iter()
+        .map(|s| ((s.method.clone(), structural_key(&s.path)), s))
+        .collect();
+    // `auth login` replaces the raw login endpoint.
+    let login_path = match &report.auth_detected {
+        AuthFlow::PasswordLogin { login_path, .. } => Some(login_path.as_str()),
+        _ => None,
+    };
+
     for cand in &report.endpoints {
+        if cand.method == "POST" && login_path == Some(cand.path.as_str()) {
+            continue;
+        }
+        let shape = shapes
+            .get(&(cand.method.clone(), structural_key(&cand.path)))
+            .copied();
         let method = cand.method.clone();
         let path_template = cand.path.clone();
         let command_path = sanitize_web_command_path(&method, &path_template);
@@ -2558,6 +2900,9 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
         };
         let destructive = method == "DELETE";
         let mut params = extract_web_path_params(&path_template);
+        if let Some(shape) = shape {
+            append_shape_params(shape, &mut params);
+        }
         let mut output_fields = Vec::new();
         let mut cardinality = Cardinality::Single;
         let mut pagination = None;
@@ -2569,6 +2914,7 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
             && !is_stream
             && method == "GET"
             && !has_id_param
+            && !params.iter().any(|p| p.required || p.default.is_some())
             && probes_performed < opts.max_probes
             && let Ok(probe_url) = parsed_base.join(&path_template)
         {
@@ -2648,6 +2994,7 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
                                 "integer"
                             };
                             params.push(ParamSpec {
+                                default: None,
                                 name,
                                 cli_flag: flag.clone(),
                                 location: ParamLocation::Query,
@@ -2686,7 +3033,10 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
 
         endpoints.push(EndpointSpec {
             command_path: command_path.clone(),
-            description: format!("{} {}", describe_verb(&command_path), path_template),
+            description: match shape.and_then(|s| s.operation.as_deref()) {
+                Some(op) => format!("{}: {method} {path_template}", humanize_operation(op)),
+                None => format!("{} {}", describe_verb(&command_path), path_template),
+            },
             method,
             path_template,
             effects,
@@ -2702,7 +3052,15 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
             static_headers: Vec::new(),
             params,
             output_fields,
-            media_type: None,
+            media_type: shape.and_then(|s| {
+                if s.multipart {
+                    Some("multipart/form-data".to_string())
+                } else if s.sends_json {
+                    Some("application/json".to_string())
+                } else {
+                    None
+                }
+            }),
             evidence_ids: vec![ev_id],
         });
     }
@@ -2760,6 +3118,7 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
         }
     }
 
+    qualify_colliding_command_paths(&mut endpoints);
     deduplicate_command_paths(&mut endpoints);
 
     let mut unknowns = Vec::new();
@@ -2769,6 +3128,17 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
             kind: "runtime_wire_capture".to_string(),
             question: "Frontend JS bundle discovery identified candidate API endpoints without live wire cassettes.".to_string(),
             suggested_action: "Re-run with --probe-get for safe read-only GET schema capture or supply an authorized HAR 1.2 recording.".to_string(),
+            resolved: false,
+        });
+    }
+
+    let skipped = report.crawl_stats.bundles_skipped_budget;
+    if skipped > 0 {
+        unknowns.push(ResidualUnknown {
+            id: "unk_web_crawl_budget".to_string(),
+            kind: "crawl_budget_exhausted".to_string(),
+            question: "The crawl budget ended before every discovered JS bundle was analyzed; endpoints may be missing.".to_string(),
+            suggested_action: "Re-run synthesize with a higher --max-bundles or --max-crawl-secs.".to_string(),
             resolved: false,
         });
     }
@@ -3589,6 +3959,87 @@ const cross="https://api.acme.test/v1/status";
                 csrf_header: Some("X-CSRF-Token".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn extra_pages_password_login_and_request_shapes_reach_the_target_spec() {
+        let mut fetcher = MockWebFetcher::new();
+        fetcher.insert_ok(
+            "https://gym.test/login",
+            "text/html",
+            r#"<html><head><script src="/a.js"></script></head></html>"#,
+        );
+        fetcher.insert_ok(
+            "https://gym.test/logs",
+            "text/html",
+            r#"<html><head><script src="/a.js"></script><script src="/b.js"></script></head></html>"#,
+        );
+        fetcher.insert_ok(
+            "https://gym.test/a.js",
+            "application/javascript",
+            r#"
+                export async function login(u, p) {
+                    return postEndpoint("/api/auth/login", {platform: "web", username: u, passwordMd5: md5(p)});
+                }
+                export const ban = (id) => postEndpoint(`/api/admin/users/${id}/ban`, {});
+                export const icon = "/api/media/208f9367-0adc-4d0c-9a20-93d2038092af";
+            "#,
+        );
+        fetcher.insert_ok(
+            "https://gym.test/b.js",
+            "application/javascript",
+            r#"
+                export const likePost = (t, e) => postEndpoint(`/api/posts/${t}/like`, {targetId: e});
+                export const likeComment = (t, e) => postEndpoint(`/api/comments/${t}/like`, {targetId: e});
+                export const addDay = (v) => postEndpoint(`/api/routines/${v?.id}/days`, {data: {name: "New Day"}});
+            "#,
+        );
+        let options = WebFrontendOptions {
+            extra_pages: vec!["/logs".to_string()],
+            exclude_paths: vec!["/api/admin".to_string()],
+            ..WebFrontendOptions::default()
+        };
+        let run = |opts: &WebFrontendOptions| {
+            synthesize_from_web_url_with("gym", "https://gym.test/login", opts, PolicyMode::CleanRoom, &fetcher)
+                .unwrap()
+                .target
+        };
+        let target = run(&options);
+
+        assert_eq!(
+            target.auth,
+            AuthFlow::PasswordLogin {
+                login_path: "/api/auth/login".to_string(),
+                username_field: "/username".to_string(),
+                password_field: "/passwordMd5".to_string(),
+                password_md5: true,
+                static_fields: vec![("/platform".to_string(), serde_json::json!("web"))],
+                bearer: false,
+            }
+        );
+        let routes: BTreeMap<&str, (&str, &str)> = target
+            .endpoints
+            .iter()
+            .map(|e| (e.command_path.as_str(), (e.method.as_str(), e.path_template.as_str())))
+            .collect();
+        assert_eq!(
+            routes,
+            BTreeMap::from([
+                ("comments-like create", ("POST", "/api/comments/{comment_id}/like")),
+                ("days create", ("POST", "/api/routines/{id}/days")),
+                ("media get", ("GET", "/api/media/{media_id}")),
+                ("posts-like create", ("POST", "/api/posts/{post_id}/like")),
+            ]),
+            "login is `auth login`, admin is excluded, a UUID is a parameter"
+        );
+        let day = &target.endpoints.iter().find(|e| e.command_path == "days create").unwrap();
+        let name = day.params.iter().find(|p| p.name == "/data/name").unwrap();
+        assert_eq!((name.cli_flag.as_str(), name.param_type.as_str()), ("--name", "string"));
+        assert_eq!(name.default, Some(serde_json::json!("New Day")));
+        assert!(!target.unknowns.iter().any(|u| u.id == "unk_web_crawl_budget"));
+
+        let truncated = WebFrontendOptions { max_bundles: 1, ..options };
+        assert!(run(&truncated).unknowns.iter().any(|u| u.id == "unk_web_crawl_budget"));
     }
 
     #[test]

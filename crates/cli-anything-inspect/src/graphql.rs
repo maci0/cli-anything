@@ -152,6 +152,7 @@ pub fn synthesize_from_graphql_sdl(
                 if seen_flags.insert(flag.clone()) {
                     let required = arg.arg_type.trim_end().ends_with('!') && !arg.has_default;
                     params.push(ParamSpec {
+                        default: None,
                         name: arg.name.clone(),
                         cli_flag: flag,
                         location: ParamLocation::Body,

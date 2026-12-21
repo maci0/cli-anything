@@ -19,6 +19,27 @@ In structured output modes (`json`, `ndjson`, `yaml`, `toon`, or piped `auto`), 
 {"error":{"kind":"usage","message":"...","hint":"...","retryable":false,"exit_code":2}}
 ```
 
+## `synthesize` From a Live Web URL
+
+| Flag | Default | Behavior |
+|---|---|---|
+| `--page <PATH>` | entry URL only | Also analyze this same-origin page's scripts. Repeatable. |
+| `--exclude-path <PREFIX>` | none | Leave out endpoints under this path prefix. Repeatable. |
+| `--max-bundles <N>` | `48` | JS bundles to fetch (1-512). |
+| `--max-crawl-secs <N>` | `30` | Time budget for pages and bundles (1-1800). |
+
+If a budget ends the crawl early, the result has the unknown `unk_web_crawl_budget` and endpoints may be missing.
+
+## Password Login in Generated CLIs
+
+When a bundle posts a username and password to a login route, the generated CLI has:
+
+```bash
+<cli> auth login --username <user> --password-stdin < password-file
+```
+
+Without `--password-stdin` it reads `<CLI>_PASSWORD`, then prompts without echo. `--username` falls back to `<CLI>_USERNAME`, then a prompt. The session is stored `0600` under `$XDG_CONFIG_HOME/<cli>/` and sent only to the origin that issued it. `<CLI>_COOKIE` overrides it. TLS uses the system CAs; `SSL_CERT_FILE` replaces them.
+
 ## Exit Codes
 
 | Code | Name / Kind | Retryable | Meaning |

@@ -134,18 +134,26 @@ pub fn compile_target_to_clispec(target: &TargetSpec) -> CliSpecDocument {
     }
 
     for ep in &target.endpoints {
-        let mut args: Vec<ArgSpec> = ep
-            .params
-            .iter()
-            .map(|p| ArgSpec {
+        let mut args: Vec<ArgSpec> = Vec::new();
+        for p in ep.params.iter().filter(|p| p.param_type != "const") {
+            // Several body fields may share one secret flag.
+            if p.param_type.starts_with("secret") && args.iter().any(|a| a.name == p.cli_flag) {
+                continue;
+            }
+            args.push(ArgSpec {
                 name: p.cli_flag.clone(),
                 short: None,
-                arg_type: p.param_type.clone(),
-                required: p.required,
-                default: None,
+                arg_type: match p.param_type.as_str() {
+                    "json" | "query_string" | "file" => "string".to_string(),
+                    "json_body" => "object".to_string(),
+                    "secret" | "secret_md5" => "boolean".to_string(),
+                    other => other.to_string(),
+                },
+                required: p.required && !p.param_type.starts_with("secret"),
+                default: p.default.clone(),
                 description: p.description.clone(),
-            })
-            .collect();
+            });
+        }
 
         let mut fields_arg = None;
         if ep.output_kind == OutputKind::Data && ep.cardinality == Some(Cardinality::Unbounded) {

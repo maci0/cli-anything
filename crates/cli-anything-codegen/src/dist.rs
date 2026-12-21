@@ -346,6 +346,7 @@ fn auth_kind_str(auth: &AuthFlow) -> &'static str {
         AuthFlow::OAuth2Pkce { .. } => "oauth2_pkce",
         AuthFlow::OAuth2DeviceCode { .. } => "oauth2_device_code",
         AuthFlow::BrowserSession { .. } => "browser_session",
+        AuthFlow::PasswordLogin { .. } => "password_login",
         AuthFlow::MutualTls { .. } => "mutual_tls",
         AuthFlow::HmacSigning { .. } => "hmac_signing",
     }

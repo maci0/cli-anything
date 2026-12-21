@@ -138,6 +138,18 @@ enum Commands {
         /// Safely probe up to 6 parameter-free GET endpoints on live web URLs to infer JSON schemas and cassettes
         #[arg(long)]
         probe_get: bool,
+        /// Also analyze scripts of this same-origin page (path or URL; repeatable)
+        #[arg(long = "page")]
+        pages: Vec<String>,
+        /// Leave out endpoints under this path prefix, e.g. /api/admin (repeatable)
+        #[arg(long = "exclude-path")]
+        exclude_paths: Vec<String>,
+        /// Maximum JS bundles to fetch from a live web URL
+        #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u16).range(1..=512))]
+        max_bundles: u16,
+        /// Time budget in seconds for fetching a live web URL's pages and bundles
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..=1800))]
+        max_crawl_secs: u16,
     },
 
     /// Generate standalone Rust CLI, minimal SKILL.md, usage.kdl, opencli.json, and tests from workspace
@@ -747,14 +759,26 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
             out,
             policy,
             probe_get,
+            pages,
+            exclude_paths,
+            max_bundles,
+            max_crawl_secs,
         } => {
             enforce_not_read_only(cli.read_only, "synthesize")?;
-            let result = cli_anything_engine::workspace::synthesize_workspace_with_probe_get(
+            let web = cli_anything_inspect::WebFrontendOptions {
+                probe_get,
+                extra_pages: pages,
+                exclude_paths,
+                max_bundles: usize::from(max_bundles),
+                max_crawl_duration_ms: u64::from(max_crawl_secs) * 1000,
+                ..Default::default()
+            };
+            let result = cli_anything_engine::workspace::synthesize_workspace_with_web_options(
                 &input,
                 &name,
                 &out,
                 policy.into(),
-                probe_get,
+                &web,
             )?;
             write_rendered(&mut stdout, &result, resolved, ansi)?;
             Ok(ExitCode::SUCCESS)

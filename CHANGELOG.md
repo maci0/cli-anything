@@ -9,8 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Deterministic Google OAuth2 / Google Identity Services (`accounts.google.com/gsi/client`, `accounts.google.com/o/oauth2`, `oauth2.googleapis.com/token`, `com.googleusercontent.apps.*`) and Google API scope (`https://www.googleapis.com/auth/*`, `https://mail.google.com/`) extraction in `web_frontend.rs` and `mobile.rs`.
+- Request-shape recovery from JS bundles (`js_shapes.rs`): query parameters, nested JSON body fields, multipart fields, constants, types, and MD5-hashed passwords, resolved across wrapper functions and bundles.
+- `AuthFlow::PasswordLogin`: generated CLIs get `auth login --username <U> --password-stdin` (or `<CLI>_USERNAME`/`<CLI>_PASSWORD`, or a no-echo prompt that asks again when nothing was entered), store the session cookie or bearer token `0600`, persist rotated cookies, and send the session only to the origin that issued it.
+- `ParamSpec.default` and param types `json`, `object`, `array`, `json_body`, `query_string`, `string[]`, `file`, `secret`, `secret_md5`, `const`.
+- `synthesize --page`, `--exclude-path`, `--max-bundles`, and `--max-crawl-secs` for live web URLs. A crawl cut short by its budget adds the `unk_web_crawl_budget` unknown.
 
 ### Fixed
+- Generated CLIs refused `https://` origins. They now use `rustls` with system CAs (`SSL_CERT_FILE` honored).
+- Generated CLIs tried only the first resolved address, sent `POST` without `Content-Length` when the body was empty, sent `object`/`array` body fields as strings, and created the auth temp file before restricting its mode.
+- Colliding web command names got numeric suffixes (`media-2`); they now include their path segments (`posts-like`, `comments-like`).
+- Routes built from `${a?.id}` were truncated, and hardcoded UUIDs became one command each.
+- Generated crates failed `clippy -D warnings` on current stable (`const_is_empty`).
 - Filtered third-party identity and payment SDK hosts (`accounts.google.com`, `apis.google.com`, `appleid.cdn-apple.com`, `js.stripe.com`, `js.braintreegateway.com`) from first-party SPA bundle fetching in `web_frontend.rs`, eliminating false-positive `RC=11` bot-challenge aborts on Google Sign-In sites such as `kaggle.com`.
 
 ## [0.3.0] - 2026-12-16

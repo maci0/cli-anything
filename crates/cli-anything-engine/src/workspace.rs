@@ -118,7 +118,13 @@ pub fn synthesize_workspace(
     out_dir: &Path,
     policy: PolicyMode,
 ) -> Result<SynthesizeResult, ToolError> {
-    synthesize_workspace_with_probe_get(input_path, cli_name, out_dir, policy, false)
+    synthesize_workspace_with_web_options(
+        input_path,
+        cli_name,
+        out_dir,
+        policy,
+        &WebFrontendOptions::default(),
+    )
 }
 
 const MAX_BINARY_INPUT_BYTES: usize = 512 * 1024 * 1024;
@@ -152,14 +158,13 @@ fn read_synthesis_text(path: &Path, label: &str) -> Result<String, ToolError> {
     })
 }
 
-/// Variant of [`synthesize_workspace`] that optionally enables safe read-only `GET` probing
-/// when synthesizing from a live `http(s)://` web URL.
-pub fn synthesize_workspace_with_probe_get(
+/// Variant of [`synthesize_workspace`] with crawl options for a live `http(s)://` web URL.
+pub fn synthesize_workspace_with_web_options(
     input_path: &Path,
     cli_name: &str,
     out_dir: &Path,
     policy: PolicyMode,
-    probe_get: bool,
+    web: &WebFrontendOptions,
 ) -> Result<SynthesizeResult, ToolError> {
     validate_cli_name(cli_name)?;
 
@@ -181,12 +186,8 @@ pub fn synthesize_workspace_with_probe_get(
 
     let (bundle, resolved_format): (SynthesisBundle, &str) = match format {
         "live-web-url" => {
-            let opts = WebFrontendOptions {
-                probe_get,
-                ..WebFrontendOptions::default()
-            };
             (
-                synthesize_from_web_url(cli_name, &input_str, &opts, policy)?,
+                synthesize_from_web_url(cli_name, &input_str, web, policy)?,
                 "live-web-url",
             )
         }
@@ -1135,6 +1136,9 @@ fn build_obligations_file(bundle: &SynthesisBundle) -> ObligationsFile {
                 }
                 AuthFlow::BrowserSession { .. } => {
                     "Browser session cookies (local keyring)".to_string()
+                }
+                AuthFlow::PasswordLogin { login_path, .. } => {
+                    format!("Username/password login ({login_path})")
                 }
                 AuthFlow::MutualTls {
                     cert_env_var,
