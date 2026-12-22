@@ -1,7 +1,7 @@
 use cli_anything_evidence::{ErrorKind, ToolError};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    Issuer, KeyPair, KeyUsagePurpose,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,17 +82,10 @@ pub fn sign_leaf_cert(ca: &DevCaBundle, host: &str) -> Result<LeafCertBundle, To
         )
     })?;
 
-    let ca_params = CertificateParams::from_ca_cert_pem(&ca.ca_cert_pem).map_err(|e| {
+    let issuer = Issuer::from_ca_cert_pem(&ca.ca_cert_pem, ca_key).map_err(|e| {
         ToolError::new(
             ErrorKind::Usage,
             format!("invalid dev CA certificate PEM: {e}"),
-        )
-    })?;
-
-    let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| {
-        ToolError::new(
-            ErrorKind::Internal,
-            format!("failed to reconstruct dev CA issuer certificate: {e}"),
         )
     })?;
 
@@ -121,7 +114,7 @@ pub fn sign_leaf_cert(ca: &DevCaBundle, host: &str) -> Result<LeafCertBundle, To
     })?;
 
     let leaf_cert = leaf_params
-        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .signed_by(&leaf_key, &issuer)
         .map_err(|e| {
             ToolError::new(
                 ErrorKind::Internal,
