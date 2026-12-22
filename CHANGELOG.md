@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Generated CLIs now accept a global `--record-har <PATH>` flag that records every HTTP request/response hop (including `auth login` and redirects) as a redacted, `0600`-permissioned HAR 1.2 archive (appending across invocations) for debugging and replay via `cli-anything replay` / `cli-anything synthesize`.
+- Generated CLIs now accept a global `--record-har <PATH>` flag (or `<CLI>_RECORD_HAR` environment variable) that records every HTTP request/response hop (including `auth login` and redirects) as a redacted, `0600`-permissioned HAR 1.2 archive (appending across invocations) for debugging and replay via `cli-anything replay` / `cli-anything synthesize`.
+- Deterministic HTML `<link>` API/feed/OpenSearch/EditURI discovery (`rel="https://api.w.org/"`, `rel="service-desc"`, `type="application/json|rss+xml|atom+xml|rsd+xml|opensearchdescription+xml"`) and WordPress `/wp-json/` + `/wp-json/wp/v2/` REST route index parsing (`(?P<id>...)` -> `{id}`) in `web_frontend.rs`, unlocking WordPress and hypermedia sites (`docker.com` 84 eps, `techcrunch.com` 85 eps, `lobste.rs` 3 eps, `en.wikipedia.org` 4 eps).
 - Deterministic multi-IdP OAuth detection (`Google`, `GitHub`, `Microsoft / Entra ID`, `Apple Sign In`, `Discord`) in `web_frontend.rs`, populating `TargetSpec.auth_alternatives` alongside primary auth flows.
 - First-party server-rendered `<form method="POST" action="...">` endpoint preservation in `web_frontend.rs` (including `.html`/`.jsp`/`.php`/`.do`/`.aspx` actions such as `sskduesseldorf.de`).
 - Living compatibility matrix in `docs/COMPATIBILITY.md` tracking supported formats, auth schemes, Tranco Top-1,000 sweep metrics, and verified targets.

@@ -775,6 +775,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let base_url_lit = rust_str_lit(&target.base_url);
     let base_url_env_lit = rust_str_lit(&format!("{env_prefix}_BASE_URL"));
     let read_only_env_lit = rust_str_lit(&format!("{env_prefix}_READ_ONLY"));
+    let record_har_env_lit = rust_str_lit(&format!("{env_prefix}_RECORD_HAR"));
     let test_clock_env_lit = rust_str_lit(&format!("{env_prefix}_TEST_CLOCK"));
     let test_rng_seed_env_lit = rust_str_lit(&format!("{env_prefix}_TEST_RNG_SEED"));
     let primary_auth_env_lit = rust_str_lit(&primary_auth_env);
@@ -795,6 +796,7 @@ const CLI_VERSION: &str = {version_lit};
 const DEFAULT_BASE_URL: &str = {base_url_lit};
 const BASE_URL_ENV: &str = {base_url_env_lit};
 const READ_ONLY_ENV: &str = {read_only_env_lit};
+const RECORD_HAR_ENV: &str = {record_har_env_lit};
 const TEST_CLOCK_ENV: &str = {test_clock_env_lit};
 const TEST_RNG_SEED_ENV: &str = {test_rng_seed_env_lit};
 #[allow(dead_code)]
@@ -967,8 +969,13 @@ fn run_main() {{
     }};
     let global = &global_opts;
 
-    if let Some(ref har_path) = cli.record_har {{
-        runtime::set_record_har_path(har_path);
+    if let Some(har_path) = cli
+        .record_har
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| std::env::var(RECORD_HAR_ENV).ok().filter(|v| !v.trim().is_empty()))
+    {{
+        runtime::set_record_har_path(&har_path);
     }}
 
     let result = match cli.command {{

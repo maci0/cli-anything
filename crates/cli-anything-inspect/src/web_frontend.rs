@@ -852,6 +852,291 @@ pub(crate) fn extract_html_hypermedia_endpoints(
     out
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct HtmlLinkDiscovery {
+    pub(crate) endpoints: Vec<JsEndpointCandidate>,
+    pub(crate) wp_json_roots: Vec<String>,
+}
+
+/// Extracts machine-readable API, feed, OpenSearch, EditURI/RSD, and WordPress `api.w.org`
+/// discovery `<link>` tags from an HTML document.
+pub(crate) fn extract_html_link_discovery(entry_url: &str, html: &str) -> HtmlLinkDiscovery {
+    static LINK_TAG_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static REL_ATTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static TYPE_ATTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static HREF_ATTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let mut out = HtmlLinkDiscovery::default();
+    let Ok(base) = url::Url::parse(entry_url) else {
+        return out;
+    };
+    let entry_origin = base.origin().ascii_serialization();
+    let mut seen_wp_roots = BTreeSet::new();
+
+    let Some(link_re) = LINK_TAG_RE
+        .get_or_init(|| Regex::new(r#"(?is)<link\b([^>]*)>"#).ok())
+        .as_ref()
+    else {
+        return out;
+    };
+    let Some(rel_re) = REL_ATTR_RE
+        .get_or_init(|| Regex::new(r#"(?is)\brel\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#).ok())
+        .as_ref()
+    else {
+        return out;
+    };
+    let Some(type_re) = TYPE_ATTR_RE
+        .get_or_init(|| Regex::new(r#"(?is)\btype\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#).ok())
+        .as_ref()
+    else {
+        return out;
+    };
+    let Some(href_re) = HREF_ATTR_RE
+        .get_or_init(|| Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#).ok())
+        .as_ref()
+    else {
+        return out;
+    };
+
+    for cap in link_re.captures_iter(html) {
+        let Some(attrs) = cap.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let Some(href_raw) = href_re
+            .captures(attrs)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .map(|m| m.as_str().trim().replace("&amp;", "&"))
+        else {
+            continue;
+        };
+        if href_raw.is_empty()
+            || href_raw.starts_with('#')
+            || href_raw.starts_with("javascript:")
+            || href_raw.starts_with("data:")
+        {
+            continue;
+        }
+        let Ok(resolved) = base.join(&href_raw) else {
+            continue;
+        };
+        if !matches!(resolved.scheme(), "http" | "https") {
+            continue;
+        }
+        // Only follow same-origin discovery links so third-party embeds/CDNs are never imported.
+        if resolved.origin().ascii_serialization() != entry_origin {
+            continue;
+        }
+        let clean_path = resolved.path().to_string();
+        if clean_path.is_empty() || clean_path == "/" {
+            continue;
+        }
+
+        let rel_val = rel_re
+            .captures(attrs)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .map(|m| m.as_str().to_ascii_lowercase())
+            .unwrap_or_default();
+        let type_val = type_re
+            .captures(attrs)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .map(|m| m.as_str().trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let rel_tokens: Vec<&str> = rel_val.split_whitespace().collect();
+
+        if rel_tokens
+            .iter()
+            .any(|t| *t == "https://api.w.org/" || *t == "http://api.w.org/")
+        {
+            let root_url = format!("{}{}", entry_origin, clean_path);
+            if seen_wp_roots.insert(root_url.clone()) {
+                out.wp_json_roots.push(root_url);
+            }
+            out.endpoints.push(JsEndpointCandidate {
+                method: "GET".to_string(),
+                path: clean_path,
+                call_site: "html:link-wp-json".to_string(),
+            });
+            continue;
+        }
+
+        if rel_tokens
+            .iter()
+            .any(|t| matches!(*t, "service-desc" | "api"))
+            || matches!(
+                type_val.as_str(),
+                "application/json"
+                    | "application/feed+json"
+                    | "application/hal+json"
+                    | "application/vnd.api+json"
+                    | "application/openapi+json"
+            )
+        {
+            out.endpoints.push(JsEndpointCandidate {
+                method: "GET".to_string(),
+                path: clean_path,
+                call_site: "html:link-api".to_string(),
+            });
+            continue;
+        }
+
+        if rel_tokens.contains(&"edituri") || type_val == "application/rsd+xml" {
+            out.endpoints.push(JsEndpointCandidate {
+                method: "GET".to_string(),
+                path: clean_path,
+                call_site: "html:link-rsd".to_string(),
+            });
+            continue;
+        }
+
+        if rel_tokens.contains(&"search")
+            && type_val == "application/opensearchdescription+xml"
+        {
+            out.endpoints.push(JsEndpointCandidate {
+                method: "GET".to_string(),
+                path: clean_path,
+                call_site: "html:link-opensearch".to_string(),
+            });
+            continue;
+        }
+
+        if rel_tokens.contains(&"alternate")
+            && matches!(
+                type_val.as_str(),
+                "application/rss+xml" | "application/atom+xml"
+            )
+        {
+            out.endpoints.push(JsEndpointCandidate {
+                method: "GET".to_string(),
+                path: clean_path,
+                call_site: "html:link-feed".to_string(),
+            });
+        }
+    }
+
+    out
+}
+
+/// Converts a WordPress REST API PCRE route key such as `/wp/v2/posts/(?P<id>[\d]+)`
+/// into a canonical URI template `/wp/v2/posts/{id}`.
+fn wp_route_to_template(route: &str) -> Option<String> {
+    let bytes = route.as_bytes();
+    let mut out = String::with_capacity(route.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"(?P<") {
+            let name_start = i + 4;
+            let rel_end = route[name_start..].find('>')?;
+            let name = &route[name_start..name_start + rel_end];
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            let mut depth = 1usize;
+            let mut j = name_start + rel_end + 1;
+            let mut in_class = false;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'\\' => {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    b'[' if !in_class => in_class = true,
+                    b']' if in_class => in_class = false,
+                    b'(' if !in_class => depth += 1,
+                    b')' if !in_class => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+            i = j;
+        } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    if out.contains('(') || out.contains('?') || out.contains('*') || out.contains('^') {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parses a WordPress `/wp-json/` or `/wp-json/wp/v2/` discovery document into
+/// deterministic REST endpoint candidates and returns whether `application-passwords`
+/// authentication was advertised.
+pub(crate) fn parse_wp_json_routes(
+    wp_json_root: &str,
+    body: &str,
+) -> (Vec<JsEndpointCandidate>, bool) {
+    const MAX_WP_ROUTES: usize = 80;
+
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (Vec::new(), false);
+    };
+    let has_app_passwords = doc
+        .pointer("/authentication/application-passwords")
+        .is_some();
+    let prefix = url::Url::parse(wp_json_root)
+        .ok()
+        .map(|u| u.path().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "/wp-json".to_string());
+
+    let mut out = Vec::new();
+    let Some(routes) = doc.get("routes").and_then(serde_json::Value::as_object) else {
+        return (out, has_app_passwords);
+    };
+    for (route_key, meta) in routes {
+        if out.len() >= MAX_WP_ROUTES {
+            break;
+        }
+        let trimmed = route_key.trim();
+        if trimmed.is_empty() || trimmed == "/" {
+            continue;
+        }
+        let Some(template) = wp_route_to_template(trimmed) else {
+            continue;
+        };
+        let full_path = if template.starts_with('/') {
+            format!("{prefix}{template}")
+        } else {
+            format!("{prefix}/{template}")
+        };
+        let methods: Vec<String> = meta
+            .get("methods")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|m| m.trim().to_ascii_uppercase())
+                    .filter(|m| matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for method in methods {
+            if out.len() >= MAX_WP_ROUTES {
+                break;
+            }
+            out.push(JsEndpointCandidate {
+                method,
+                path: full_path.clone(),
+                call_site: "wp-json:routes".to_string(),
+            });
+        }
+    }
+    (out, has_app_passwords)
+}
+
 fn maybe_push_script_url(base: &url::Url, raw: &str, out: &mut Vec<String>) {
     if raw.is_empty()
         || raw.starts_with("data:")
@@ -1024,32 +1309,97 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         }
     }
 
-    // Seed with HTML hypermedia endpoints (HTMX `hx-*` attributes and `<form action="...">`).
-    for cand in extract_html_hypermedia_endpoints(entry_url, &html_resp.body) {
-        if let Some((origin_opt, clean_path)) =
-            normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
-        {
-            if let Some(origin) = origin_opt
-                && is_valid_api_origin(&origin)
+    // Seed with HTML hypermedia endpoints (HTMX `hx-*` attributes and `<form action="...">`)
+    // and machine-readable `<link>` discovery tags across all crawled pages.
+    let mut wp_json_roots = Vec::new();
+    let mut seen_wp_roots = BTreeSet::new();
+    for (page_url, page_html) in &pages {
+        for cand in extract_html_hypermedia_endpoints(page_url, page_html) {
+            if let Some((origin_opt, clean_path)) =
+                normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
             {
-                api_origins.insert(origin);
-            }
-            record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
-        } else if cand.call_site == "html:form"
-            && cand.method == "POST"
-            && cand.path.starts_with('/')
-            && !cand.path.starts_with("//")
-            && cand.path.len() > 1
-        {
-            let clean_path = cand
-                .path
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(&cand.path)
-                .to_string();
-            if !clean_path.is_empty() && clean_path != "/" {
+                if let Some(origin) = origin_opt
+                    && is_valid_api_origin(&origin)
+                {
+                    api_origins.insert(origin);
+                }
                 record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
+            } else if cand.call_site == "html:form"
+                && cand.method == "POST"
+                && cand.path.starts_with('/')
+                && !cand.path.starts_with("//")
+                && cand.path.len() > 1
+            {
+                let clean_path = cand
+                    .path
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(&cand.path)
+                    .to_string();
+                if !clean_path.is_empty() && clean_path != "/" {
+                    record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
+                }
             }
+        }
+
+        let link_disc = extract_html_link_discovery(page_url, page_html);
+        for root in link_disc.wp_json_roots {
+            if seen_wp_roots.insert(root.clone()) {
+                wp_json_roots.push(root);
+            }
+        }
+        for cand in link_disc.endpoints {
+            if let Some((origin_opt, clean_path)) =
+                normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
+            {
+                if let Some(origin) = origin_opt
+                    && is_valid_api_origin(&origin)
+                {
+                    api_origins.insert(origin);
+                }
+                record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
+            } else if cand.path.starts_with('/')
+                && !cand.path.starts_with("//")
+                && cand.path.len() > 1
+            {
+                record_candidate(&mut endpoint_map, cand.method, cand.path, cand.call_site);
+            }
+        }
+    }
+
+    // If the page advertises a WordPress REST API (`rel="https://api.w.org/"`), fetch its
+    // same-origin discovery index (and `/wp/v2/` namespace if root omits `routes`) within budget.
+    if let Some(wp_root) = wp_json_roots.first()
+        && crawl_start.elapsed().as_millis() < u128::from(crawl_cfg.max_crawl_duration_ms)
+    {
+        let mut wp_candidates = Vec::new();
+        if let Ok(resp) = fetcher.fetch(
+            wp_root,
+            Some("application/json"),
+            crawl_cfg.max_bundle_bytes,
+            opts.timeout_secs,
+        ) && (200..300).contains(&resp.status)
+        {
+            let (routes, _has_app_pw) = parse_wp_json_routes(wp_root, &resp.body);
+            wp_candidates.extend(routes);
+        }
+        if wp_candidates.is_empty()
+            && crawl_start.elapsed().as_millis() < u128::from(crawl_cfg.max_crawl_duration_ms)
+        {
+            let v2_url = format!("{}/wp/v2/", wp_root.trim_end_matches('/'));
+            if let Ok(resp) = fetcher.fetch(
+                &v2_url,
+                Some("application/json"),
+                crawl_cfg.max_bundle_bytes,
+                opts.timeout_secs,
+            ) && (200..300).contains(&resp.status)
+            {
+                let (routes, _has_app_pw) = parse_wp_json_routes(wp_root, &resp.body);
+                wp_candidates.extend(routes);
+            }
+        }
+        for cand in wp_candidates {
+            record_candidate(&mut endpoint_map, cand.method, cand.path, cand.call_site);
         }
     }
 
@@ -5057,5 +5407,48 @@ const cross="https://api.acme.test/v1/status";
         let clispec_slow_json = serde_json::to_string_pretty(&clispec_slow).unwrap();
         assert_eq!(clispec_fast_json, clispec_slow_json);
         assert!(!clispec_fast_json.contains("crawl_elapsed_ms"));
+    }
+
+    #[test]
+    fn html_link_discovery_and_wp_json_routes_are_deterministic() {
+        let html = r#"<!doctype html>
+<html><head>
+  <link rel="https://api.w.org/" href="https://blog.example.com/wp-json/" />
+  <link rel="alternate" type="application/json" href="https://blog.example.com/wp-json/wp/v2/pages/42" />
+  <link rel="EditURI" type="application/rsd+xml" href="/w/api.php?action=rsd" />
+  <link rel="search" type="application/opensearchdescription+xml" href="/opensearch.xml" />
+  <link rel="alternate" type="application/rss+xml"
+        href="/feed.rss" title="RSS" />
+  <link rel="alternate" type="application/json" href="https://thirdparty.cdn.example/ignored.json" />
+</head><body></body></html>"#;
+
+        let disc = extract_html_link_discovery("https://blog.example.com/", html);
+        assert_eq!(disc.wp_json_roots, vec!["https://blog.example.com/wp-json/"]);
+        let paths: Vec<String> = disc.endpoints.iter().map(|e| e.path.clone()).collect();
+        assert!(paths.contains(&"/wp-json/".to_string()));
+        assert!(paths.contains(&"/wp-json/wp/v2/pages/42".to_string()));
+        assert!(paths.contains(&"/w/api.php".to_string()));
+        assert!(paths.contains(&"/opensearch.xml".to_string()));
+        assert!(paths.contains(&"/feed.rss".to_string()));
+        assert!(!paths.iter().any(|p| p.contains("ignored.json")));
+
+        let wp_v2_json = r#"{
+            "namespace": "wp/v2",
+            "authentication": {"application-passwords": {"endpoints": {"authorization": "https://blog.example.com/wp-admin/authorize-application.php"}}},
+            "routes": {
+                "/wp/v2/posts": {"methods": ["GET", "POST"]},
+                "/wp/v2/posts/(?P<id>[\\d]+)": {"methods": ["GET", "DELETE"]}
+            }
+        }"#;
+        let (routes, has_app_pw) = parse_wp_json_routes("https://blog.example.com/wp-json/", wp_v2_json);
+        assert!(has_app_pw);
+        let pairs: Vec<(&str, &str)> = routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect();
+        assert!(pairs.contains(&("GET", "/wp-json/wp/v2/posts")));
+        assert!(pairs.contains(&("POST", "/wp-json/wp/v2/posts")));
+        assert!(pairs.contains(&("GET", "/wp-json/wp/v2/posts/{id}")));
+        assert!(pairs.contains(&("DELETE", "/wp-json/wp/v2/posts/{id}")));
     }
 }

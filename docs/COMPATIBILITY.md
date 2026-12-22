@@ -112,6 +112,8 @@ Automated sweep of the Tranco Top-1,000 domains (`synthesize` -> `generate` -> `
 | `modal.com` | Live Web (SvelteKit) | PASS | 13 | `none` | 100/100 (inline dynamic `import()`) |
 | `framatube.org` | Live Web (Angular/PeerTube) | PASS | 23 | `bearer_token` | 100/100 + `cargo test` + `score --binary` 100/100 |
 | `vercel.com` / `supabase.com` / `huggingface.co` | Live Web SPAs | PASS | 97 / 8 / 31 | `none` / `bearer_token` | 100/100 |
+| `docker.com` / `techcrunch.com` | WordPress REST (`/wp-json/wp/v2/`) | PASS | 84 / 85 | `none` / `browser_session` | 100/100 |
+| `en.wikipedia.org` / `lobste.rs` | HTML `<link>` (RSD/OpenSearch/RSS) | PASS | 4 / 3 | `none` | 100/100 |
 | `Thunderbird` / `FairEmail` / `DAVx5` / `OuterTune` | Android APKs (Google OAuth) | PASS | 20 / 221 / 23 / 18 | `o_auth2_pkce` (Google scopes) | 100/100 |
 | `Immich` / `Breezy Weather` / `Thunder` / `Obsidian` | Android APKs (Flutter/Native) | PASS | 43 / 111 / 96 / 37 | `o_auth2_pkce` / `api_key` / `bearer_token` | 100/100 (`breezy` `cargo check` clean) |
 | `cloudflared.pkg` / `AWSCLIV2.pkg` / `gh.pkg` | macOS `.pkg` (XAR + `pbzx`) | PASS | 1 / 1 / 16 | `api_key` / `basic_auth` / `bearer_token` | 100/100 |
@@ -133,4 +135,4 @@ Automated sweep of the Tranco Top-1,000 domains (`synthesize` -> `generate` -> `
 
 - **Bot-Protected Sites (`RC=11`)**: Sites behind Cloudflare Turnstile, DataDome, PerimeterX, or HTTP 403/429 walls are refused cleanly. Use an authorized browser HAR 1.2 export (`cli-anything synthesize capture.har`) or official OpenAPI/GraphQL/gRPC spec instead.
 - **Multi-Page / Login-Gated SPAs**: Pass `--page /login` (or `--page /de/home/login-online-banking.html` for Sparkasse) to crawl secondary pages where login forms and authenticated JS bundles live.
-- **Live Packet Recording & Replay**: Use `cli-anything capture proxy` (MITM proxy) or pass `--record-har <FILE>` on generated CLIs to record redacted HTTP request/response pairs for debugging and `cli-anything replay`.
+- **Live Packet Recording & Replay**: Use `cli-anything capture proxy` (MITM proxy) or pass `--record-har <FILE>` (or set `<CLI>_RECORD_HAR=<FILE>`) on generated CLIs to record redacted HTTP request/response pairs for debugging and `cli-anything replay`.
