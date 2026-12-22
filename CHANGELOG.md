@@ -7,12 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Generated CLIs now accept a global `--record-har <PATH>` flag that records every HTTP request/response hop (including `auth login` and redirects) as a redacted, `0600`-permissioned HAR 1.2 archive (appending across invocations) for debugging and replay via `cli-anything replay` / `cli-anything synthesize`.
+- Deterministic multi-IdP OAuth detection (`Google`, `GitHub`, `Microsoft / Entra ID`, `Apple Sign In`, `Discord`) in `web_frontend.rs`, populating `TargetSpec.auth_alternatives` alongside primary auth flows.
+- First-party server-rendered `<form method="POST" action="...">` endpoint preservation in `web_frontend.rs` (including `.html`/`.jsp`/`.php`/`.do`/`.aspx` actions such as `sskduesseldorf.de`).
+- Living compatibility matrix in `docs/COMPATIBILITY.md` tracking supported formats, auth schemes, Tranco Top-1,000 sweep metrics, and verified targets.
+
 ### Fixed
 - Generated CLIs did not follow redirects. They now follow up to 5, drop credentials when a redirect leaves the original origin, and refuse https to http downgrades.
 - Generated CLIs did not accept gzip, so APIs that require it rejected them. They now request gzip and decode it (bounded to 256 MiB).
 - Binary error bodies were printed as raw bytes; they are now summarized by size and content type.
 - Generated CLIs with hundreds of commands overflowed the 8 MiB main-thread stack in debug builds; `main` now runs on a 64 MiB thread.
 - Scripts listed in `<script type="importmap">` were not crawled.
+- Inline `<script>` dynamic `import("...")` entrypoints (SvelteKit/Vite), Astro island `component-url`/`renderer-url` modules, and TanStack Start / React Router v7 inline hydration manifests (`/assets/*.js`) were not discovered.
+- Third-party icon/consent/chat scripts (e.g. `kit.fontawesome.com`, `js.qualified.com`) and malformed JS-concatenation script URLs returning HTTP 403/429 aborted the entire web crawl with `bot_challenge_required`; cross-origin script 403/429 responses are now skipped while preserving first-party bot-challenge refusal.
 - Anti-bot "Client Challenge" pages served with HTTP 200 were reported as "no endpoints" instead of `bot_challenge_required`.
 
 ## [0.4.0] - 2026-12-21

@@ -423,6 +423,44 @@ fn password_login_session_bodies_and_uploads_work_end_to_end() {
     let err: Value = serde_json::from_slice(&tls.stderr).unwrap();
     assert_eq!(err["error"]["kind"], "network", "{err}");
 
+    // --record-har records redacted HAR 1.2 entries (including redirect hops) and appends across calls.
+    let har_path = root.join("traffic.har");
+    cli.ok(
+        &[
+            "--record-har",
+            har_path.to_str().unwrap(),
+            "password",
+            "update",
+            "--password-stdin",
+        ],
+        "hunter2\n",
+    );
+    cli.ok(
+        &["--record-har", har_path.to_str().unwrap(), "old", "get"],
+        "",
+    );
+    let har_raw = std::fs::read_to_string(&har_path).unwrap();
+    assert!(
+        !har_raw.contains("hunter2")
+            && !har_raw.contains(PASSWORD_MD5)
+            && !har_raw.contains("sid=second"),
+        "HAR leaked secret: {har_raw}"
+    );
+    let har_doc: Value = serde_json::from_str(&har_raw).unwrap();
+    assert_eq!(har_doc["log"]["version"], "1.2");
+    let entries = har_doc["log"]["entries"].as_array().unwrap();
+    // 1 POST /api/password + 2 hops for /api/old -> /api/me
+    assert_eq!(entries.len(), 3, "expected 3 HAR entries, got {entries:?}");
+    assert_eq!(entries[0]["request"]["method"], "POST");
+    assert_eq!(entries[1]["response"]["status"], 301);
+    assert_eq!(entries[2]["response"]["status"], 200);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&har_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "HAR file must be 0600");
+    }
+
     cli.ok(&["auth", "logout"], "");
     assert_eq!(cli.run(&["me", "get"], "").status.code(), Some(3));
     let _ = std::fs::remove_dir_all(&root);

@@ -865,6 +865,10 @@ struct Cli {{
     #[arg(long = "max-bytes", global = true)]
     max_bytes: Option<usize>,
 
+    /// Record redacted HTTP request/response packets to a HAR 1.2 file for debugging or replay
+    #[arg(long = "record-har", global = true)]
+    record_har: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }}
@@ -962,6 +966,10 @@ fn run_main() {{
         max_bytes_explicit: cli.max_bytes,
     }};
     let global = &global_opts;
+
+    if let Some(ref har_path) = cli.record_har {{
+        runtime::set_record_har_path(har_path);
+    }}
 
     let result = match cli.command {{
         Commands::Schema {{ subpath }} => handle_schema(&subpath, global),
@@ -2181,6 +2189,207 @@ mod runtime {
         })
     }
 
+    static RECORD_HAR_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+    pub fn set_record_har_path(path: &str) {
+        let _ = RECORD_HAR_PATH.set(std::path::PathBuf::from(path));
+    }
+
+    fn is_sensitive_har_header(name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "authorization"
+                | "cookie"
+                | "set-cookie"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "api-key"
+                | "x-auth-token"
+                | "x-access-token"
+                | "x-csrf-token"
+                | "x-xsrf-token"
+                | "x-csrftoken"
+        ) || low.contains("token")
+            || low.contains("secret")
+            || super::REDACT_AUTH_HEADERS
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(name))
+    }
+
+    fn redact_har_json_value(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, val) in map {
+                    let low = k.to_ascii_lowercase();
+                    if low.contains("password")
+                        || low.contains("passwd")
+                        || low.contains("secret")
+                        || low.contains("token")
+                        || low == "api_key"
+                        || low == "apikey"
+                    {
+                        out.insert(k.clone(), Value::String("<REDACTED>".to_string()));
+                    } else {
+                        out.insert(k.clone(), redact_har_json_value(val));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => Value::Array(arr.iter().map(redact_har_json_value).collect()),
+            other => other.clone(),
+        }
+    }
+
+    fn record_har_exchange(req: &WireRequestSpec, resp: &HttpResponse, elapsed_ms: u128) {
+        let Some(path) = RECORD_HAR_PATH.get() else {
+            return;
+        };
+        let full_url = format!(
+            "{}{}",
+            req.base_url.trim_end_matches('/'),
+            redact_query_url(&req.path_and_query)
+        );
+        let req_headers: Vec<Value> = req
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let safe_v = if is_sensitive_har_header(k) {
+                    "<REDACTED>"
+                } else {
+                    v.as_str()
+                };
+                serde_json::json!({ "name": k, "value": safe_v })
+            })
+            .collect();
+        let resp_headers: Vec<Value> = resp
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let safe_v = if is_sensitive_har_header(k) {
+                    "<REDACTED>"
+                } else {
+                    v.as_str()
+                };
+                serde_json::json!({ "name": k, "value": safe_v })
+            })
+            .collect();
+        let post_data = if let Some(body) = &req.body {
+            let safe = redact_har_json_value(body);
+            Some(serde_json::json!({
+                "mimeType": "application/json",
+                "text": serde_json::to_string(&safe).unwrap_or_default(),
+            }))
+        } else {
+            req.raw_body.as_ref().map(|raw| {
+                let mime = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("application/octet-stream");
+                let text = if mime.contains("multipart") || mime.contains("form-urlencoded") {
+                    "<REDACTED:FORM_BODY>".to_string()
+                } else {
+                    String::from_utf8_lossy(&raw[..raw.len().min(65536)]).into_owned()
+                };
+                serde_json::json!({ "mimeType": mime, "text": text })
+            })
+        };
+        let resp_mime = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("application/octet-stream");
+        let resp_text = if std::str::from_utf8(&resp.body).is_ok() {
+            if resp_mime.to_ascii_lowercase().contains("json")
+                && let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body)
+            {
+                let safe = redact_har_json_value(&parsed);
+                serde_json::to_string(&safe).unwrap_or_default()
+            } else {
+                let cap = resp.body.len().min(262_144);
+                String::from_utf8_lossy(&resp.body[..cap]).into_owned()
+            }
+        } else {
+            format!("<binary {} bytes>", resp.body.len())
+        };
+        let mut req_obj = serde_json::json!({
+            "method": req.method,
+            "url": full_url,
+            "httpVersion": "HTTP/1.1",
+            "headers": req_headers,
+            "queryString": [],
+            "cookies": [],
+            "headersSize": -1,
+            "bodySize": req.raw_body.as_ref().map_or(-1i64, |b| i64::try_from(b.len()).unwrap_or(-1)),
+        });
+        if let (Some(pd), Some(map)) = (post_data, req_obj.as_object_mut()) {
+            map.insert("postData".to_string(), pd);
+        }
+        let entry = serde_json::json!({
+            "startedDateTime": "1970-01-01T00:00:00.000Z",
+            "time": u64::try_from(elapsed_ms).unwrap_or(0),
+            "request": req_obj,
+            "response": {
+                "status": resp.status,
+                "statusText": "",
+                "httpVersion": "HTTP/1.1",
+                "headers": resp_headers,
+                "cookies": [],
+                "content": {
+                    "size": resp.body.len(),
+                    "mimeType": resp_mime,
+                    "text": resp_text,
+                },
+                "redirectURL": "",
+                "headersSize": -1,
+                "bodySize": resp.body.len(),
+            },
+            "cache": {},
+            "timings": { "send": 0, "wait": u64::try_from(elapsed_ms).unwrap_or(0), "receive": 0 },
+        });
+
+        let mut doc = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|v| v.pointer("/log/entries").and_then(Value::as_array).is_some())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "log": {
+                        "version": "1.2",
+                        "creator": { "name": super::CLI_NAME, "version": super::CLI_VERSION },
+                        "entries": []
+                    }
+                })
+            });
+        if let Some(entries) = doc.pointer_mut("/log/entries").and_then(Value::as_array_mut) {
+            entries.push(entry);
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
+            let tmp = path.with_extension("har.tmp");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut file) = opts.open(&tmp)
+                && std::io::Write::write_all(&mut file, &bytes).is_ok()
+            {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
     /// Sends `req`, following up to five redirects. Credentials are dropped when a redirect
     /// leaves the original origin, and https never downgrades to http.
     pub fn execute_http11(
@@ -2204,7 +2413,9 @@ mod runtime {
             raw_body: req.raw_body.clone(),
         };
         for _ in 0..5 {
+            let hop_start = std::time::Instant::now();
             let resp = execute_once(&current, non_idempotent_without_key)?;
+            record_har_exchange(&current, &resp, hop_start.elapsed().as_millis());
             if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
             }

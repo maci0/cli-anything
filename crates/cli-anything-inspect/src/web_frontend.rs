@@ -188,6 +188,8 @@ pub struct WebFrontendReport {
     pub graphql_operations: Vec<JsGraphqlOperation>,
     #[serde(default)]
     pub auth_detected: AuthFlow,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_alternatives: Vec<AuthFlow>,
     #[serde(default)]
     pub crawl_stats: WebFrontendCrawlStats,
 }
@@ -439,6 +441,22 @@ const IGNORED_SCRIPT_HOSTS: &[&str] = &[
     "appleid.cdn-apple.com",
     "js.stripe.com",
     "js.braintreegateway.com",
+    "kit.fontawesome.com",
+    "use.fontawesome.com",
+    "use.typekit.net",
+    "js.qualified.com",
+    "cdn.cookielaw.org",
+    "consent.cookiebot.com",
+    "cdn.onetrust.com",
+    "js.hs-scripts.com",
+    "js.hsforms.net",
+    "snap.licdn.com",
+    "static.ads-twitter.com",
+    "analytics.tiktok.com",
+    "cdn.heapanalytics.com",
+    "cdn.lr-ingest.io",
+    "cdn.logrocket.io",
+    "cdn.bugsnag.com",
 ];
 
 fn host_matches_domain(host_lower: &str, domain: &str) -> bool {
@@ -661,6 +679,56 @@ fn extract_script_urls_raw(entry_url: &str, html: &str) -> Vec<String> {
         }
     }
 
+    // 4. Inline `<script>` dynamic `import("...")` module entrypoints (SvelteKit `/_app/immutable/entry/*`, Vite).
+    static INLINE_IMPORT_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = INLINE_IMPORT_RE
+        .get_or_init(|| {
+            Regex::new(r#"\bimport\s*\(\s*["']([^"'\s]+\.(?:m?js)(?:\?[^"'\s]*)?)["']\s*\)"#).ok()
+        })
+        .as_ref()
+    {
+        for cap in re.captures_iter(html).take(64) {
+            if let Some(m) = cap.get(1) {
+                maybe_push_script_url(&base, m.as_str().trim(), &mut urls);
+            }
+        }
+    }
+
+    // 5. Astro / island framework attributes (`component-url="/assets/*.js"`, `renderer-url="/assets/*.js"`).
+    static ISLAND_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = ISLAND_URL_RE
+        .get_or_init(|| {
+            Regex::new(r#"(?i)\b(?:component-url|renderer-url)\s*=\s*["']([^"'\s]+\.(?:m?js)(?:\?[^"'\s]*)?)["']"#).ok()
+        })
+        .as_ref()
+    {
+        for cap in re.captures_iter(html).take(64) {
+            if let Some(m) = cap.get(1) {
+                maybe_push_script_url(&base, m.as_str().trim(), &mut urls);
+            }
+        }
+    }
+
+    // 6. TanStack Start / React Router v7 / Vite SSR inline hydration manifests
+    // (e.g. `preloads:["/assets/index-MHM_LPsG.js", ...]`) when explicit script tags are absent.
+    static MANIFEST_ASSET_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if urls.is_empty()
+        && let Some(re) = MANIFEST_ASSET_RE
+            .get_or_init(|| {
+                Regex::new(
+                    r#"["'](/(?:assets|_next/static|_app/immutable|build/assets|static/js)/[A-Za-z0-9._/@-]+\.m?js)["']"#,
+                )
+                .ok()
+            })
+            .as_ref()
+    {
+        for cap in re.captures_iter(html).take(48) {
+            if let Some(m) = cap.get(1) {
+                maybe_push_script_url(&base, m.as_str().trim(), &mut urls);
+            }
+        }
+    }
+
     urls
 }
 
@@ -785,7 +853,15 @@ pub(crate) fn extract_html_hypermedia_endpoints(
 }
 
 fn maybe_push_script_url(base: &url::Url, raw: &str, out: &mut Vec<String>) {
-    if raw.is_empty() || raw.starts_with("data:") || raw.starts_with("javascript:") {
+    if raw.is_empty()
+        || raw.starts_with("data:")
+        || raw.starts_with("javascript:")
+        || raw.contains('\'')
+        || raw.contains('"')
+        || raw.contains('+')
+        || raw.contains("${")
+        || raw.contains("js-tracking")
+    {
         return;
     }
     let Ok(resolved) = base.join(raw) else {
@@ -959,6 +1035,21 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                 api_origins.insert(origin);
             }
             record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
+        } else if cand.call_site == "html:form"
+            && cand.method == "POST"
+            && cand.path.starts_with('/')
+            && !cand.path.starts_with("//")
+            && cand.path.len() > 1
+        {
+            let clean_path = cand
+                .path
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&cand.path)
+                .to_string();
+            if !clean_path.is_empty() && clean_path != "/" {
+                record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
+            }
         }
     }
 
@@ -1120,7 +1211,16 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             opts.timeout_secs,
         ) {
             Ok(r) => r,
-            Err(err) if err.kind == ErrorKind::BotChallengeRequired => return Err(err),
+            Err(err) if err.kind == ErrorKind::BotChallengeRequired => {
+                let is_first_party = url::Url::parse(&bundle_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                    .is_some_and(|h| h == entry_host);
+                if is_first_party && bundles_fetched.is_empty() {
+                    return Err(err);
+                }
+                continue;
+            }
             Err(_) => continue,
         };
         if !(200..300).contains(&resp.status) {
@@ -1166,7 +1266,6 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             opts.timeout_secs,
         ) {
             Ok(r) => r,
-            Err(err) if err.kind == ErrorKind::BotChallengeRequired => return Err(err),
             Err(_) => continue,
         };
         if !(200..300).contains(&resp.status) {
@@ -1203,7 +1302,6 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             opts.timeout_secs,
         ) {
             Ok(r) => r,
-            Err(err) if err.kind == ErrorKind::BotChallengeRequired => return Err(err),
             Err(_) => continue,
         };
         if !(200..300).contains(&resp.status) {
@@ -1262,10 +1360,14 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
 
     let endpoints = deduplicate_structural_candidates(endpoint_map.into_values().collect());
     auth_signals.scan_endpoints(&endpoints, &entry_origin);
-    let auth_detected = match detect_password_login(&request_shapes, auth_signals.has_bearer_header) {
-        Some(login) => login,
-        None => auth_signals.into_auth_flow("API"),
-    };
+    let (auth_detected, auth_alternatives) =
+        match detect_password_login(&request_shapes, auth_signals.has_bearer_header) {
+            Some(login) => {
+                let alts = auth_signals.oauth_alternatives();
+                (login, alts)
+            }
+            None => auth_signals.into_auth_flow_and_alternatives("API"),
+        };
     crawl_stats.crawl_elapsed_ms =
         u64::try_from(crawl_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1278,6 +1380,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         hydration,
         graphql_operations: graphql_ops.into_iter().collect(),
         auth_detected,
+        auth_alternatives,
         crawl_stats,
     })
 }
@@ -1400,6 +1503,10 @@ struct SpaAuthSignals {
     has_oauth_endpoint: bool,
     has_google_oauth: bool,
     google_oauth_scopes: BTreeSet<String>,
+    has_github_oauth: bool,
+    has_microsoft_oauth: bool,
+    has_apple_oauth: bool,
+    has_discord_oauth: bool,
     has_credentials_include: bool,
     csrf_header: Option<String>,
     login_url: Option<String>,
@@ -1420,6 +1527,30 @@ impl SpaAuthSignals {
                 || source.contains("apis.google.com/js/platform.js"))
         {
             self.has_google_oauth = true;
+        }
+        if !self.has_github_oauth
+            && (source.contains("github.com/login/oauth/authorize")
+                || source.contains("github.com/login/oauth/access_token"))
+        {
+            self.has_github_oauth = true;
+        }
+        if !self.has_microsoft_oauth
+            && (source.contains("login.microsoftonline.com/")
+                || source.contains("login.live.com/oauth20_authorize"))
+        {
+            self.has_microsoft_oauth = true;
+        }
+        if !self.has_apple_oauth
+            && (source.contains("appleid.apple.com/auth/authorize")
+                || source.contains("appleid.cdn-apple.com/appleauth"))
+        {
+            self.has_apple_oauth = true;
+        }
+        if !self.has_discord_oauth
+            && (source.contains("discord.com/api/oauth2/authorize")
+                || source.contains("discord.com/oauth2/authorize"))
+        {
+            self.has_discord_oauth = true;
         }
         if source.contains("googleapis.com/auth/")
             && let Some(re) = GOOGLE_SCOPE_RE
@@ -1529,23 +1660,8 @@ impl SpaAuthSignals {
         }
     }
 
-    fn into_auth_flow(self, env_prefix: &str) -> AuthFlow {
-        if self.has_bearer_header || self.has_explicit_oauth_flow {
-            return AuthFlow::BearerToken {
-                env_var: format!("{env_prefix}_TOKEN"),
-                refresh_url: None,
-            };
-        }
-        if self.csrf_header.is_some()
-            || self.has_credentials_include
-            || self.has_session_endpoint
-        {
-            return AuthFlow::BrowserSession {
-                login_url: self.login_url.unwrap_or_default(),
-                cookie_names: vec!["session".to_string()],
-                csrf_header: self.csrf_header,
-            };
-        }
+    fn oauth_alternatives(&self) -> Vec<AuthFlow> {
+        let mut out = Vec::new();
         if self.has_google_oauth {
             let scopes = if self.google_oauth_scopes.is_empty() {
                 vec![
@@ -1554,21 +1670,88 @@ impl SpaAuthSignals {
                     "profile".to_string(),
                 ]
             } else {
-                self.google_oauth_scopes.into_iter().take(16).collect()
+                self.google_oauth_scopes.iter().take(16).cloned().collect()
             };
-            return AuthFlow::OAuth2Pkce {
+            out.push(AuthFlow::OAuth2Pkce {
                 authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
                 token_url: "https://oauth2.googleapis.com/token".to_string(),
                 scopes,
-            };
+            });
+        }
+        if self.has_github_oauth {
+            out.push(AuthFlow::OAuth2Pkce {
+                authorize_url: "https://github.com/login/oauth/authorize".to_string(),
+                token_url: "https://github.com/login/oauth/access_token".to_string(),
+                scopes: vec!["read:user".to_string(), "user:email".to_string()],
+            });
+        }
+        if self.has_microsoft_oauth {
+            out.push(AuthFlow::OAuth2Pkce {
+                authorize_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+                    .to_string(),
+                token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token".to_string(),
+                scopes: vec![
+                    "openid".to_string(),
+                    "email".to_string(),
+                    "profile".to_string(),
+                ],
+            });
+        }
+        if self.has_apple_oauth {
+            out.push(AuthFlow::OAuth2Pkce {
+                authorize_url: "https://appleid.apple.com/auth/authorize".to_string(),
+                token_url: "https://appleid.apple.com/auth/token".to_string(),
+                scopes: vec!["name".to_string(), "email".to_string()],
+            });
+        }
+        if self.has_discord_oauth {
+            out.push(AuthFlow::OAuth2Pkce {
+                authorize_url: "https://discord.com/api/oauth2/authorize".to_string(),
+                token_url: "https://discord.com/api/oauth2/token".to_string(),
+                scopes: vec!["identify".to_string(), "email".to_string()],
+            });
+        }
+        out
+    }
+
+    fn into_auth_flow_and_alternatives(self, env_prefix: &str) -> (AuthFlow, Vec<AuthFlow>) {
+        let mut oauth_alts = self.oauth_alternatives();
+        if self.has_bearer_header || self.has_explicit_oauth_flow {
+            return (
+                AuthFlow::BearerToken {
+                    env_var: format!("{env_prefix}_TOKEN"),
+                    refresh_url: None,
+                },
+                oauth_alts,
+            );
+        }
+        if self.csrf_header.is_some()
+            || self.has_credentials_include
+            || self.has_session_endpoint
+        {
+            return (
+                AuthFlow::BrowserSession {
+                    login_url: self.login_url.unwrap_or_default(),
+                    cookie_names: vec!["session".to_string()],
+                    csrf_header: self.csrf_header,
+                },
+                oauth_alts,
+            );
+        }
+        if !oauth_alts.is_empty() {
+            let primary = oauth_alts.remove(0);
+            return (primary, oauth_alts);
         }
         if self.has_oauth_endpoint {
-            return AuthFlow::BearerToken {
-                env_var: format!("{env_prefix}_TOKEN"),
-                refresh_url: None,
-            };
+            return (
+                AuthFlow::BearerToken {
+                    env_var: format!("{env_prefix}_TOKEN"),
+                    refresh_url: None,
+                },
+                Vec::new(),
+            );
         }
-        AuthFlow::None
+        (AuthFlow::None, Vec::new())
     }
 }
 
@@ -3191,7 +3374,7 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
             base_url,
             extra_origins,
             auth,
-            auth_alternatives: Vec::new(),
+            auth_alternatives: report.auth_alternatives,
             endpoints,
             unknowns,
         },
@@ -3437,6 +3620,48 @@ mod tests {
                 "https://framatube.org/client/en-US/polyfills-3LBCLK2H.js".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn extract_script_urls_recovers_inline_imports_islands_and_manifests() {
+        let html = r#"<!doctype html>
+<html>
+<body>
+  <script nonce="abc">Promise.all([import("/_app/immutable/entry/start.CPcjlHki.js"), import("/_app/immutable/entry/app.7T6hXl9X.js")])</script>
+  <astro-island component-url="/assets/Hero-123.js" renderer-url="/assets/client.js"></astro-island>
+  <script src="https://kit.fontawesome.com/abc.js"></script>
+  <script src="https://public-assets.example.com/public/js-tracking/' + x"></script>
+</body>
+</html>"#;
+
+        let urls = extract_script_urls("https://app.example.com/", html);
+        assert_eq!(
+            urls,
+            vec![
+                "https://app.example.com/_app/immutable/entry/app.7T6hXl9X.js".to_string(),
+                "https://app.example.com/_app/immutable/entry/start.CPcjlHki.js".to_string(),
+                "https://app.example.com/assets/Hero-123.js".to_string(),
+                "https://app.example.com/assets/client.js".to_string(),
+            ]
+        );
+
+        let manifest_only = r#"<html><body><script>window.__m={preloads:["/assets/index-MHM_LPsG.js"]};</script></body></html>"#;
+        assert_eq!(
+            extract_script_urls("https://railway.example.com/", manifest_only),
+            vec!["https://railway.example.com/assets/index-MHM_LPsG.js".to_string()]
+        );
+
+        let mut signals = SpaAuthSignals::default();
+        signals.scan_source(
+            r#"<script src="https://accounts.google.com/gsi/client"></script>
+               <a href="https://github.com/login/oauth/authorize?client_id=abc">GitHub</a>
+               <a href="https://login.microsoftonline.com/common/oauth2/v2.0/authorize">MS</a>"#,
+        );
+        let (primary, alts) = signals.into_auth_flow_and_alternatives("DEMO");
+        assert!(matches!(primary, AuthFlow::OAuth2Pkce { ref authorize_url, .. } if authorize_url.contains("accounts.google.com")));
+        assert_eq!(alts.len(), 2);
+        assert!(matches!(&alts[0], AuthFlow::OAuth2Pkce { authorize_url, .. } if authorize_url.contains("github.com/login/oauth")));
+        assert!(matches!(&alts[1], AuthFlow::OAuth2Pkce { authorize_url, .. } if authorize_url.contains("login.microsoftonline.com")));
     }
 
     #[test]
