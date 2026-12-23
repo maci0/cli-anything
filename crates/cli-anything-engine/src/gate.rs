@@ -456,8 +456,11 @@ fn gate_output_ux(ws_dir: &Path, clispec: Option<&CliSpecDocument>) -> GateCheck
 fn gate_security_hygiene(ws_dir: &Path) -> GateCheckResult {
     let mut findings = Vec::new();
 
-    // 1. Scan all workspace cassettes, evidence, specs, config, and generated files for secrets.
+    // 1. Scan all workspace cassettes, evidence, specs, config, and generated files for secrets,
+    // capturing Cargo.toml and src/main.rs during the single walk to avoid redundant disk reads.
     let files = collect_scannable_files(ws_dir);
+    let mut cargo_text: Option<String> = None;
+    let mut main_text: Option<String> = None;
     for file in files {
         if let Ok(content) = fs::read_to_string(&file) {
             let rel = file
@@ -471,14 +474,21 @@ fn gate_security_hygiene(ws_dir: &Path) -> GateCheckResult {
             if rel.starts_with("generated/src/") && contains_unsafe_usage(&content) {
                 findings.push(format!("{rel}: contains unsafe code or allow(unsafe_code)"));
             }
+            if rel == "generated/Cargo.toml" {
+                cargo_text = Some(content);
+            } else if rel == "generated/src/main.rs" {
+                main_text = Some(content);
+            }
         }
     }
 
     // 2. Verify `unsafe_code = "forbid"` in generated Cargo.toml or `#![forbid(unsafe_code)]` in src/main.rs.
-    let gen_cargo_path = ws_dir.join("generated/Cargo.toml");
-    let gen_main_path = ws_dir.join("generated/src/main.rs");
-    let cargo_text = fs::read_to_string(&gen_cargo_path).ok();
-    let main_text = fs::read_to_string(&gen_main_path).ok();
+    if cargo_text.is_none() {
+        cargo_text = fs::read_to_string(ws_dir.join("generated/Cargo.toml")).ok();
+    }
+    if main_text.is_none() {
+        main_text = fs::read_to_string(ws_dir.join("generated/src/main.rs")).ok();
+    }
 
     if cargo_text.is_none() {
         findings.push("missing generated/Cargo.toml".to_string());

@@ -45,7 +45,7 @@ pub fn generate_workspace_artifacts(
     validate_cli_name(&target.cli_name)?;
 
     let spec = codegen::enrich_clispec(target, &compile_target_to_clispec(target));
-    let clispec_json = serde_json::to_string_pretty(&spec).map_err(|e| {
+    let mut clispec_json = serde_json::to_string_pretty(&spec).map_err(|e| {
         ToolError::new(
             ErrorKind::Internal,
             format!("failed to serialize clispec v0.3 document: {e}"),
@@ -53,7 +53,7 @@ pub fn generate_workspace_artifacts(
     })?;
     let usage_kdl = render_usage_kdl(&spec);
     let opencli_val = render_opencli_json(&spec);
-    let opencli_json = serde_json::to_string_pretty(&opencli_val).map_err(|e| {
+    let mut opencli_json = serde_json::to_string_pretty(&opencli_val).map_err(|e| {
         ToolError::new(
             ErrorKind::Internal,
             format!("failed to serialize opencli document: {e}"),
@@ -61,10 +61,13 @@ pub fn generate_workspace_artifacts(
     })?;
 
     let cargo_toml = codegen::render_generated_cargo_toml(target);
-    let main_rs = codegen::render_generated_main_rs(target, &spec);
+    let main_rs = codegen::render_generated_main_rs_with_json(target, &clispec_json);
     let conformance_rs = codegen::render_generated_conformance_test(target);
     let skill_md = render_minimal_skill(target, &spec);
     let workflows_md = render_workflows_reference(target);
+
+    clispec_json.push('\n');
+    opencli_json.push('\n');
 
     let specs_dir = out_root.join("specs");
     let cli_dir = out_root.join("generated");
@@ -84,9 +87,9 @@ pub fn generate_workspace_artifacts(
 
     let mut files_written = Vec::with_capacity(8);
 
-    write_artifact(&clispec_path, &format!("{clispec_json}\n"), out_root, &mut files_written)?;
+    write_artifact(&clispec_path, &clispec_json, out_root, &mut files_written)?;
     write_artifact(&usage_path, &usage_kdl, out_root, &mut files_written)?;
-    write_artifact(&opencli_path, &format!("{opencli_json}\n"), out_root, &mut files_written)?;
+    write_artifact(&opencli_path, &opencli_json, out_root, &mut files_written)?;
     write_artifact(&cargo_path, &cargo_toml, out_root, &mut files_written)?;
     write_artifact(&main_path, &main_rs, out_root, &mut files_written)?;
     write_artifact(&conformance_path, &conformance_rs, out_root, &mut files_written)?;

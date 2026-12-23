@@ -459,7 +459,16 @@ struct EndpointPlan<'a> {
 }
 
 /// Renders a complete, standalone, compilable `clig` + `clispec` v0.3 Rust CLI binary (`src/main.rs`).
+#[cfg(test)]
 pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocument) -> String {
+    let enriched_spec = enrich_clispec(target, spec);
+    let spec_json =
+        serde_json::to_string_pretty(&enriched_spec).unwrap_or_else(|_| "{}".to_string());
+    render_generated_main_rs_with_json(target, &spec_json)
+}
+
+/// Renders `src/main.rs` reusing an already-enriched and serialized `clispec.v0.3.json` string.
+pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json: &str) -> String {
     let cli_name = &target.cli_name;
     let version = if target.version.trim().is_empty() {
         "0.1.0"
@@ -470,9 +479,7 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let auth_flows = all_auth_flows(target);
     let has_auth = !auth_flows.is_empty();
 
-    let enriched_spec = enrich_clispec(target, spec);
-    let spec_json = serde_json::to_string_pretty(&enriched_spec).unwrap_or_else(|_| "{}".to_string());
-    let raw_spec_lit = raw_rust_string_literal(&spec_json);
+    let raw_spec_lit = raw_rust_string_literal(spec_json);
 
     // Build command trie for discovered endpoints (skipping built-in collisions).
     let mut root_trie: BTreeMap<String, CmdNode<'_>> = BTreeMap::new();

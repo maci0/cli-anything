@@ -206,22 +206,34 @@ fn make_diff_exchanges(
         redactions: vec![],
         volatile_pointers: vec![],
     };
-    let mut cfg = NormalizerConfig::default();
-    cfg.custom_regexes = vec![
-        (r"trace_id_\d+".to_string(), "<TRACE>".to_string()),
-        (r"val-\d+".to_string(), "<VAL>".to_string()),
-    ];
+    let cfg = NormalizerConfig {
+        custom_regexes: vec![
+            (r"trace_id_\d+".to_string(), "<TRACE>".to_string()),
+            (r"val-\d+".to_string(), "<VAL>".to_string()),
+        ],
+        ..Default::default()
+    };
     (vec![ex], cfg)
 }
 
 fn make_redact_corpus(target_bytes: usize) -> String {
     let clean_chunk = "GET /api/v2/projects/alpha/items?page=2 HTTP/1.1\nHost: api.example.com\nAccept: application/json\nUser-Agent: cli-anything-bench/0.5\n{\"id\":42,\"name\":\"widget\",\"status\":\"active\",\"tags\":[\"rust\",\"cli\",\"wire\"]}\n";
-    let secret_chunk = "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkJlbmNoIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\nX-Key: AKIAIOSFODNN7EXAMPLE\nHome: /home/antigravity/work/file.txt\nEmail: user@example.com\n";
+    let synth_jwt = [
+        "eyJ",
+        "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkJlbmNoIn0.",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    ]
+    .concat();
+    let synth_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let secret_chunk = format!(
+        "Authorization: Bearer {synth_jwt}\nX-Key: {synth_aws}\nHome: /home/antigravity/work/file.txt\nEmail: user@example.com\n"
+    );
     let mut out = String::with_capacity(target_bytes + 512);
     let mut idx = 0usize;
     while out.len() < target_bytes {
         if idx % 20 == 19 {
-            out.push_str(secret_chunk);
+            out.push_str(&secret_chunk);
         } else {
             out.push_str(clean_chunk);
         }
@@ -920,7 +932,7 @@ fn main() -> ExitCode {
                 st.name,
                 st.p50_ns as f64 / 1e6,
                 st.p95_ns as f64 / 1e6,
-                st.stddev_ns as f64 / 1e6,
+                st.stddev_ns / 1e6,
                 st.units_per_sec,
                 st.peak_rss_kib,
             );

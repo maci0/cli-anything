@@ -361,12 +361,21 @@ pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> Stri
         table_rows.push_str("| `doctor` | read | check readiness |\n");
         table_rows.push_str("| `schema` | read | print clispec v0.3 |\n");
     } else {
+        let spec_cmd_names: std::collections::HashSet<&str> =
+            spec.commands.iter().map(|c| c.name.as_str()).collect();
         let mut seen = BTreeSet::new();
         for ep in &target.endpoints {
             if !seen.insert(ep.command_path.as_str()) {
                 continue;
             }
-            if !spec.commands.iter().any(|c| c.name == ep.command_path) {
+            if !spec_cmd_names.contains(ep.command_path.as_str()) {
+                continue;
+            }
+            if seen.len() > 10
+                || used_words >= max_body_words_target
+                || used_chars >= max_body_chars_target
+            {
+                omitted += 1;
                 continue;
             }
             let row = format!(
@@ -376,8 +385,7 @@ pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> Stri
                 compact_endpoint_note(ep)
             );
             let rw = count_words(&row);
-            if seen.len() <= 10
-                && used_words + rw <= max_body_words_target
+            if used_words + rw <= max_body_words_target
                 && used_chars + row.len() <= max_body_chars_target
             {
                 table_rows.push_str(&row);
@@ -1277,41 +1285,57 @@ fn has_unbalanced_double_quotes(line: &str) -> bool {
     !count.is_multiple_of(2)
 }
 
-fn check_secrets_and_local_paths(content: &str, findings: &mut Vec<SkillLintFinding>) {
-    let secret_patterns: &[(&str, &str)] = &[
-        (
-            "unredacted JWT",
+const SKILL_SECRET_LABELS: &[&str] = &[
+    "unredacted JWT",
+    "unredacted GitHub token",
+    "unredacted AWS access key",
+    "unredacted Stripe live key",
+    "unredacted PEM private key",
+];
+
+const SKILL_LOCAL_PATH_LABELS: &[&str] = &[
+    "macOS user home path",
+    "Linux user home path",
+    "Windows user profile path",
+    "local temp path",
+];
+
+/// Single-pass `RegexSet` (Aho–Corasick literal prefilter + multi-pattern DFA:
+/// <https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm>) covering all 5 secret
+/// patterns (0..5) and 4 local-path patterns (5..9) in `SKILL.md` linting.
+static SKILL_SECRET_PATH_SET: std::sync::LazyLock<Option<regex::RegexSet>> =
+    std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
             r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
-        ),
-        ("unredacted GitHub token", r"gh[pousr]_[A-Za-z0-9]{20,}"),
-        ("unredacted AWS access key", r"AKIA[0-9A-Z]{16}"),
-        ("unredacted Stripe live key", r"sk_live_[A-Za-z0-9]{16,}"),
-        (
-            "unredacted PEM private key",
+            r"gh[pousr]_[A-Za-z0-9]{20,}",
+            r"AKIA[0-9A-Z]{16}",
+            r"sk_live_[A-Za-z0-9]{16,}",
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-        ),
-    ];
-    for &(label, pat) in secret_patterns {
-        if let Ok(re) = Regex::new(pat)
-            && re.is_match(content)
-        {
+            r"/Users/[A-Za-z0-9._-]+",
+            r"/home/[A-Za-z0-9._-]+",
+            r"[A-Za-z]:\\Users\\",
+            r"/private/var/",
+        ])
+        .ok()
+    });
+
+static SKILL_MD_LINK_RE: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(r"\[[^\]]*\]\(([^)]*)\)").ok());
+
+fn check_secrets_and_local_paths(content: &str, findings: &mut Vec<SkillLintFinding>) {
+    let Some(set) = SKILL_SECRET_PATH_SET.as_ref() else {
+        return;
+    };
+    for idx in set.matches(content).iter() {
+        if let Some(label) = SKILL_SECRET_LABELS.get(idx) {
             findings.push(SkillLintFinding {
                 code: "SKL009".to_string(),
                 severity: Severity::Error,
                 message: format!("detected {label} in SKILL.md"),
             });
-        }
-    }
-
-    let local_path_patterns: &[(&str, &str)] = &[
-        ("macOS user home path", r"/Users/[A-Za-z0-9._-]+"),
-        ("Linux user home path", r"/home/[A-Za-z0-9._-]+"),
-        ("Windows user profile path", r"[A-Za-z]:\\Users\\"),
-        ("local temp path", r"/private/var/"),
-    ];
-    for &(label, pat) in local_path_patterns {
-        if let Ok(re) = Regex::new(pat)
-            && re.is_match(content)
+        } else if let Some(label) = idx
+            .checked_sub(SKILL_SECRET_LABELS.len())
+            .and_then(|j| SKILL_LOCAL_PATH_LABELS.get(j))
         {
             findings.push(SkillLintFinding {
                 code: "SKL009".to_string(),
@@ -1323,7 +1347,10 @@ fn check_secrets_and_local_paths(content: &str, findings: &mut Vec<SkillLintFind
 }
 
 fn check_markdown_links(body: &str, findings: &mut Vec<SkillLintFinding>) {
-    let Ok(re) = Regex::new(r"\[[^\]]*\]\(([^)]*)\)") else {
+    if !body.contains("](") {
+        return;
+    }
+    let Some(re) = SKILL_MD_LINK_RE.as_ref() else {
         return;
     };
     let mut in_fence = false;
@@ -1333,7 +1360,7 @@ fn check_markdown_links(body: &str, findings: &mut Vec<SkillLintFinding>) {
             in_fence = !in_fence;
             continue;
         }
-        if in_fence {
+        if in_fence || !line.contains("](") {
             continue;
         }
         for cap in re.captures_iter(line) {

@@ -589,7 +589,7 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
                 dst.len() == prefix.len() + 64 + suffix.len()
                     && dst.starts_with(prefix)
                     && dst.ends_with(suffix)
-                    && &dst[prefix.len()..prefix.len() + 64] == sha256_hex(src.as_bytes())
+                    && dst[prefix.len()..prefix.len() + 64] == sha256_hex(src.as_bytes())
             }) {
                 let prefix_owned = prefix.to_owned();
                 let suffix_owned = suffix.to_owned();

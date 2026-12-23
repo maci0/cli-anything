@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Performance optimizations across `wire`, `inspect`, `codegen`, and `engine` (documented in `docs/PERFORMANCE.md` with reproducible `perf_bench` harness and offline SVG/HTML dashboard):
+  - `wire_diff` **3,151× faster** (`1,014.8 ms → 0.322 ms`) via `LazyLock` built-in regexes, per-call `CompiledNormalizer`, `Cow<str>`, `HashMap` header indexing, and zero-clone JSON equality.
+  - `inspect_js_bundle` **1.64× faster** (`30.1 ms → 18.4 ms`, **33×** at 1 KB) via single shared `oxc_parser` AST parse (`with_parsed_js_program`), zero-copy `js_shapes::new_function`, and `LazyLock` regexes + regex-only HTML/RSC hydration scanning.
+  - `inspect_native_elf` **1.42× faster** (`72.0 ms → 50.8 ms`) via whole-buffer `regex::bytes::RegexSet` auth & Tauri marker prefilters and `b'/'` fast-path.
+  - `wire_redact_scan` **1.38× faster** (`5.03 ms → 3.64 ms`, **-34.2% Callgrind instructions**, **-84.6% `memcpy`**) via `LazyLock<RegexSet>` prefilters, single-pass `Cow<str>` control-char stripping, and collapsed fixed-point loop.
+  - `codegen_and_lint` **1.16× faster** and `e2e_workspace_gate` **1.27× faster** via `LazyLock<RegexSet>` in `skill.rs`, `HashSet` command lookup, single `CliSpecDocument` serialization, and deduplicated `gate_security_hygiene` file reads.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

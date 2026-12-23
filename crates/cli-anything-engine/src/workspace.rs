@@ -749,20 +749,35 @@ fn exchanges_to_har_json(exchanges: &[WireExchange]) -> Result<String, ToolError
 /// GitHub tokens, Stripe live keys, JWTs, or PEM private key headers) embedded inside
 /// specification descriptions and evidence metadata so synthesis does not self-trip
 /// `policy_denied` on official API documentation examples.
-pub(crate) fn redact_doc_example_secrets(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-
-    // Companion AWS docs example secret key constructed dynamically to avoid literal secret strings.
-    let aws_doc_example_secret: Vec<u8> = [
+static AWS_DOC_EXAMPLE_SECRET: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    [
         b"wJalrXUtnFEMI/".as_slice(),
         b"K7MDENG/".as_slice(),
         b"bPxRfiCY".as_slice(),
         b"EXAMPLEKEY".as_slice(),
     ]
-    .concat();
+    .concat()
+});
+
+pub(crate) fn redact_doc_example_secrets(input: &str) -> String {
+    if !input.contains("AKIA")
+        && !input.contains("wJalr")
+        && !input.contains("ghp_")
+        && !input.contains("gho_")
+        && !input.contains("ghu_")
+        && !input.contains("ghs_")
+        && !input.contains("ghr_")
+        && !input.contains("sk_live_")
+        && !input.contains("eyJ")
+        && !input.contains("-----BEGIN ")
+    {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let aws_doc_example_secret = AWS_DOC_EXAMPLE_SECRET.as_slice();
 
     while i < len {
         // 1. AWS Access Key ID: `AKIA[0-9A-Z]{16}`
@@ -778,7 +793,7 @@ pub(crate) fn redact_doc_example_secrets(input: &str) -> String {
         }
         // 1b. Companion AWS docs example secret access key
         let sec_len = aws_doc_example_secret.len();
-        if i + sec_len <= len && &bytes[i..i + sec_len] == aws_doc_example_secret.as_slice() {
+        if i + sec_len <= len && &bytes[i..i + sec_len] == aws_doc_example_secret {
             out.push_str("<REDACTED:AWS_SECRET_KEY_EXAMPLE>");
             i += sec_len;
             continue;

@@ -3109,6 +3109,7 @@ fn scan_printable_ascii_bytes(
     endpoints: &mut BTreeSet<String>,
     auth_hints: &mut BTreeSet<String>,
 ) {
+    let need_per_run_auth = scan_native_auth_hints_bytes(scan_slice, auth_hints);
     let mut idx = 0usize;
     let len = scan_slice.len();
     while idx < len {
@@ -3120,11 +3121,19 @@ fn scan_printable_ascii_bytes(
         while idx < len && (0x20..=0x7e).contains(&scan_slice[idx]) {
             idx += 1;
         }
-        if idx - start >= 4
-            && let Ok(run) = std::str::from_utf8(&scan_slice[start..idx])
-        {
-            scan_native_binary_ascii_run(run, origins, endpoints);
-            scan_native_auth_hints(run, auth_hints);
+        if idx - start >= 4 {
+            let slice = &scan_slice[start..idx];
+            let has_slash = slice.contains(&b'/');
+            if (has_slash || need_per_run_auth)
+                && let Ok(run) = std::str::from_utf8(slice)
+            {
+                if has_slash {
+                    scan_native_binary_ascii_run(run, origins, endpoints);
+                }
+                if need_per_run_auth {
+                    scan_native_auth_hints(run, auth_hints);
+                }
+            }
         }
     }
 }
@@ -3266,6 +3275,70 @@ fn filter_source_specific_noise(source_name: &str, endpoints: &mut BTreeSet<Stri
             ep != "/api/v1/log/entries" && !ep.starts_with("/api/v1/log/entries/")
         });
     }
+}
+
+/// Whole-buffer `regex::bytes::RegexSet` (Aho–Corasick literal prefilter + single-pass DFA:
+/// <https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm>) for native binary auth hints.
+/// Scans the binary once instead of invoking a matcher on every printable ASCII run.
+static NATIVE_AUTH_BYTES_SET: std::sync::LazyLock<Option<regex::bytes::RegexSet>> =
+    std::sync::LazyLock::new(|| {
+        regex::bytes::RegexSet::new([
+            r"(?i-u)x-gotify-key",                                   // 0
+            r"(?i-u)x-syncthing-api-key",                            // 1
+            r"(?i-u)x-api-key",                                      // 2
+            r"(?i-u)x-auth-token",                                   // 3
+            r"(?i-u)(?:^|[^a-z0-9_-])api-key(?:$|[^a-z0-9_-])",      // 4
+            r"(?i-u)authorization: bearer",                          // 5
+            r"(?-u)Bearer ",                                         // 6
+            r"(?i-u)authorization",                                  // 7
+            r"(?i-u)bearer",                                         // 8
+            r"(?i-u)(?:authorization: basic|www-authenticate: basic|basic realm=)", // 9
+            r"(?i-u)/oauth2?/(?:authorize|token)",                   // 10
+            r"(?i-u)oauth2",                                         // 11
+            r"(?i-u)authorization_code",                             // 12
+        ])
+        .ok()
+    });
+
+/// Scans `bytes` once for native auth hints. Returns `true` only if a same-run pair check
+/// (`authorization`+`bearer` or `oauth2`+`authorization_code`) still needs per-run confirmation.
+fn scan_native_auth_hints_bytes(bytes: &[u8], auth_hints: &mut BTreeSet<String>) -> bool {
+    let Some(set) = NATIVE_AUTH_BYTES_SET.as_ref() else {
+        return true;
+    };
+    let m = set.matches(bytes);
+    if !m.matched_any() {
+        return false;
+    }
+    if m.matched(0) {
+        auth_hints.insert("header:X-Gotify-Key".to_string());
+    }
+    if m.matched(1) {
+        auth_hints.insert("header:X-Syncthing-API-Key".to_string());
+    }
+    if m.matched(2) {
+        auth_hints.insert("header:X-API-Key".to_string());
+    }
+    if m.matched(3) {
+        auth_hints.insert("header:X-Auth-Token".to_string());
+    }
+    if m.matched(4) {
+        auth_hints.insert("header:api-key".to_string());
+    }
+    let has_bearer = m.matched(5) || m.matched(6);
+    if has_bearer {
+        auth_hints.insert("bearer".to_string());
+    }
+    if m.matched(9) {
+        auth_hints.insert("basic".to_string());
+    }
+    let has_oauth2 = m.matched(10);
+    if has_oauth2 {
+        auth_hints.insert("oauth2".to_string());
+    }
+    let need_bearer_pair = !has_bearer && m.matched(7) && m.matched(8);
+    let need_oauth_pair = !has_oauth2 && m.matched(11) && m.matched(12);
+    need_bearer_pair || need_oauth_pair
 }
 
 /// Single-pass `RegexSet` (Aho–Corasick literal prefilter + multi-pattern DFA:
@@ -6763,6 +6836,21 @@ fn scan_tauri_text(text: &str, assume_tauri: bool, commands: &mut BTreeSet<Strin
     marker
 }
 
+static TAURI_MARKER_BYTES_SET: std::sync::LazyLock<Option<regex::bytes::RegexSet>> =
+    std::sync::LazyLock::new(|| {
+        regex::bytes::RegexSet::new([
+            r"(?-u)__cmd__",
+            r"(?-u)__TAURI__",
+            r"(?-u)__TAURI_INTERNALS__",
+            r"(?-u)ipc://localhost",
+            r"(?-u)ipc\.localhost",
+            r"(?-u)tauri://",
+            r"(?-u)@tauri-apps/",
+            r"(?-u)tauri_runtime",
+        ])
+        .ok()
+    });
+
 fn scan_tauri_bytes(bytes: &[u8], commands: &mut BTreeSet<String>) -> bool {
     scan_tauri_bytes_with_marker(bytes, false, commands)
 }
@@ -6772,6 +6860,12 @@ fn scan_tauri_bytes_with_marker(
     assume_tauri: bool,
     commands: &mut BTreeSet<String>,
 ) -> bool {
+    if !assume_tauri
+        && let Some(set) = TAURI_MARKER_BYTES_SET.as_ref()
+        && !set.is_match(bytes)
+    {
+        return false;
+    }
     let mut found_marker = assume_tauri;
     let mut deferred_runs: Vec<&str> = Vec::new();
     let mut idx = 0usize;

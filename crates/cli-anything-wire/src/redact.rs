@@ -320,10 +320,10 @@ fn needs_control_strip(input: &str, strip_newlines_tabs: bool) -> bool {
     while i < bytes.len() {
         let b = bytes[i];
         if b < 0x80 {
-            if b < 0x20 || b == 0x7f {
-                if strip_newlines_tabs || !matches!(b, b'\n' | b'\r' | b'\t') {
-                    return true;
-                }
+            if (b < 0x20 || b == 0x7f)
+                && (strip_newlines_tabs || !matches!(b, b'\n' | b'\r' | b'\t'))
+            {
+                return true;
             }
             i += 1;
         } else {
