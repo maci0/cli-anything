@@ -3,7 +3,7 @@ use cli_anything_codegen::{SkillBudget, lint_skill};
 use cli_anything_evidence::{ErrorKind, EvidenceLedger, ToolError};
 use cli_anything_ir::{
     Cardinality, CliSpecDocument, OutputKind, PaginationStyle, Severity, TargetSpec,
-    compile_target_to_clispec, validate_clispec,
+    validate_clispec,
 };
 use cli_anything_wire::{CassetteLockfile, load_cassette_jsonl, scan_for_unredacted_secrets};
 use serde::{Deserialize, Serialize};
@@ -202,16 +202,19 @@ fn gate_wire_fidelity(
                 }
             }
 
-            // Detect unbacked / hallucinated commands present in clispec but not in compiled TargetSpec.
-            let expected_spec = compile_target_to_clispec(target);
-            let mut expected_names: BTreeSet<&str> = expected_spec
-                .commands
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect();
-            // Standard codegen-enriched built-in commands emitted by cli-anything-codegen.
-            expected_names.insert("mcp-serve");
+            // Detect unbacked / hallucinated commands present in clispec but not in TargetSpec.
+            let mut expected_names: BTreeSet<&str> = BTreeSet::from([
+                "schema",
+                "doctor",
+                "version",
+                "completions",
+                "mcp-serve",
+            ]);
+            for ep in &target.endpoints {
+                expected_names.insert(ep.command_path.as_str());
+            }
             if !matches!(target.auth, cli_anything_ir::AuthFlow::None) {
+                expected_names.insert("auth status");
                 expected_names.insert("auth login");
                 expected_names.insert("auth logout");
                 expected_names.insert("auth profiles");

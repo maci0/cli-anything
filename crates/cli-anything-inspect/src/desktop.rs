@@ -3109,7 +3109,9 @@ fn scan_printable_ascii_bytes(
     endpoints: &mut BTreeSet<String>,
     auth_hints: &mut BTreeSet<String>,
 ) {
+    const MAX_SEEN_RUNS: usize = 65_536;
     let need_per_run_auth = scan_native_auth_hints_bytes(scan_slice, auth_hints);
+    let mut seen_runs: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     let mut idx = 0usize;
     let len = scan_slice.len();
     while idx < len {
@@ -3124,14 +3126,20 @@ fn scan_printable_ascii_bytes(
         if idx - start >= 4 {
             let slice = &scan_slice[start..idx];
             let has_slash = slice.contains(&b'/');
-            if (has_slash || need_per_run_auth)
-                && let Ok(run) = std::str::from_utf8(slice)
-            {
-                if has_slash {
-                    scan_native_binary_ascii_run(run, origins, endpoints);
+            if has_slash || need_per_run_auth {
+                if seen_runs.contains(slice) {
+                    continue;
                 }
-                if need_per_run_auth {
-                    scan_native_auth_hints(run, auth_hints);
+                if seen_runs.len() < MAX_SEEN_RUNS {
+                    seen_runs.insert(slice);
+                }
+                if let Ok(run) = std::str::from_utf8(slice) {
+                    if has_slash {
+                        scan_native_binary_ascii_run(run, origins, endpoints);
+                    }
+                    if need_per_run_auth {
+                        scan_native_auth_hints(run, auth_hints);
+                    }
                 }
             }
         }

@@ -1,124 +1,124 @@
 {
-  "peak_rss_kib": 43080,
+  "peak_rss_kib": 42944,
   "core": [
     {
       "name": "wire_diff",
       "unit": "json_fields",
       "scale_n": 200,
       "samples": 25,
-      "min_ns": 309725,
-      "p50_ns": 324010,
-      "p90_ns": 357116,
-      "p95_ns": 430078,
-      "p99_ns": 457765,
-      "max_ns": 457765,
-      "mean_ns": 338183.92,
-      "stddev_ns": 34930.67452646169,
-      "ns_per_unit": 1620.05,
-      "units_per_sec": 617264.8992315052,
-      "peak_rss_kib": 3932
+      "min_ns": 302819,
+      "p50_ns": 327481,
+      "p90_ns": 389202,
+      "p95_ns": 431790,
+      "p99_ns": 446827,
+      "max_ns": 446827,
+      "mean_ns": 334748.12,
+      "stddev_ns": 36548.26422944871,
+      "ns_per_unit": 1637.405,
+      "units_per_sec": 610722.4541271096,
+      "peak_rss_kib": 4000
     },
     {
       "name": "wire_redact_scan",
       "unit": "bytes",
       "scale_n": 100000,
       "samples": 25,
-      "min_ns": 3605240,
-      "p50_ns": 3659095,
-      "p90_ns": 3737124,
-      "p95_ns": 3961516,
-      "p99_ns": 3983153,
-      "max_ns": 3983153,
-      "mean_ns": 3686355.32,
-      "stddev_ns": 93084.9627885063,
-      "ns_per_unit": 36.59095,
-      "units_per_sec": 27329161.992241252,
-      "peak_rss_kib": 5348
+      "min_ns": 3873581,
+      "p50_ns": 3943122,
+      "p90_ns": 4040715,
+      "p95_ns": 4076867,
+      "p99_ns": 4276000,
+      "max_ns": 4276000,
+      "mean_ns": 3964620.76,
+      "stddev_ns": 76392.7031349356,
+      "ns_per_unit": 39.43122,
+      "units_per_sec": 25360615.268814914,
+      "peak_rss_kib": 5264
     },
     {
       "name": "wire_symbolic",
       "unit": "fields_per_exchange",
       "scale_n": 40,
       "samples": 15,
-      "min_ns": 24949,
-      "p50_ns": 25119,
-      "p90_ns": 31985,
-      "p95_ns": 31985,
-      "p99_ns": 65427,
-      "max_ns": 65427,
-      "mean_ns": 28388.133333333335,
-      "stddev_ns": 10054.28910045636,
-      "ns_per_unit": 627.975,
-      "units_per_sec": 1592420.080417214,
-      "peak_rss_kib": 5412
+      "min_ns": 24572,
+      "p50_ns": 24669,
+      "p90_ns": 24893,
+      "p95_ns": 24893,
+      "p99_ns": 25163,
+      "max_ns": 25163,
+      "mean_ns": 24723.6,
+      "stddev_ns": 146.48221735077607,
+      "ns_per_unit": 616.725,
+      "units_per_sec": 1621468.239490859,
+      "peak_rss_kib": 5392
     },
     {
       "name": "inspect_js_bundle",
       "unit": "bytes",
       "scale_n": 200000,
       "samples": 15,
-      "min_ns": 17580222,
-      "p50_ns": 18368632,
-      "p90_ns": 24422870,
-      "p95_ns": 24422870,
-      "p99_ns": 24612944,
-      "max_ns": 24612944,
-      "mean_ns": 19216626.4,
-      "stddev_ns": 2106325.513365485,
-      "ns_per_unit": 91.84316,
-      "units_per_sec": 10888127.107124798,
-      "peak_rss_kib": 12800
+      "min_ns": 16065171,
+      "p50_ns": 16285372,
+      "p90_ns": 21166808,
+      "p95_ns": 21166808,
+      "p99_ns": 21981636,
+      "max_ns": 21981636,
+      "mean_ns": 17174799.2,
+      "stddev_ns": 1832234.292495775,
+      "ns_per_unit": 81.42686,
+      "units_per_sec": 12280959.869998671,
+      "peak_rss_kib": 11572
     },
     {
       "name": "inspect_native_elf",
       "unit": "bytes",
       "scale_n": 1000000,
       "samples": 15,
-      "min_ns": 47911461,
-      "p50_ns": 48187640,
-      "p90_ns": 50056378,
-      "p95_ns": 50056378,
-      "p99_ns": 50301815,
-      "max_ns": 50301815,
-      "mean_ns": 48668398.0,
-      "stddev_ns": 840004.6897566703,
-      "ns_per_unit": 48.18764,
-      "units_per_sec": 20752209.48774416,
-      "peak_rss_kib": 13060
+      "min_ns": 6173019,
+      "p50_ns": 6323530,
+      "p90_ns": 6493126,
+      "p95_ns": 6493126,
+      "p99_ns": 6518435,
+      "max_ns": 6518435,
+      "mean_ns": 6330015.4,
+      "stddev_ns": 97345.88404913002,
+      "ns_per_unit": 6.32353,
+      "units_per_sec": 158139520.1730679,
+      "peak_rss_kib": 11832
     },
     {
       "name": "codegen_and_lint",
       "unit": "endpoints",
       "scale_n": 100,
       "samples": 15,
-      "min_ns": 4478309,
-      "p50_ns": 4593204,
-      "p90_ns": 5110793,
-      "p95_ns": 5110793,
-      "p99_ns": 5896548,
-      "max_ns": 5896548,
-      "mean_ns": 4758830.066666666,
-      "stddev_ns": 355250.2182209917,
-      "ns_per_unit": 45932.04,
-      "units_per_sec": 21771.29515693185,
-      "peak_rss_kib": 13188
+      "min_ns": 4443995,
+      "p50_ns": 4567681,
+      "p90_ns": 4913721,
+      "p95_ns": 4913721,
+      "p99_ns": 5059307,
+      "max_ns": 5059307,
+      "mean_ns": 4647739.066666666,
+      "stddev_ns": 167476.83392854335,
+      "ns_per_unit": 45676.81,
+      "units_per_sec": 21892.947427808554,
+      "peak_rss_kib": 12024
     },
     {
       "name": "e2e_workspace_gate",
       "unit": "har_entries",
       "scale_n": 40,
       "samples": 10,
-      "min_ns": 63446730,
-      "p50_ns": 70106414,
-      "p90_ns": 79408355,
-      "p95_ns": 79801008,
-      "p99_ns": 79801008,
-      "max_ns": 79801008,
-      "mean_ns": 71335238.1,
-      "stddev_ns": 5697162.263990792,
-      "ns_per_unit": 1752660.35,
-      "units_per_sec": 570.5612042858161,
-      "peak_rss_kib": 13404
+      "min_ns": 54483831,
+      "p50_ns": 57551438,
+      "p90_ns": 64504077,
+      "p95_ns": 68353516,
+      "p99_ns": 68353516,
+      "max_ns": 68353516,
+      "mean_ns": 59245440.1,
+      "stddev_ns": 4393156.381358679,
+      "ns_per_unit": 1438785.95,
+      "units_per_sec": 695.0304178324789,
+      "peak_rss_kib": 12168
     }
   ],
   "scaling": [
@@ -126,103 +126,103 @@
       "workload": "wire_diff",
       "unit": "json_fields",
       "expected_complexity": "O(n)",
-      "fitted_exponent": 0.713,
+      "fitted_exponent": 0.689,
       "rows": [
         {
           "scale": 1,
           "label": "M",
-          "p50_ns": 44591,
-          "p95_ns": 81494,
-          "ns_per_unit": 44591.0,
-          "units_per_sec": 22426.050099795924,
-          "peak_rss_kib": 13404,
+          "p50_ns": 44486,
+          "p95_ns": 46329,
+          "ns_per_unit": 44486.0,
+          "units_per_sec": 22478.98215168817,
+          "peak_rss_kib": 12168,
           "samples": 15
         },
         {
           "scale": 10,
           "label": "M",
-          "p50_ns": 58514,
-          "p95_ns": 134329,
-          "ns_per_unit": 5851.4,
-          "units_per_sec": 170899.27196910142,
-          "peak_rss_kib": 13404,
+          "p50_ns": 56382,
+          "p95_ns": 62825,
+          "ns_per_unit": 5638.2,
+          "units_per_sec": 177361.56929516513,
+          "peak_rss_kib": 12168,
           "samples": 15
         },
         {
           "scale": 100,
           "label": "M",
-          "p50_ns": 167874,
-          "p95_ns": 189740,
-          "ns_per_unit": 1678.74,
-          "units_per_sec": 595684.8588822569,
-          "peak_rss_kib": 13404,
+          "p50_ns": 170903,
+          "p95_ns": 197008,
+          "ns_per_unit": 1709.03,
+          "units_per_sec": 585127.2359174503,
+          "peak_rss_kib": 12168,
           "samples": 15
         },
         {
           "scale": 1000,
           "label": "M",
-          "p50_ns": 1559719,
-          "p95_ns": 2001468,
-          "ns_per_unit": 1559.719,
-          "units_per_sec": 641141.1286263744,
-          "peak_rss_kib": 13404,
+          "p50_ns": 1344553,
+          "p95_ns": 1437913,
+          "ns_per_unit": 1344.553,
+          "units_per_sec": 743741.6003683008,
+          "peak_rss_kib": 12168,
           "samples": 7
         },
         {
           "scale": 10000,
           "label": "P",
-          "p50_ns": 6620382.847395529,
-          "ns_per_unit": 662.0382847395529,
-          "units_per_sec": 1510486.6637635645
+          "p50_ns": 5600930.005427057,
+          "ns_per_unit": 560.0930005427057,
+          "units_per_sec": 1785417.777103166
         },
         {
           "scale": 100000,
           "label": "P",
-          "p50_ns": 34180341.101219155,
-          "ns_per_unit": 341.80341101219153,
-          "units_per_sec": 2925658.339800277
+          "p50_ns": 27351356.472289003,
+          "ns_per_unit": 273.51356472289,
+          "units_per_sec": 3656125.797684473
         },
         {
           "scale": 1000000,
           "label": "P",
-          "p50_ns": 176469510.1062473,
-          "ns_per_unit": 176.4695101062473,
-          "units_per_sec": 5666701.286799789
+          "p50_ns": 133566514.87330721,
+          "ns_per_unit": 133.56651487330723,
+          "units_per_sec": 7486906.4372049915
         },
         {
           "scale": 10000000,
           "label": "P",
-          "p50_ns": 911093540.7262001,
-          "ns_per_unit": 91.10935407262001,
-          "units_per_sec": 10975821.420080924
+          "p50_ns": 652253350.340265,
+          "ns_per_unit": 65.2253350340265,
+          "units_per_sec": 15331465.901682587
         },
         {
           "scale": 100000000,
           "label": "P",
-          "p50_ns": 4703880230.943178,
-          "ns_per_unit": 47.03880230943178,
-          "units_per_sec": 21259044.68021477
+          "p50_ns": 3185187795.261716,
+          "ns_per_unit": 31.85187795261716,
+          "units_per_sec": 31395323.11054311
         },
         {
           "scale": 1000000000,
           "label": "P",
-          "p50_ns": 24285639440.953186,
-          "ns_per_unit": 24.285639440953187,
-          "units_per_sec": 41176597.488048315
+          "p50_ns": 15554418058.246122,
+          "ns_per_unit": 15.554418058246123,
+          "units_per_sec": 64290415.511228554
         },
         {
           "scale": 10000000000,
           "label": "P",
-          "p50_ns": 125384204975.33064,
-          "ns_per_unit": 12.538420497533064,
-          "units_per_sec": 79754862.28083913
+          "p50_ns": 75957819972.37453,
+          "ns_per_unit": 7.595781997237452,
+          "units_per_sec": 131652014.28420338
         },
         {
           "scale": 100000000000,
           "label": "P",
-          "p50_ns": 647345477376.4314,
-          "ns_per_unit": 6.473454773764314,
-          "units_per_sec": 154477019.60517445
+          "p50_ns": 370929365107.1008,
+          "ns_per_unit": 3.7092936510710084,
+          "units_per_sec": 269593106.9548143
         }
       ]
     },
@@ -230,7 +230,7 @@
       "workload": "wire_redact_scan",
       "unit": "bytes",
       "expected_complexity": "O(n)",
-      "fitted_exponent": 1.089,
+      "fitted_exponent": 1.071,
       "rows": [
         {
           "scale": 1,
@@ -240,94 +240,94 @@
         {
           "scale": 10,
           "label": "P",
-          "p50_ns": 156.268755643944,
-          "ns_per_unit": 15.6268755643944,
-          "units_per_sec": 63992318.61028477
+          "p50_ns": 191.76442971590873,
+          "ns_per_unit": 19.176442971590873,
+          "units_per_sec": 52147314.36280752
         },
         {
           "scale": 100,
           "label": "M",
-          "p50_ns": 2187,
-          "p95_ns": 2199,
-          "ns_per_unit": 21.87,
-          "units_per_sec": 45724737.08276177,
-          "peak_rss_kib": 13432,
+          "p50_ns": 2512,
+          "p95_ns": 2559,
+          "ns_per_unit": 25.12,
+          "units_per_sec": 39808917.19745223,
+          "peak_rss_kib": 12196,
           "samples": 15
         },
         {
           "scale": 1000,
           "label": "M",
-          "p50_ns": 16141,
-          "p95_ns": 16247,
-          "ns_per_unit": 16.141,
-          "units_per_sec": 61954030.109658636,
-          "peak_rss_kib": 13432,
+          "p50_ns": 19412,
+          "p95_ns": 19469,
+          "ns_per_unit": 19.412,
+          "units_per_sec": 51514527.09664125,
+          "peak_rss_kib": 12196,
           "samples": 15
         },
         {
           "scale": 10000,
           "label": "M",
-          "p50_ns": 372216,
-          "p95_ns": 508218,
-          "ns_per_unit": 37.2216,
-          "units_per_sec": 26866120.747093085,
-          "peak_rss_kib": 13432,
+          "p50_ns": 388654,
+          "p95_ns": 433443,
+          "ns_per_unit": 38.8654,
+          "units_per_sec": 25729826.529509537,
+          "peak_rss_kib": 12196,
           "samples": 15
         },
         {
           "scale": 100000,
           "label": "M",
-          "p50_ns": 3946468,
-          "p95_ns": 4099630,
-          "ns_per_unit": 39.46468,
-          "units_per_sec": 25339113.354016807,
-          "peak_rss_kib": 13432,
+          "p50_ns": 3958435,
+          "p95_ns": 4080979,
+          "ns_per_unit": 39.58435,
+          "units_per_sec": 25262509.047136053,
+          "peak_rss_kib": 12196,
           "samples": 15
         },
         {
           "scale": 1000000,
           "label": "M",
-          "p50_ns": 39018952,
-          "p95_ns": 39497483,
-          "ns_per_unit": 39.018952,
-          "units_per_sec": 25628571.46957714,
-          "peak_rss_kib": 15252,
+          "p50_ns": 39683291,
+          "p95_ns": 39971755,
+          "ns_per_unit": 39.683291,
+          "units_per_sec": 25199522.892393176,
+          "peak_rss_kib": 15188,
           "samples": 5
         },
         {
           "scale": 10000000,
           "label": "P",
-          "p50_ns": 535243280.5910786,
-          "ns_per_unit": 53.52432805910786,
-          "units_per_sec": 18683093.020722885
+          "p50_ns": 509032662.88289905,
+          "ns_per_unit": 50.903266288289906,
+          "units_per_sec": 19645104.782402657
         },
         {
           "scale": 100000000,
           "label": "P",
-          "p50_ns": 6571498335.437851,
-          "ns_per_unit": 65.7149833543785,
-          "units_per_sec": 15217229.754245555
+          "p50_ns": 5989748442.683824,
+          "ns_per_unit": 59.89748442683823,
+          "units_per_sec": 16695191.952868233
         },
         {
           "scale": 1000000000,
           "label": "P",
-          "p50_ns": 80682171899.42635,
-          "ns_per_unit": 80.68217189942635,
-          "units_per_sec": 12394311.85921149
+          "p50_ns": 70480912174.56252,
+          "ns_per_unit": 70.48091217456252,
+          "units_per_sec": 14188238.618752059
         },
         {
           "scale": 10000000000,
           "label": "P",
-          "p50_ns": 990582745384.6346,
-          "ns_per_unit": 99.05827453846346,
-          "units_per_sec": 10095067.824058542
+          "p50_ns": 829343507242.949,
+          "ns_per_unit": 82.9343507242949,
+          "units_per_sec": 12057729.894388124
         },
         {
           "scale": 100000000000,
           "label": "P",
-          "p50_ns": 12161970263727.371,
-          "ns_per_unit": 121.6197026372737,
-          "units_per_sec": 8222351.957087604
+          "p50_ns": 9758821669369.303,
+          "ns_per_unit": 97.58821669369303,
+          "units_per_sec": 10247138.782531194
         }
       ]
     },
@@ -335,7 +335,7 @@
       "workload": "inspect_js_bundle",
       "unit": "bytes",
       "expected_complexity": "O(n)",
-      "fitted_exponent": 0.831,
+      "fitted_exponent": 0.843,
       "rows": [
         {
           "scale": 1,
@@ -345,63 +345,63 @@
         {
           "scale": 10,
           "label": "P",
-          "p50_ns": 5567.960236737091,
-          "ns_per_unit": 556.7960236737091,
-          "units_per_sec": 1795989.8373592107
+          "p50_ns": 4584.470828156097,
+          "ns_per_unit": 458.4470828156097,
+          "units_per_sec": 2181276.8310322226
         },
         {
           "scale": 100,
           "label": "P",
-          "p50_ns": 37725.02096742682,
-          "ns_per_unit": 377.2502096742682,
-          "units_per_sec": 2650760.620818308
+          "p50_ns": 31944.81147755912,
+          "ns_per_unit": 319.4481147755912,
+          "units_per_sec": 3130398.8151643625
         },
         {
           "scale": 1000,
           "label": "M",
-          "p50_ns": 296773,
-          "p95_ns": 373698,
-          "ns_per_unit": 296.773,
-          "units_per_sec": 3369578.7689580927,
-          "peak_rss_kib": 15316,
+          "p50_ns": 251108,
+          "p95_ns": 342437,
+          "ns_per_unit": 251.108,
+          "units_per_sec": 3982350.2238080828,
+          "peak_rss_kib": 15188,
           "samples": 11
         },
         {
           "scale": 10000,
           "label": "M",
-          "p50_ns": 1580353,
-          "p95_ns": 2462687,
-          "ns_per_unit": 158.0353,
-          "units_per_sec": 6327700.20368867,
-          "peak_rss_kib": 15316,
+          "p50_ns": 1459185,
+          "p95_ns": 1642374,
+          "ns_per_unit": 145.9185,
+          "units_per_sec": 6853140.6230190145,
+          "peak_rss_kib": 15188,
           "samples": 11
         },
         {
           "scale": 100000,
           "label": "M",
-          "p50_ns": 9001797,
-          "p95_ns": 9597649,
-          "ns_per_unit": 90.01797,
-          "units_per_sec": 11108893.035468362,
-          "peak_rss_kib": 15316,
+          "p50_ns": 8505714,
+          "p95_ns": 9640515,
+          "ns_per_unit": 85.05714,
+          "units_per_sec": 11756802.544736397,
+          "peak_rss_kib": 15188,
           "samples": 11
         },
         {
           "scale": 1000000,
           "label": "M",
-          "p50_ns": 97801136,
-          "p95_ns": 106405925,
-          "ns_per_unit": 97.801136,
-          "units_per_sec": 10224830.108312853,
-          "peak_rss_kib": 33368,
+          "p50_ns": 90163507,
+          "p95_ns": 97015962,
+          "ns_per_unit": 90.163507,
+          "units_per_sec": 11090961.668117013,
+          "peak_rss_kib": 33328,
           "samples": 5
         },
         {
           "scale": 10000000,
           "label": "P",
-          "p50_ns": 538637162.1303577,
-          "ns_per_unit": 53.86371621303577,
-          "units_per_sec": 18565373.3219021
+          "p50_ns": 524754182.8068978,
+          "ns_per_unit": 52.47541828068978,
+          "units_per_sec": 19056541.763059866
         },
         {
           "scale": 100000000,
@@ -429,7 +429,7 @@
       "workload": "inspect_native_elf",
       "unit": "bytes",
       "expected_complexity": "O(n)",
-      "fitted_exponent": 1.005,
+      "fitted_exponent": 0.879,
       "rows": [
         {
           "scale": 1,
@@ -439,73 +439,73 @@
         {
           "scale": 10,
           "label": "P",
-          "p50_ns": 458.7750174329256,
-          "ns_per_unit": 45.87750174329256,
-          "units_per_sec": 21797176.437276322
+          "p50_ns": 264.05567266097944,
+          "ns_per_unit": 26.405567266097943,
+          "units_per_sec": 37870801.63522554
         },
         {
           "scale": 100,
           "label": "P",
-          "p50_ns": 4646.0024813607515,
-          "ns_per_unit": 46.46002481360752,
-          "units_per_sec": 21523880.023996748
+          "p50_ns": 1998.1989872486156,
+          "ns_per_unit": 19.981989872486157,
+          "units_per_sec": 50045065.90091571
         },
         {
           "scale": 1000,
           "label": "M",
-          "p50_ns": 45529,
-          "p95_ns": 87651,
-          "ns_per_unit": 45.529,
-          "units_per_sec": 21964022.930439938,
-          "peak_rss_kib": 33368,
+          "p50_ns": 22169,
+          "p95_ns": 66873,
+          "ns_per_unit": 22.169,
+          "units_per_sec": 45108033.74080924,
+          "peak_rss_kib": 33328,
           "samples": 11
         },
         {
           "scale": 10000,
           "label": "M",
-          "p50_ns": 495197,
-          "p95_ns": 522004,
-          "ns_per_unit": 49.5197,
-          "units_per_sec": 20193983.404584438,
-          "peak_rss_kib": 33368,
+          "p50_ns": 82151,
+          "p95_ns": 291341,
+          "ns_per_unit": 8.2151,
+          "units_per_sec": 121727063.57804531,
+          "peak_rss_kib": 33328,
           "samples": 11
         },
         {
           "scale": 100000,
           "label": "M",
-          "p50_ns": 4855509,
-          "p95_ns": 6213341,
-          "ns_per_unit": 48.55509,
-          "units_per_sec": 20595163.143555082,
-          "peak_rss_kib": 33368,
+          "p50_ns": 655377,
+          "p95_ns": 718629,
+          "ns_per_unit": 6.55377,
+          "units_per_sec": 152583932.60672864,
+          "peak_rss_kib": 33328,
           "samples": 11
         },
         {
           "scale": 1000000,
           "label": "M",
-          "p50_ns": 49026617,
-          "p95_ns": 54362852,
-          "ns_per_unit": 49.026617,
-          "units_per_sec": 20397083.48630296,
-          "peak_rss_kib": 33368,
+          "p50_ns": 6690316,
+          "p95_ns": 8553224,
+          "ns_per_unit": 6.690316,
+          "units_per_sec": 149469770.93458664,
+          "peak_rss_kib": 33328,
           "samples": 11
         },
         {
           "scale": 10000000,
           "label": "M",
-          "p50_ns": 487370834,
-          "p95_ns": 511884002,
-          "ns_per_unit": 48.7370834,
-          "units_per_sec": 20518256.946003463,
-          "peak_rss_kib": 43136,
+          "p50_ns": 60960059,
+          "p95_ns": 66011836,
+          "ns_per_unit": 6.0960059,
+          "units_per_sec": 164041835.98313117,
+          "peak_rss_kib": 43096,
           "samples": 5
         },
         {
           "scale": 100000000,
           "label": "P",
-          "p50_ns": 5011381893.900288,
-          "ns_per_unit": 50.113818939002876,
-          "units_per_sec": 19954575.827022318
+          "p50_ns": 375230498.9733895,
+          "ns_per_unit": 3.752304989733895,
+          "units_per_sec": 266502856.9734993
         },
         {
           "scale": 1000000000,
@@ -528,103 +528,103 @@
       "workload": "codegen_and_lint",
       "unit": "endpoints",
       "expected_complexity": "O(n)",
-      "fitted_exponent": 0.689,
+      "fitted_exponent": 0.488,
       "rows": [
         {
           "scale": 1,
           "label": "M",
-          "p50_ns": 1812014,
-          "p95_ns": 3631327,
-          "ns_per_unit": 1812014.0,
-          "units_per_sec": 551.8721157783549,
-          "peak_rss_kib": 43080,
+          "p50_ns": 3883460,
+          "p95_ns": 4748063,
+          "ns_per_unit": 3883460.0,
+          "units_per_sec": 257.5023303960901,
+          "peak_rss_kib": 42944,
           "samples": 11
         },
         {
           "scale": 10,
           "label": "M",
-          "p50_ns": 1942500,
-          "p95_ns": 2519109,
-          "ns_per_unit": 194250.0,
-          "units_per_sec": 5148.005148005148,
-          "peak_rss_kib": 43080,
+          "p50_ns": 4125572,
+          "p95_ns": 4466576,
+          "ns_per_unit": 412557.2,
+          "units_per_sec": 2423.9063092342103,
+          "peak_rss_kib": 42944,
           "samples": 11
         },
         {
           "scale": 100,
           "label": "M",
-          "p50_ns": 4979507,
-          "p95_ns": 5823682,
-          "ns_per_unit": 49795.07,
-          "units_per_sec": 20082.309353114677,
-          "peak_rss_kib": 43080,
+          "p50_ns": 6333510,
+          "p95_ns": 6808648,
+          "ns_per_unit": 63335.1,
+          "units_per_sec": 15789.033253282934,
+          "peak_rss_kib": 42944,
           "samples": 11
         },
         {
           "scale": 1000,
           "label": "M",
-          "p50_ns": 46366515,
-          "p95_ns": 59950046,
-          "ns_per_unit": 46366.515,
-          "units_per_sec": 21567.28837610504,
-          "peak_rss_kib": 43080,
+          "p50_ns": 39068470,
+          "p95_ns": 51067647,
+          "ns_per_unit": 39068.47,
+          "units_per_sec": 25596.088098663706,
+          "peak_rss_kib": 42944,
           "samples": 5
         },
         {
           "scale": 10000,
           "label": "P",
-          "p50_ns": 182709321.0066676,
-          "ns_per_unit": 18270.93210066676,
-          "units_per_sec": 54731.74518356986
+          "p50_ns": 95351437.45349514,
+          "ns_per_unit": 9535.143745349515,
+          "units_per_sec": 104875.1887445557
         },
         {
           "scale": 100000,
           "label": "P",
-          "p50_ns": 892652482.8260673,
-          "ns_per_unit": 8926.524828260674,
-          "units_per_sec": 112025.67844029055
+          "p50_ns": 293425843.00655484,
+          "ns_per_unit": 2934.2584300655485,
+          "units_per_sec": 340801.61098068685
         },
         {
           "scale": 1000000,
           "label": "P",
-          "p50_ns": 4361181195.930686,
-          "ns_per_unit": 4361.181195930686,
-          "units_per_sec": 229295.67818302897
+          "p50_ns": 902962007.1128919,
+          "ns_per_unit": 902.9620071128919,
+          "units_per_sec": 1107466.307688155
         },
         {
           "scale": 10000000,
           "label": "P",
-          "p50_ns": 21307173608.618557,
-          "ns_per_unit": 2130.717360861856,
-          "units_per_sec": 469325.50434352737
+          "p50_ns": 2778693171.450244,
+          "ns_per_unit": 277.8693171450244,
+          "units_per_sec": 3598814.040623579
         },
         {
           "scale": 100000000,
           "label": "P",
-          "p50_ns": 104099239814.0723,
-          "ns_per_unit": 1040.992398140723,
-          "units_per_sec": 960621.8083686894
+          "p50_ns": 8550897690.315402,
+          "ns_per_unit": 85.50897690315402,
+          "units_per_sec": 11694678.573134873
         },
         {
           "scale": 1000000000,
           "label": "P",
-          "p50_ns": 508591703851.5315,
-          "ns_per_unit": 508.5917038515315,
-          "units_per_sec": 1966213.7475445743
+          "p50_ns": 26313754991.55235,
+          "ns_per_unit": 26.31375499155235,
+          "units_per_sec": 38002938.019337624
         },
         {
           "scale": 10000000000,
           "label": "P",
-          "p50_ns": 2484797407633.3076,
-          "ns_per_unit": 248.47974076333077,
-          "units_per_sec": 4024472.968814262
+          "p50_ns": 80975556816.64415,
+          "ns_per_unit": 8.097555681664415,
+          "units_per_sec": 123494056.64036813
         },
         {
           "scale": 100000000000,
           "label": "P",
-          "p50_ns": 12139832620595.77,
-          "ns_per_unit": 121.3983262059577,
-          "units_per_sec": 8237345.861782767
+          "p50_ns": 249186815179.76468,
+          "ns_per_unit": 2.4918681517976466,
+          "units_per_sec": 401305341.6484314
         }
       ]
     }

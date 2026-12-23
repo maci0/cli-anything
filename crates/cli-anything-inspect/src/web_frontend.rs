@@ -2302,14 +2302,15 @@ fn extract_minified_bundle_endpoints(
     let mut out = Vec::new();
 
     // 1. XMLHttpRequest.open("METHOD", "/path" or `template`)
-    if let Some(re) = XHR_OPEN_RE
-        .get_or_init(|| {
-            Regex::new(
-                r#"\.open\(\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD)["']\s*,\s*["'`]([^"'`\r\n]+)["'`]"#,
-            )
-            .ok()
-        })
-        .as_ref()
+    if source.contains(".open(")
+        && let Some(re) = XHR_OPEN_RE
+            .get_or_init(|| {
+                Regex::new(
+                    r#"\.open\(\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD)["']\s*,\s*["'`]([^"'`\r\n]+)["'`]"#,
+                )
+                .ok()
+            })
+            .as_ref()
     {
         for cap in re.captures_iter(source) {
             if let (Some(m), Some(p)) = (cap.get(1), cap.get(2)) {
@@ -2412,11 +2413,12 @@ fn extract_minified_bundle_endpoints(
     }
 
     // 3b. SvelteKit `/__data.json` data routes (quoted or template literal)
-    if let Some(re) = SVELTEKIT_DATA_RE
-        .get_or_init(|| {
-            Regex::new(r#"["'`]((?:/[A-Za-z0-9_.:{}$-]+)*/__data\.json)["'`]"#).ok()
-        })
-        .as_ref()
+    if source.contains("__data.json")
+        && let Some(re) = SVELTEKIT_DATA_RE
+            .get_or_init(|| {
+                Regex::new(r#"["'`]((?:/[A-Za-z0-9_.:{}$-]+)*/__data\.json)["'`]"#).ok()
+            })
+            .as_ref()
     {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
@@ -2495,11 +2497,12 @@ fn extract_minified_bundle_endpoints(
     }
 
     // 6. WebSocket (`ws://`, `wss://`) URLs and `new WebSocket(...)` / `new EventSource(...)` fallbacks.
-    if let Some(re) = WS_URL_RE
-        .get_or_init(|| {
-            Regex::new(r#"["'`](wss?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[^"'`\s\r\n]*)?)["'`]"#).ok()
-        })
-        .as_ref()
+    if (source.contains("ws://") || source.contains("wss://"))
+        && let Some(re) = WS_URL_RE
+            .get_or_init(|| {
+                Regex::new(r#"["'`](wss?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[^"'`\s\r\n]*)?)["'`]"#).ok()
+            })
+            .as_ref()
     {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {

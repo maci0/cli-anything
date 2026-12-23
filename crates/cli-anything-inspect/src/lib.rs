@@ -972,8 +972,7 @@ pub fn synthesize_from_har(
     har_json: &str,
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
-    let sanitized_har = sanitize_har_json(har_json)?;
-    let mut exchanges = parse_har_1_2(source_name, &sanitized_har, &HarImportOptions::default())?;
+    let mut exchanges = parse_har_1_2(source_name, har_json, &HarImportOptions::default())?;
     if exchanges.is_empty() {
         return Err(ToolError::new(
             ErrorKind::Usage,
@@ -2803,66 +2802,6 @@ fn infer_field_from_value(name: &str, v: &serde_json::Value) -> OutputField {
             ),
         },
     }
-}
-
-/// Pre-sanitizes a HAR 1.2 JSON document so aborted/canceled entries with `response.status <= 0`
-/// (e.g. `-1`) or negative size fields do not fail strict `u16` deserialization.
-fn sanitize_har_json(har_json: &str) -> Result<String, ToolError> {
-    let mut val: serde_json::Value = serde_json::from_str(har_json).map_err(|e| {
-        ToolError::new(ErrorKind::Usage, format!("invalid HAR 1.2 JSON: {e}"))
-            .with_hint("Export a standard HAR 1.2 capture from browser DevTools or local proxy")
-    })?;
-
-    if let Some(entries) = val
-        .get_mut("log")
-        .and_then(|l| l.get_mut("entries"))
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        entries.retain_mut(|entry| {
-            let status = entry
-                .get("response")
-                .and_then(|r| r.get("status"))
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
-            if status <= 0 || status > i64::from(u16::MAX) {
-                return false;
-            }
-            // Clamp negative size fields (HAR 1.2 allows `-1` for unknown sizes).
-            if let Some(req) = entry.get_mut("request").and_then(serde_json::Value::as_object_mut) {
-                for key in ["headersSize", "bodySize"] {
-                    if req.get(key).and_then(serde_json::Value::as_i64).is_some_and(|n| n < 0) {
-                        req.insert(key.to_string(), serde_json::json!(0));
-                    }
-                }
-            }
-            if let Some(resp) = entry.get_mut("response").and_then(serde_json::Value::as_object_mut)
-            {
-                for key in ["headersSize", "bodySize"] {
-                    if resp.get(key).and_then(serde_json::Value::as_i64).is_some_and(|n| n < 0) {
-                        resp.insert(key.to_string(), serde_json::json!(0));
-                    }
-                }
-                if let Some(content) = resp
-                    .get_mut("content")
-                    .and_then(serde_json::Value::as_object_mut)
-                    && content
-                        .get("size")
-                        .and_then(serde_json::Value::as_i64)
-                        .is_some_and(|n| n < 0)
-                {
-                    content.insert("size".to_string(), serde_json::json!(0));
-                }
-            }
-            true
-        });
-    }
-
-    serde_json::to_string(&val).map_err(|e| {
-        ToolError::new(
-            ErrorKind::Internal,
-            format!("failed to serialize sanitized HAR JSON: {e}"),
-        )
-    })
 }
 
 /// Parses a JSON or YAML specification document into [`serde_json::Value`].

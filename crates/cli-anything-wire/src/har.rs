@@ -55,7 +55,8 @@ struct HarRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HarResponse {
-    status: u16,
+    #[serde(default)]
+    status: i64,
     http_version: Option<String>,
     #[serde(default)]
     headers: Vec<HarNameValue>,
@@ -103,8 +104,14 @@ pub fn parse_har_1_2(
             .with_hint("Export a standard HAR 1.2 capture from browser DevTools or local proxy")
     })?;
 
-    let mut exchanges = Vec::new();
+    let mut exchanges = Vec::with_capacity(root.log.entries.len());
     for (idx, entry) in root.log.entries.into_iter().enumerate() {
+        let Ok(status) = u16::try_from(entry.response.status) else {
+            continue;
+        };
+        if status == 0 {
+            continue;
+        }
         if opts.filter_static_assets && is_static_asset(&entry.request.url, &entry.response) {
             continue;
         }
@@ -161,7 +168,7 @@ pub fn parse_har_1_2(
                 body: req_body,
             },
             response: WireResponse {
-                status: entry.response.status,
+                status,
                 protocol: res_protocol,
                 headers: res_headers,
                 content_encoding: res_encoding,
@@ -176,27 +183,37 @@ pub fn parse_har_1_2(
     Ok(exchanges)
 }
 
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 fn is_static_asset(url: &str, resp: &HarResponse) -> bool {
-    let path_only = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    let path_only = url.split('?').next().unwrap_or(url);
     const EXTENSIONS: &[&str] = &[
         ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2",
         ".ttf", ".eot", ".map", ".mp4", ".webm",
     ];
-    if EXTENSIONS.iter().any(|ext| path_only.ends_with(ext)) {
+    if EXTENSIONS
+        .iter()
+        .any(|ext| ends_with_ascii_ci(path_only, ext))
+    {
         return true;
     }
     if let Some(content) = &resp.content
         && let Some(mime) = &content.mime_type
+        && (starts_with_ascii_ci(mime, "text/css")
+            || starts_with_ascii_ci(mime, "image/")
+            || starts_with_ascii_ci(mime, "font/")
+            || starts_with_ascii_ci(mime, "audio/")
+            || starts_with_ascii_ci(mime, "video/"))
     {
-        let m = mime.to_ascii_lowercase();
-        if m.starts_with("text/css")
-            || m.starts_with("image/")
-            || m.starts_with("font/")
-            || m.starts_with("audio/")
-            || m.starts_with("video/")
-        {
-            return true;
-        }
+        return true;
     }
     false
 }

@@ -460,51 +460,69 @@ fn cli_env_prefix(cli_name: &str) -> String {
     }
 }
 
+/// Single-pass `RegexSet` (Aho–Corasick literal prefilter + multi-pattern DFA:
+/// <https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm>) for DEX/native mobile auth hints,
+/// eliminating per-string `to_ascii_lowercase()` heap allocations across 100k–500k DEX strings.
+static MOBILE_AUTH_SET: std::sync::LazyLock<Option<regex::RegexSet>> =
+    std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
+            r"(?i)^x-api-key$",                                           // 0
+            r#"(?i)(?:["']x-api-key["']|x-api-key:)"#,                    // 1
+            r"(?i)(?:authorization: basic|www-authenticate: basic|^basic_?auth$)", // 2
+            r"(?i)(?:authorization: bearer|com\.atproto\.server\.createsession|/api/v3/user/login|/api/authorize)", // 3
+            r"(?i)(?:accounts\.google\.com/o/oauth2|oauth2\.googleapis\.com/token|googleapis\.com/oauth2/|com\.googleusercontent\.apps\.)", // 4
+            r"https://www\.googleapis\.com/auth/",                        // 5
+            r"https://mail\.google\.com/",                                // 6
+        ])
+        .ok()
+    });
+
 fn record_auth_hints_from_string(s: &str, hints: &mut MobileAuthHints) {
     let trimmed = s.trim();
     if trimmed.len() < 8 || trimmed.len() > 2048 {
         return;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "x-api-key"
-        || lower.contains("\"x-api-key\"")
-        || lower.contains("'x-api-key'")
-        || lower.contains("x-api-key:")
+    if hints.has_api_key_header
+        && hints.has_basic_auth
+        && hints.has_bearer_auth
+        && hints.has_google_oauth
+        && hints.google_oauth_scopes.len() >= 16
     {
+        return;
+    }
+    let Some(set) = MOBILE_AUTH_SET.as_ref() else {
+        return;
+    };
+    let m = set.matches(trimmed);
+    if !m.matched_any() {
+        return;
+    }
+    if m.matched(0) || m.matched(1) {
         hints.has_api_key_header = true;
     }
-    if lower.contains("authorization: basic")
-        || lower.contains("www-authenticate: basic")
-        || lower == "basic_auth"
-        || lower == "basicauth"
-    {
+    if m.matched(2) {
         hints.has_basic_auth = true;
     }
-    if lower.contains("authorization: bearer")
-        || lower.contains("com.atproto.server.createsession")
-        || lower.contains("/api/v3/user/login")
-        || lower.contains("/api/authorize")
-    {
+    if m.matched(3) {
         hints.has_bearer_auth = true;
     }
-    if lower.contains("accounts.google.com/o/oauth2")
-        || lower.contains("oauth2.googleapis.com/token")
-        || lower.contains("googleapis.com/oauth2/")
-        || lower.contains("com.googleusercontent.apps.")
-    {
+    if m.matched(4) {
         hints.has_google_oauth = true;
     }
-    if let Some(idx) = s.find("https://www.googleapis.com/auth/") {
+    if m.matched(5)
+        && hints.google_oauth_scopes.len() < 16
+        && let Some(idx) = s.find("https://www.googleapis.com/auth/")
+    {
         let scope: String = s[idx..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '_' | '-'))
             .collect();
-        if scope.len() > "https://www.googleapis.com/auth/".len() && hints.google_oauth_scopes.len() < 16 {
+        if scope.len() > "https://www.googleapis.com/auth/".len() {
             hints.has_google_oauth = true;
             hints.google_oauth_scopes.insert(scope);
         }
     }
-    if s.contains("https://mail.google.com/") && hints.google_oauth_scopes.len() < 16 {
+    if m.matched(6) && hints.google_oauth_scopes.len() < 16 {
         hints.has_google_oauth = true;
         hints.google_oauth_scopes.insert("https://mail.google.com/".to_string());
     }
