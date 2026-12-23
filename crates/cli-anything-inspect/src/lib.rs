@@ -1287,6 +1287,60 @@ pub fn synthesize_from_openapi(
 
 /// Pure-Rust static JS/TS route scanner extracting candidate `fetch`/`axios`/`ky`/API paths,
 /// JS template literals with `${expr}` interpolation, and tRPC router procedure calls via `oxc_parser` AST
+static JS_ROUTE_QUOTED_RE: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(r#"["'](/(?:api|v[0-9]+)/[A-Za-z0-9_./{}:-]+)["']"#).ok());
+static JS_ROUTE_TEMPLATE_RE: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(r#"`(/(?:api|v[0-9]+)/[^`\r\n]+)`"#).ok());
+static JS_ROUTE_TRPC_RE: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
+    Regex::new(
+        r"\btrpc\.([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)\.(?:query|mutate|useQuery|useMutation|subscribe)\b",
+    )
+    .ok()
+});
+
+/// Regex-only route extraction for non-JS payloads (HTML, `__NEXT_DATA__` JSON, RSC chunks)
+/// where running `oxc_parser` would only fail twice.
+pub(crate) fn extract_js_routes_regex_only(source: &str) -> Vec<String> {
+    let mut routes = BTreeSet::new();
+    collect_js_routes_regex(source, &mut routes);
+    routes.into_iter().collect()
+}
+
+fn collect_js_routes_regex(source: &str, routes: &mut BTreeSet<String>) {
+    // 1. Standard single- and double-quoted API paths.
+    if let Some(re) = JS_ROUTE_QUOTED_RE.as_ref() {
+        for cap in re.captures_iter(source) {
+            if let Some(m) = cap.get(1) {
+                routes.insert(m.as_str().to_string());
+            }
+        }
+    }
+
+    // 2. JS template literals (e.g. `/api/v1/users/${userId}/posts` -> `/api/v1/users/{userId}/posts`).
+    if source.contains('`')
+        && let Some(re) = JS_ROUTE_TEMPLATE_RE.as_ref()
+    {
+        for cap in re.captures_iter(source) {
+            if let Some(m) = cap.get(1)
+                && let Some(normalized) = normalize_js_template_route(m.as_str())
+            {
+                routes.insert(normalized);
+            }
+        }
+    }
+
+    // 3. tRPC-style router procedures (e.g. `trpc.todos.list.query` -> `/trpc/todos.list`).
+    if source.contains("trpc.")
+        && let Some(re) = JS_ROUTE_TRPC_RE.as_ref()
+    {
+        for cap in re.captures_iter(source) {
+            if let Some(m) = cap.get(1) {
+                routes.insert(format!("/trpc/{}", m.as_str()));
+            }
+        }
+    }
+}
+
 /// plus regex fallback for partial snippets.
 pub fn extract_js_routes(source: &str) -> Vec<String> {
     let mut routes = BTreeSet::new();
@@ -1298,37 +1352,7 @@ pub fn extract_js_routes(source: &str) -> Vec<String> {
         }
     }
 
-    // 1. Standard single- and double-quoted API paths.
-    if let Ok(re) = Regex::new(r#"["'](/(?:api|v[0-9]+)/[A-Za-z0-9_./{}:-]+)["']"#) {
-        for cap in re.captures_iter(source) {
-            if let Some(m) = cap.get(1) {
-                routes.insert(m.as_str().to_string());
-            }
-        }
-    }
-
-    // 2. JS template literals (e.g. `/api/v1/users/${userId}/posts` -> `/api/v1/users/{userId}/posts`).
-    if let Ok(re) = Regex::new(r#"`(/(?:api|v[0-9]+)/[^`\r\n]+)`"#) {
-        for cap in re.captures_iter(source) {
-            if let Some(m) = cap.get(1)
-                && let Some(normalized) = normalize_js_template_route(m.as_str())
-            {
-                routes.insert(normalized);
-            }
-        }
-    }
-
-    // 3. tRPC-style router procedures (e.g. `trpc.todos.list.query` -> `/trpc/todos.list`).
-    if let Ok(re) = Regex::new(
-        r"\btrpc\.([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)\.(?:query|mutate|useQuery|useMutation|subscribe)\b",
-    ) {
-        for cap in re.captures_iter(source) {
-            if let Some(m) = cap.get(1) {
-                routes.insert(format!("/trpc/{}", m.as_str()));
-            }
-        }
-    }
-
+    collect_js_routes_regex(source, &mut routes);
     routes.into_iter().collect()
 }
 

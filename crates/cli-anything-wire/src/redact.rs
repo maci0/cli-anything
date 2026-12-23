@@ -259,24 +259,53 @@ fn looks_like_jwt(s: &str) -> bool {
     parts.len() == 3 && parts[0].len() >= 8 && parts[1].len() >= 8
 }
 
+const SCAN_SECRET_LABELS: &[&str] = &[
+    "jwt",
+    "github_token",
+    "aws_access_key",
+    "stripe_live_key",
+    "private_key_pem",
+];
+
+static SCAN_SECRET_SET: std::sync::LazyLock<Option<regex::RegexSet>> =
+    std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
+            r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
+            r"gh[pousr]_[A-Za-z0-9]{20,}",
+            r"AKIA[0-9A-Z]{16}",
+            r"sk_live_[A-Za-z0-9]{16,}",
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        ])
+        .ok()
+    });
+
 /// Scans arbitrary text (cassette, source, or diff) for unredacted secret patterns.
 ///
+/// Uses a compiled `RegexSet` (Aho–Corasick literal prefilter + single-pass multi-pattern DFA:
+/// <https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm>) instead of per-call `Regex::new`.
 /// Hardened against G-04 control-character / ANSI escape token-join evasion by scanning both
-/// the raw content and a sanitized copy with ANSI CSI sequences (`\x1b\[[0-9;]*[A-Za-z]`) and
-/// ASCII control characters (`\x00..\x1f`, `\x7f`) stripped.
+/// the raw content and a sanitized copy with ANSI CSI/OSC sequences and control characters stripped.
 pub fn scan_for_unredacted_secrets(content: &str) -> Vec<String> {
-    let patterns: &[(&str, &str)] = &[
-        ("jwt", r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
-        ("github_token", r"gh[pousr]_[A-Za-z0-9]{20,}"),
-        ("aws_access_key", r"AKIA[0-9A-Z]{16}"),
-        ("stripe_live_key", r"sk_live_[A-Za-z0-9]{16,}"),
-        ("private_key_pem", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    ];
-    let stripped = strip_ansi_and_control_chars(content);
+    let Some(set) = SCAN_SECRET_SET.as_ref() else {
+        return Vec::new();
+    };
+    let mut matched = [false; 5];
+    for idx in set.matches(content).iter() {
+        if let Some(slot) = matched.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    if let std::borrow::Cow::Owned(stripped) = strip_control_chars_cow(content, true) {
+        for idx in set.matches(&stripped).iter() {
+            if let Some(slot) = matched.get_mut(idx) {
+                *slot = true;
+            }
+        }
+    }
     let mut hits = Vec::new();
-    for &(label, pat) in patterns {
-        if let Ok(re) = Regex::new(pat)
-            && (re.is_match(content) || re.is_match(&stripped))
+    for (idx, is_hit) in matched.iter().enumerate() {
+        if *is_hit
+            && let Some(label) = SCAN_SECRET_LABELS.get(idx)
         {
             hits.push(format!("detected unredacted {label} material"));
         }
@@ -284,124 +313,259 @@ pub fn scan_for_unredacted_secrets(content: &str) -> Vec<String> {
     hits
 }
 
+fn needs_control_strip(input: &str, strip_newlines_tabs: bool) -> bool {
+    // Fast ASCII byte scan; fall back to char check only on non-ASCII bytes.
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b < 0x20 || b == 0x7f {
+                if strip_newlines_tabs || !matches!(b, b'\n' | b'\r' | b'\t') {
+                    return true;
+                }
+            }
+            i += 1;
+        } else {
+            return input[i..].chars().any(|c| {
+                if matches!(c, '\n' | '\r' | '\t') {
+                    strip_newlines_tabs
+                } else {
+                    c.is_control()
+                        || matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
+                }
+            });
+        }
+    }
+    false
+}
+
+fn strip_control_chars_cow(input: &str, strip_newlines_tabs: bool) -> std::borrow::Cow<'_, str> {
+    if !needs_control_strip(input, strip_newlines_tabs) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let has_esc = input.as_bytes().contains(&0x1b);
+    let no_ansi = if has_esc {
+        let no_osc = match RE_ANSI_OSC.as_ref() {
+            Some(re) => re.replace_all(input, ""),
+            None => std::borrow::Cow::Borrowed(input),
+        };
+        match RE_ANSI_CSI.as_ref() {
+            Some(re) => match re.replace_all(&no_osc, "") {
+                std::borrow::Cow::Borrowed(_) => no_osc,
+                std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
+            },
+            None => no_osc,
+        }
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
+    let mut out = String::with_capacity(no_ansi.len());
+    for c in no_ansi.chars() {
+        if matches!(c, '\n' | '\r' | '\t') {
+            if !strip_newlines_tabs {
+                out.push(c);
+            }
+            continue;
+        }
+        if c.is_control()
+            || matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Strips ANSI CSI/OSC escape sequences, ASCII & Unicode control characters
 /// (excluding `\n`, `\r`, `\t`), and zero-width join-bypass characters.
 pub fn strip_control_chars(input: &str) -> String {
-    let no_osc = match RE_ANSI_OSC.as_ref() {
-        Some(re) => re.replace_all(input, ""),
-        None => std::borrow::Cow::Borrowed(input),
-    };
-    let no_csi = match RE_ANSI_CSI.as_ref() {
-        Some(re) => re.replace_all(&no_osc, ""),
-        None => no_osc,
-    };
-    no_csi
-        .chars()
-        .filter(|&c| {
-            if matches!(c, '\n' | '\r' | '\t') {
-                return true;
-            }
-            if c.is_control() {
-                return false;
-            }
-            !matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
-        })
-        .collect()
-}
-
-fn strip_ansi_and_control_chars(input: &str) -> String {
-    strip_control_chars(input)
-        .chars()
-        .filter(|&c| !matches!(c, '\n' | '\r' | '\t'))
-        .collect()
+    strip_control_chars_cow(input, false).into_owned()
 }
 
 static RE_ANSI_CSI: std::sync::LazyLock<Option<Regex>> =
     std::sync::LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").ok());
 static RE_ANSI_OSC: std::sync::LazyLock<Option<Regex>> =
     std::sync::LazyLock::new(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").ok());
-static RE_URL_USERINFO: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-    Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@?#]+)@").ok()
-});
-static RE_PEM_BLOCK: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-    Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----").ok()
-});
+
+const PAT_URL_USERINFO: &str = r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@?#]+)@";
+const PAT_PEM_BLOCK: &str =
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----";
+const PAT_PEM_HEADER: &str = r"-----BEGIN [A-Z ]*PRIVATE KEY-----";
+const PAT_JWT: &str = r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*";
+const PAT_ISSUED_TOKEN: &str = r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})";
+const PAT_AUTH_SCHEME: &str = r"(?i)\b(Bearer|Basic)\s+([^\s,;]+)";
+const PAT_KV_SECRET: &str = r#"(?i)(^|[^A-Za-z0-9_-]|--)(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|authorization|password|passwd|secret|token)(\s*[=:]\s*)([^\s"'&,;]+)"#;
+const PAT_EMAIL: &str = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b";
+
+/// Single-pass multi-pattern prefilter (`RegexSet` with Aho–Corasick literal prefiltering)
+/// so clean text skips all 8 `Regex::replace_all` passes in one scan.
+static REDACT_SECRET_SET: std::sync::LazyLock<Option<regex::RegexSet>> =
+    std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
+            PAT_URL_USERINFO,
+            PAT_PEM_BLOCK,
+            PAT_PEM_HEADER,
+            PAT_JWT,
+            PAT_ISSUED_TOKEN,
+            PAT_AUTH_SCHEME,
+            PAT_KV_SECRET,
+            PAT_EMAIL,
+        ])
+        .ok()
+    });
+
+static RE_URL_USERINFO: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(PAT_URL_USERINFO).ok());
+static RE_PEM_BLOCK: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(PAT_PEM_BLOCK).ok());
 static RE_PEM_HEADER: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----").ok());
-static RE_JWT: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-    Regex::new(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*").ok()
-});
-static RE_ISSUED_TOKEN: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-    Regex::new(
-        r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})",
-    )
-    .ok()
-});
-static RE_AUTH_SCHEME: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-    Regex::new(r"(?i)\b(Bearer|Basic)\s+([^\s,;]+)").ok()
-});
-static RE_KV_SECRET: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(^|[^A-Za-z0-9_-]|--)(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|authorization|password|passwd|secret|token)(\s*[=:]\s*)([^\s"'&,;]+)"#,
-    )
-    .ok()
-});
-static RE_EMAIL: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
-    Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").ok()
-});
+    std::sync::LazyLock::new(|| Regex::new(PAT_PEM_HEADER).ok());
+static RE_JWT: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(PAT_JWT).ok());
+static RE_ISSUED_TOKEN: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(PAT_ISSUED_TOKEN).ok());
+static RE_AUTH_SCHEME: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(PAT_AUTH_SCHEME).ok());
+static RE_KV_SECRET: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(PAT_KV_SECRET).ok());
+static RE_EMAIL: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(PAT_EMAIL).ok());
 
-fn redact_secrets_once(input: &str, include_emails: bool) -> String {
-    let mut s = strip_control_chars(input);
+fn redact_secrets_once_cow(
+    input: &str,
+    include_emails: bool,
+    already_stripped: bool,
+) -> std::borrow::Cow<'_, str> {
+    let mut s = if already_stripped {
+        std::borrow::Cow::Borrowed(input)
+    } else {
+        strip_control_chars_cow(input, false)
+    };
 
-    if let Some(re) = RE_URL_USERINFO.as_ref() {
-        s = re.replace_all(&s, "$1").into_owned();
+    let matched = if let Some(set) = REDACT_SECRET_SET.as_ref() {
+        let m = set.matches(s.as_ref());
+        if !m.matched_any() || (!include_emails && m.iter().all(|idx| idx == 7)) {
+            return s;
+        }
+        Some(m)
+    } else {
+        None
+    };
+
+    let want = |idx: usize| matched.as_ref().is_none_or(|m| m.matched(idx));
+
+    if want(0)
+        && let Some(re) = RE_URL_USERINFO.as_ref()
+        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "$1")
+    {
+        s = std::borrow::Cow::Owned(rep);
     }
-    if let Some(re) = RE_PEM_BLOCK.as_ref() {
-        s = re.replace_all(&s, "<REDACTED:PRIVATE_KEY>").into_owned();
+    if want(1)
+        && let Some(re) = RE_PEM_BLOCK.as_ref()
+        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:PRIVATE_KEY>")
+    {
+        s = std::borrow::Cow::Owned(rep);
     }
-    if let Some(re) = RE_PEM_HEADER.as_ref() {
-        s = re.replace_all(&s, "<REDACTED:PRIVATE_KEY>").into_owned();
+    if want(2)
+        && let Some(re) = RE_PEM_HEADER.as_ref()
+        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:PRIVATE_KEY>")
+    {
+        s = std::borrow::Cow::Owned(rep);
     }
-    if let Some(re) = RE_JWT.as_ref() {
-        s = re.replace_all(&s, "<REDACTED:JWT>").into_owned();
+    if want(3)
+        && let Some(re) = RE_JWT.as_ref()
+        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:JWT>")
+    {
+        s = std::borrow::Cow::Owned(rep);
     }
-    if let Some(re) = RE_ISSUED_TOKEN.as_ref() {
-        s = re.replace_all(&s, "<REDACTED:TOKEN>").into_owned();
+    if want(4)
+        && let Some(re) = RE_ISSUED_TOKEN.as_ref()
+        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:TOKEN>")
+    {
+        s = std::borrow::Cow::Owned(rep);
     }
-    if let Some(re) = RE_AUTH_SCHEME.as_ref() {
-        s = re
-            .replace_all(&s, |caps: &regex::Captures<'_>| {
-                let scheme = caps.get(1).map_or("", |m| m.as_str());
-                let val = caps.get(2).map_or("", |m| m.as_str());
-                if val.starts_with("<REDACTED") {
-                    format!("{scheme} {val}")
-                } else {
-                    format!("{scheme} <REDACTED:AUTH>")
-                }
-            })
-            .into_owned();
+    if want(5)
+        && let Some(re) = RE_AUTH_SCHEME.as_ref()
+        && let Some(rep) = replace_unredacted_auth_scheme(re, s.as_ref())
+    {
+        s = std::borrow::Cow::Owned(rep);
     }
-    if let Some(re) = RE_KV_SECRET.as_ref() {
-        s = re
-            .replace_all(&s, |caps: &regex::Captures<'_>| {
-                let prefix = caps.get(1).map_or("", |m| m.as_str());
-                let key = caps.get(2).map_or("", |m| m.as_str());
-                let sep = caps.get(3).map_or("", |m| m.as_str());
-                let val = caps.get(4).map_or("", |m| m.as_str());
-                if val.starts_with("<REDACTED") {
-                    format!("{prefix}{key}{sep}{val}")
-                } else {
-                    format!("{prefix}{key}{sep}<REDACTED:SECRET>")
-                }
-            })
-            .into_owned();
+    if want(6)
+        && let Some(re) = RE_KV_SECRET.as_ref()
+        && let Some(rep) = replace_unredacted_kv_secret(re, s.as_ref())
+    {
+        s = std::borrow::Cow::Owned(rep);
     }
     if include_emails
+        && want(7)
         && let Some(re) = RE_EMAIL.as_ref()
+        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:EMAIL>")
     {
-        s = re.replace_all(&s, "<REDACTED:EMAIL>").into_owned();
+        s = std::borrow::Cow::Owned(rep);
     }
     s
+}
+
+fn replace_unredacted_auth_scheme(re: &Regex, input: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for caps in re.captures_iter(input) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        let val = caps.get(2).map_or("", |g| g.as_str());
+        if val.starts_with("<REDACTED") {
+            continue;
+        }
+        let scheme = caps.get(1).map_or("", |g| g.as_str());
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[last..m.start()]);
+        buf.push_str(scheme);
+        buf.push_str(" <REDACTED:AUTH>");
+        last = m.end();
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&input[last..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn replace_unredacted_kv_secret(re: &Regex, input: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for caps in re.captures_iter(input) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        let val = caps.get(4).map_or("", |g| g.as_str());
+        if val.starts_with("<REDACTED") {
+            continue;
+        }
+        let prefix = caps.get(1).map_or("", |g| g.as_str());
+        let key = caps.get(2).map_or("", |g| g.as_str());
+        let sep = caps.get(3).map_or("", |g| g.as_str());
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[last..m.start()]);
+        buf.push_str(prefix);
+        buf.push_str(key);
+        buf.push_str(sep);
+        buf.push_str("<REDACTED:SECRET>");
+        last = m.end();
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&input[last..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn redact_secrets_once(input: &str, include_emails: bool) -> String {
+    redact_secrets_once_cow(input, include_emails, false).into_owned()
 }
 
 /// Sanitizes control characters and redacts secrets, URL userinfo, and email addresses
@@ -410,13 +574,17 @@ fn redact_secrets_once(input: &str, include_emails: bool) -> String {
 ///
 /// Guaranteed idempotent: `redact(&redact(x)) == redact(x)`.
 pub fn redact(input: &str) -> String {
-    let mut current = input.to_string();
+    let mut current = strip_control_chars_cow(input, false).into_owned();
     for _ in 0..8 {
-        let next = redact_secrets_once(&current, true);
-        if next == current {
-            break;
+        match redact_secrets_once_cow(&current, true, true) {
+            std::borrow::Cow::Borrowed(_) => break,
+            std::borrow::Cow::Owned(next) => {
+                if next == current {
+                    break;
+                }
+                current = next;
+            }
         }
-        current = next;
     }
     current
 }
@@ -538,13 +706,27 @@ fn shorten_home_prefix(input: &str, home_dir: &str) -> String {
 /// Scrubs privacy-sensitive text by stripping control characters, shortening `$HOME`
 /// prefixes to `~/`, and redacting email addresses (`user@host`) and secrets to fixed point.
 pub fn scrub_privacy_text(input: &str, home_dir: Option<&str>) -> String {
-    let mut current = input.to_string();
+    let mut current = strip_control_chars_cow(input, false).into_owned();
     for _ in 0..8 {
-        let mut next = strip_control_chars(&current);
-        if let Some(home) = home_dir {
-            next = shorten_home_prefix(&next, home);
-        }
-        next = redact(&next);
+        let after_home = if let Some(home) = home_dir {
+            let trimmed = home.trim_end_matches('/');
+            if !trimmed.is_empty() && current.contains(trimmed) {
+                std::borrow::Cow::Owned(shorten_home_prefix(&current, home))
+            } else {
+                std::borrow::Cow::Borrowed(current.as_str())
+            }
+        } else {
+            std::borrow::Cow::Borrowed(current.as_str())
+        };
+        let redacted = match redact_secrets_once_cow(after_home.as_ref(), true, true) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(s) => Some(s),
+        };
+        let next = match (after_home, redacted) {
+            (std::borrow::Cow::Borrowed(_), None) => break,
+            (_, Some(s)) => s,
+            (std::borrow::Cow::Owned(s), None) => s,
+        };
         if next == current {
             break;
         }

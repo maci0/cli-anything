@@ -3268,95 +3268,64 @@ fn filter_source_specific_noise(source_name: &str, endpoints: &mut BTreeSet<Stri
     }
 }
 
+/// Single-pass `RegexSet` (Aho–Corasick literal prefilter + multi-pattern DFA:
+/// <https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm>) for native binary auth hints.
+static NATIVE_AUTH_SET: std::sync::LazyLock<Option<regex::RegexSet>> =
+    std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
+            r"(?i)x-gotify-key",                                   // 0
+            r"(?i)x-syncthing-api-key",                            // 1
+            r"(?i)x-api-key",                                      // 2
+            r"(?i)x-auth-token",                                   // 3
+            r"(?i)(?:^|[^a-z0-9_-])api-key(?:$|[^a-z0-9_-])",      // 4
+            r"(?i)authorization: bearer",                          // 5
+            r"Bearer ",                                            // 6
+            r"(?i)authorization",                                  // 7
+            r"(?i)bearer",                                         // 8
+            r"(?i)(?:authorization: basic|www-authenticate: basic|basic realm=)", // 9
+            r"(?i)/oauth2?/(?:authorize|token)",                   // 10
+            r"(?i)oauth2",                                         // 11
+            r"(?i)authorization_code",                             // 12
+        ])
+        .ok()
+    });
+
 /// Scans an ASCII run for deterministic authentication header / scheme hints.
 fn scan_native_auth_hints(run: &str, auth_hints: &mut BTreeSet<String>) {
-    // Fast pre-check to avoid lowercase allocation on unrelated strings.
-    let bytes = run.as_bytes();
-    let has_interesting = bytes.iter().any(|&b| {
-        matches!(
-            b,
-            b'X' | b'x' | b'A' | b'a' | b'B' | b'b' | b'O' | b'o' | b'W' | b'w'
-        )
-    });
-    if !has_interesting {
+    if auth_hints.len() >= 8 || run.len() < 7 {
         return;
     }
-
-    if contains_ascii_ci(run, "x-gotify-key") {
+    let Some(set) = NATIVE_AUTH_SET.as_ref() else {
+        return;
+    };
+    let m = set.matches(run);
+    if !m.matched_any() {
+        return;
+    }
+    if m.matched(0) {
         auth_hints.insert("header:X-Gotify-Key".to_string());
     }
-    if contains_ascii_ci(run, "x-syncthing-api-key") {
+    if m.matched(1) {
         auth_hints.insert("header:X-Syncthing-API-Key".to_string());
     }
-    if contains_ascii_ci(run, "x-api-key") {
+    if m.matched(2) {
         auth_hints.insert("header:X-API-Key".to_string());
     }
-    if contains_ascii_ci(run, "x-auth-token") {
+    if m.matched(3) {
         auth_hints.insert("header:X-Auth-Token".to_string());
     }
-    if contains_header_token_ci(run, "api-key") {
+    if m.matched(4) {
         auth_hints.insert("header:api-key".to_string());
     }
-    if contains_ascii_ci(run, "authorization: bearer")
-        || run.contains("Bearer ")
-        || (contains_ascii_ci(run, "authorization") && contains_ascii_ci(run, "bearer"))
-    {
+    if m.matched(5) || m.matched(6) || (m.matched(7) && m.matched(8)) {
         auth_hints.insert("bearer".to_string());
     }
-    if contains_ascii_ci(run, "authorization: basic")
-        || contains_ascii_ci(run, "www-authenticate: basic")
-        || contains_ascii_ci(run, "basic realm=")
-    {
+    if m.matched(9) {
         auth_hints.insert("basic".to_string());
     }
-    if contains_ascii_ci(run, "/oauth/authorize")
-        || contains_ascii_ci(run, "/oauth2/authorize")
-        || contains_ascii_ci(run, "/oauth/token")
-        || contains_ascii_ci(run, "/oauth2/token")
-        || (contains_ascii_ci(run, "oauth2") && contains_ascii_ci(run, "authorization_code"))
-    {
+    if m.matched(10) || (m.matched(11) && m.matched(12)) {
         auth_hints.insert("oauth2".to_string());
     }
-}
-
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| {
-        w.iter()
-            .zip(n.iter())
-            .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
-    })
-}
-
-/// Checks for an exact header-like token (not embedded inside a longer hyphenated identifier like
-/// `my-api-key-rotation`).
-fn contains_header_token_ci(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
-    }
-    for i in 0..=h.len() - n.len() {
-        let matches = h[i..i + n.len()]
-            .iter()
-            .zip(n.iter())
-            .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb);
-        if !matches {
-            continue;
-        }
-        let prev_ok = i == 0 || !(h[i - 1].is_ascii_alphanumeric() || h[i - 1] == b'-' || h[i - 1] == b'_');
-        let next_idx = i + n.len();
-        let next_ok = next_idx == h.len()
-            || !(h[next_idx].is_ascii_alphanumeric() || h[next_idx] == b'-' || h[next_idx] == b'_');
-        if prev_ok && next_ok {
-            return true;
-        }
-    }
-    false
 }
 
 fn env_var_prefix_from_name(name: &str) -> String {

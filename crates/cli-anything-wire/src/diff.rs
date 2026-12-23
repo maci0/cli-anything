@@ -1,7 +1,34 @@
 use cli_anything_ir::{OrderedHeader, WireBody, WireExchange};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+static UUID_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").ok()
+});
+
+static TIMESTAMP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})").ok()
+});
+
+struct CompiledNormalizer<'a> {
+    cfg: &'a NormalizerConfig,
+    custom: Vec<(Regex, String)>,
+}
+
+impl<'a> CompiledNormalizer<'a> {
+    fn new(cfg: &'a NormalizerConfig) -> Self {
+        let mut custom = Vec::with_capacity(cfg.custom_regexes.len());
+        for (name, pattern) in &cfg.custom_regexes {
+            if let Ok(re) = Regex::new(pattern) {
+                custom.push((re, format!("<{name}>")));
+            }
+        }
+        Self { cfg, custom }
+    }
+}
 
 /// Built-in and custom normalizers applied during wire diffing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +114,7 @@ pub fn diff_exchanges(
     actual: &[WireExchange],
     cfg: &NormalizerConfig,
 ) -> WireDiffReport {
+    let norm = CompiledNormalizer::new(cfg);
     let mut findings = Vec::new();
     if expected.len() != actual.len() {
         findings.push(WireDiffFinding {
@@ -113,8 +141,8 @@ pub fn diff_exchanges(
             });
         }
 
-        let exp_target = normalize_target(&exp.request.url, cfg);
-        let act_target = normalize_target(&act.request.url, cfg);
+        let exp_target = normalize_target(&exp.request.url, &norm);
+        let act_target = normalize_target(&act.request.url, &norm);
         if exp_target != act_target {
             findings.push(WireDiffFinding {
                 exchange_index: i,
@@ -140,7 +168,7 @@ pub fn diff_exchanges(
             "request.headers",
             &exp.request.headers,
             &act.request.headers,
-            cfg,
+            &norm,
             &mut findings,
         );
 
@@ -154,7 +182,14 @@ pub fn diff_exchanges(
             });
         }
 
-        diff_bodies(i, "request.body", &exp.request.body, &act.request.body, cfg, &mut findings);
+        diff_bodies(
+            i,
+            "request.body",
+            &exp.request.body,
+            &act.request.body,
+            &norm,
+            &mut findings,
+        );
 
         if exp.response.status != act.response.status {
             findings.push(WireDiffFinding {
@@ -171,7 +206,7 @@ pub fn diff_exchanges(
             "response.headers",
             &exp.response.headers,
             &act.response.headers,
-            cfg,
+            &norm,
             &mut findings,
         );
 
@@ -180,7 +215,7 @@ pub fn diff_exchanges(
             "response.body",
             &exp.response.body,
             &act.response.body,
-            cfg,
+            &norm,
             &mut findings,
         );
     }
@@ -192,17 +227,19 @@ pub fn diff_exchanges(
     }
 }
 
-fn normalize_target(raw_url: &str, cfg: &NormalizerConfig) -> String {
+fn normalize_target(raw_url: &str, norm: &CompiledNormalizer<'_>) -> String {
     // Compare path + raw query (ignoring scheme/host/port so local replay server matches prod origin).
-    let path_and_query = if let Ok(parsed) = url::Url::parse(raw_url) {
+    if let Ok(parsed) = url::Url::parse(raw_url) {
         match parsed.query() {
-            Some(q) => format!("{}?{q}", parsed.path()),
-            None => parsed.path().to_string(),
+            Some(q) => {
+                let pq = format!("{}?{q}", parsed.path());
+                normalize_text_cow(&pq, norm).into_owned()
+            }
+            None => normalize_text_cow(parsed.path(), norm).into_owned(),
         }
     } else {
-        raw_url.to_string()
-    };
-    normalize_text(&path_and_query, cfg)
+        normalize_text_cow(raw_url, norm).into_owned()
+    }
 }
 
 fn filter_headers<'a>(
@@ -212,7 +249,9 @@ fn filter_headers<'a>(
     list.iter()
         .filter(|h| {
             !(cfg.volatile_headers
-                && VOLATILE_HEADERS.contains(&h.name.to_ascii_lowercase().as_str()))
+                && VOLATILE_HEADERS
+                    .iter()
+                    .any(|v| h.name.eq_ignore_ascii_case(v)))
         })
         .collect()
 }
@@ -222,18 +261,27 @@ fn diff_headers(
     prefix: &str,
     expected: &[OrderedHeader],
     actual: &[OrderedHeader],
-    cfg: &NormalizerConfig,
+    norm: &CompiledNormalizer<'_>,
     findings: &mut Vec<WireDiffFinding>,
 ) {
+    let cfg = norm.cfg;
     let exp = filter_headers(expected, cfg);
     let act = filter_headers(actual, cfg);
 
+    // Index actual headers by lowercase name (first occurrence wins, matching `.iter().find`).
+    let mut act_by_lower: HashMap<String, &OrderedHeader> = HashMap::with_capacity(act.len());
+    for ah in &act {
+        act_by_lower
+            .entry(ah.name.to_ascii_lowercase())
+            .or_insert(*ah);
+    }
+
+    let mut exp_lower_set: HashSet<String> = HashSet::with_capacity(exp.len());
     // Check missing / value / casing
     for eh in &exp {
         let lower = eh.name.to_ascii_lowercase();
-        let matched = act
-            .iter()
-            .find(|ah| ah.name.to_ascii_lowercase() == lower);
+        let matched = act_by_lower.get(&lower).copied();
+        exp_lower_set.insert(lower);
         match matched {
             None => findings.push(WireDiffFinding {
                 exchange_index: idx,
@@ -252,15 +300,15 @@ fn diff_headers(
                         actual: ah.name.clone(),
                     });
                 }
-                let ev = normalize_text(&eh.value, cfg);
-                let av = normalize_text(&ah.value, cfg);
+                let ev = normalize_text_cow(&eh.value, norm);
+                let av = normalize_text_cow(&ah.value, norm);
                 if ev != av {
                     findings.push(WireDiffFinding {
                         exchange_index: idx,
                         category: WireDiffCategory::HeaderValueMismatch,
                         location: format!("{prefix}.{}", eh.name),
-                        expected: ev,
-                        actual: av,
+                        expected: ev.into_owned(),
+                        actual: av.into_owned(),
                     });
                 }
             }
@@ -269,7 +317,7 @@ fn diff_headers(
 
     for ah in &act {
         let lower = ah.name.to_ascii_lowercase();
-        if !exp.iter().any(|eh| eh.name.to_ascii_lowercase() == lower) {
+        if !exp_lower_set.contains(&lower) {
             findings.push(WireDiffFinding {
                 exchange_index: idx,
                 category: WireDiffCategory::ExtraHeader,
@@ -281,9 +329,14 @@ fn diff_headers(
     }
 
     if cfg.strict_header_order && findings.is_empty() {
-        let exp_order: Vec<String> = exp.iter().map(|h| h.name.to_ascii_lowercase()).collect();
-        let act_order: Vec<String> = act.iter().map(|h| h.name.to_ascii_lowercase()).collect();
-        if exp_order != act_order {
+        let order_matches = exp.len() == act.len()
+            && exp
+                .iter()
+                .zip(act.iter())
+                .all(|(e, a)| e.name.eq_ignore_ascii_case(&a.name));
+        if !order_matches {
+            let exp_order: Vec<String> = exp.iter().map(|h| h.name.to_ascii_lowercase()).collect();
+            let act_order: Vec<String> = act.iter().map(|h| h.name.to_ascii_lowercase()).collect();
             findings.push(WireDiffFinding {
                 exchange_index: idx,
                 category: WireDiffCategory::HeaderOrderMismatch,
@@ -300,7 +353,7 @@ fn diff_bodies(
     location: &str,
     expected: &WireBody,
     actual: &WireBody,
-    cfg: &NormalizerConfig,
+    norm: &CompiledNormalizer<'_>,
     findings: &mut Vec<WireDiffFinding>,
 ) {
     match (expected, actual) {
@@ -315,9 +368,9 @@ fn diff_bodies(
                 raw: araw,
             },
         ) => {
-            let e_norm = normalize_json(ev, cfg);
-            let a_norm = normalize_json(av, cfg);
-            if e_norm != a_norm {
+            if !json_eq_normalized(ev, av, norm) {
+                let e_norm = normalize_json(ev, norm);
+                let a_norm = normalize_json(av, norm);
                 findings.push(WireDiffFinding {
                     exchange_index: idx,
                     category: WireDiffCategory::BodyMismatch,
@@ -325,9 +378,9 @@ fn diff_bodies(
                     expected: serde_json::to_string(&e_norm).unwrap_or_default(),
                     actual: serde_json::to_string(&a_norm).unwrap_or_default(),
                 });
-            } else if !cfg.json_key_order
+            } else if !norm.cfg.json_key_order
                 && let (Some(er), Some(ar)) = (eraw, araw)
-                && normalize_text(er, cfg) != normalize_text(ar, cfg)
+                && normalize_text_cow(er, norm) != normalize_text_cow(ar, norm)
             {
                 findings.push(WireDiffFinding {
                     exchange_index: idx,
@@ -342,22 +395,22 @@ fn diff_bodies(
             WireBody::Text { text: et, .. },
             WireBody::Text { text: at, .. },
         ) => {
-            let en = normalize_text(et, cfg);
-            let an = normalize_text(at, cfg);
+            let en = normalize_text_cow(et, norm);
+            let an = normalize_text_cow(at, norm);
             if en != an {
                 findings.push(WireDiffFinding {
                     exchange_index: idx,
                     category: WireDiffCategory::BodyMismatch,
                     location: location.to_string(),
-                    expected: en,
-                    actual: an,
+                    expected: en.into_owned(),
+                    actual: an.into_owned(),
                 });
             }
         }
         _ => {
             let es = serde_json::to_string(expected).unwrap_or_default();
             let as_ = serde_json::to_string(actual).unwrap_or_default();
-            if normalize_text(&es, cfg) != normalize_text(&as_, cfg) {
+            if normalize_text_cow(&es, norm) != normalize_text_cow(&as_, norm) {
                 findings.push(WireDiffFinding {
                     exchange_index: idx,
                     category: WireDiffCategory::BodyMismatch,
@@ -370,18 +423,50 @@ fn diff_bodies(
     }
 }
 
-fn normalize_json(val: &serde_json::Value, cfg: &NormalizerConfig) -> serde_json::Value {
+/// Compares two JSON values under text normalization without cloning either tree.
+fn json_eq_normalized(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    norm: &CompiledNormalizer<'_>,
+) -> bool {
+    match (a, b) {
+        (serde_json::Value::Null, serde_json::Value::Null) => true,
+        (serde_json::Value::Bool(x), serde_json::Value::Bool(y)) => x == y,
+        (serde_json::Value::Number(x), serde_json::Value::Number(y)) => x == y,
+        (serde_json::Value::String(x), serde_json::Value::String(y)) => {
+            normalize_text_cow(x, norm) == normalize_text_cow(y, norm)
+        }
+        (serde_json::Value::Array(xs), serde_json::Value::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| json_eq_normalized(x, y, norm))
+        }
+        (serde_json::Value::Object(xm), serde_json::Value::Object(ym)) => {
+            xm.len() == ym.len()
+                && xm
+                    .iter()
+                    .all(|(k, xv)| ym.get(k).is_some_and(|yv| json_eq_normalized(xv, yv, norm)))
+        }
+        _ => false,
+    }
+}
+
+fn normalize_json(val: &serde_json::Value, norm: &CompiledNormalizer<'_>) -> serde_json::Value {
     match val {
-        serde_json::Value::String(s) => serde_json::Value::String(normalize_text(s, cfg)),
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(normalize_text_cow(s, norm).into_owned())
+        }
         serde_json::Value::Array(arr) => {
-            serde_json::Value::Array(arr.iter().map(|v| normalize_json(v, cfg)).collect())
+            serde_json::Value::Array(arr.iter().map(|v| normalize_json(v, norm)).collect())
         }
         serde_json::Value::Object(map) => {
             let mut entries: Vec<(&String, serde_json::Value)> = map
                 .iter()
-                .map(|(k, v)| (k, normalize_json(v, cfg)))
+                .map(|(k, v)| (k, normalize_json(v, norm)))
                 .collect();
-            if cfg.json_key_order {
+            if norm.cfg.json_key_order {
                 entries.sort_by(|a, b| a.0.cmp(b.0));
             }
             let mut out = serde_json::Map::new();
@@ -394,24 +479,23 @@ fn normalize_json(val: &serde_json::Value, cfg: &NormalizerConfig) -> serde_json
     }
 }
 
-fn normalize_text(input: &str, cfg: &NormalizerConfig) -> String {
-    let mut s = input.to_string();
-    if cfg.uuids
-        && let Ok(re) =
-            Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+fn normalize_text_cow<'a>(input: &'a str, norm: &CompiledNormalizer<'_>) -> Cow<'a, str> {
+    let mut s = Cow::Borrowed(input);
+    if norm.cfg.uuids
+        && let Some(re) = UUID_RE.as_ref()
+        && let Cow::Owned(replaced) = re.replace_all(s.as_ref(), "<UUID>")
     {
-        s = re.replace_all(&s, "<UUID>").into_owned();
+        s = Cow::Owned(replaced);
     }
-    if cfg.timestamps
-        && let Ok(re) = Regex::new(
-            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})",
-        )
+    if norm.cfg.timestamps
+        && let Some(re) = TIMESTAMP_RE.as_ref()
+        && let Cow::Owned(replaced) = re.replace_all(s.as_ref(), "<TIMESTAMP>")
     {
-        s = re.replace_all(&s, "<TIMESTAMP>").into_owned();
+        s = Cow::Owned(replaced);
     }
-    for (name, pattern) in &cfg.custom_regexes {
-        if let Ok(re) = Regex::new(pattern) {
-            s = re.replace_all(&s, format!("<{name}>")).into_owned();
+    for (re, placeholder) in &norm.custom {
+        if let Cow::Owned(replaced) = re.replace_all(s.as_ref(), placeholder.as_str()) {
+            s = Cow::Owned(replaced);
         }
     }
     s

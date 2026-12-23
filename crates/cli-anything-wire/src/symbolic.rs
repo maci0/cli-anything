@@ -478,44 +478,65 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
             sample_count,
         });
     }
-    if samples.iter().all(|(src, dst)| *dst == src.to_lowercase()) {
+    if samples.iter().all(|(src, dst)| {
+        if src.is_ascii() && dst.is_ascii() {
+            src.len() == dst.len()
+                && src
+                    .bytes()
+                    .zip(dst.bytes())
+                    .all(|(a, b)| a.to_ascii_lowercase() == b)
+        } else {
+            *dst == src.to_lowercase()
+        }
+    }) {
         return Some(StringTransform {
             kind: StringTransformKind::Lowercase,
             expression: "lowercase(x)".to_owned(),
             sample_count,
         });
     }
-    if samples.iter().all(|(src, dst)| *dst == src.to_uppercase()) {
+    if samples.iter().all(|(src, dst)| {
+        if src.is_ascii() && dst.is_ascii() {
+            src.len() == dst.len()
+                && src
+                    .bytes()
+                    .zip(dst.bytes())
+                    .all(|(a, b)| a.to_ascii_uppercase() == b)
+        } else {
+            *dst == src.to_uppercase()
+        }
+    }) {
         return Some(StringTransform {
             kind: StringTransformKind::Uppercase,
             expression: "uppercase(x)".to_owned(),
             sample_count,
         });
     }
-    if samples
-        .iter()
-        .all(|(src, dst)| *dst == BASE64_STANDARD.encode(src.as_bytes()))
-    {
+    if samples.iter().all(|(src, dst)| {
+        dst.len() == src.len().div_ceil(3) * 4 && *dst == BASE64_STANDARD.encode(src.as_bytes())
+    }) {
         return Some(StringTransform {
             kind: StringTransformKind::Base64Standard,
             expression: "base64(x)".to_owned(),
             sample_count,
         });
     }
-    if samples
-        .iter()
-        .all(|(src, dst)| *dst == URL_SAFE_NO_PAD.encode(src.as_bytes()))
-    {
+    if samples.iter().all(|(src, dst)| {
+        dst.len() == (src.len() * 4).div_ceil(3) && *dst == URL_SAFE_NO_PAD.encode(src.as_bytes())
+    }) {
         return Some(StringTransform {
             kind: StringTransformKind::Base64UrlNoPad,
             expression: "base64url(x)".to_owned(),
             sample_count,
         });
     }
-    if samples
-        .iter()
-        .all(|(src, dst)| *dst == sha256_hex(src.as_bytes()))
-    {
+    if samples.iter().all(|(src, dst)| {
+        dst.len() == 64
+            && dst
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && *dst == sha256_hex(src.as_bytes())
+    }) {
         return Some(StringTransform {
             kind: StringTransformKind::Sha256Hex,
             expression: "sha256_hex(x)".to_owned(),
@@ -526,6 +547,7 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
     // AffixWrap: dst == prefix + src + suffix
     if let Some((s0, d0)) = samples.first()
         && !s0.is_empty()
+        && d0.len() > s0.len()
     {
         for (pos, _) in d0.match_indices(s0.as_str()) {
             let prefix = &d0[..pos];
@@ -553,7 +575,9 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
     }
 
     // Sha256HexAffix: dst == prefix + sha256_hex(src) + suffix
-    if let Some((s0, d0)) = samples.first() {
+    if let Some((s0, d0)) = samples.first()
+        && d0.len() > 64
+    {
         let h0 = sha256_hex(s0.as_bytes());
         for (pos, _) in d0.match_indices(h0.as_str()) {
             let prefix = &d0[..pos];
@@ -562,8 +586,10 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
                 continue;
             }
             if samples.iter().all(|(src, dst)| {
-                let h = sha256_hex(src.as_bytes());
-                matches_affix(dst, prefix, &h, suffix)
+                dst.len() == prefix.len() + 64 + suffix.len()
+                    && dst.starts_with(prefix)
+                    && dst.ends_with(suffix)
+                    && &dst[prefix.len()..prefix.len() + 64] == sha256_hex(src.as_bytes())
             }) {
                 let prefix_owned = prefix.to_owned();
                 let suffix_owned = suffix.to_owned();

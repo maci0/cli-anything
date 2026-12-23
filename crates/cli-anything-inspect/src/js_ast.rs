@@ -30,21 +30,20 @@ pub struct JsGraphqlOperation {
     pub name: String,
 }
 
-/// Parses JavaScript, TypeScript, JSX, or TSX source into an `oxc` AST and recursively extracts
-/// `fetch`, `XMLHttpRequest.open`, `axios`, `ky`, and tRPC endpoint candidates.
-pub fn extract_js_ast_endpoints(
+/// Parses JS/TS/JSX/TSX source once (retrying as classic script if module parse panics)
+/// and invokes `f` with the parsed `Program` so multiple AST passes share one parse.
+pub(crate) fn with_parsed_js_program<R>(
     source: &str,
     filename: &str,
-) -> Result<Vec<JsEndpointCandidate>, ToolError> {
+    f: impl FnOnce(&oxc_ast::ast::Program<'_>) -> R,
+) -> Result<R, ToolError> {
     let allocator = Allocator::default();
     let base_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::tsx());
     let primary_type = base_type.with_module(true);
     let parsed = Parser::new(&allocator, source, primary_type).parse();
 
     if !parsed.panicked {
-        let mut extractor = AstEndpointExtractor::default();
-        extractor.walk_statements(&parsed.program.body);
-        return Ok(extractor.candidates);
+        return Ok(f(&parsed.program));
     }
 
     // Retry as non-module classic script (handles legacy IIFE bundles with `with` statements, etc.).
@@ -63,9 +62,24 @@ pub fn extract_js_ast_endpoints(
         ));
     }
 
+    Ok(f(&fallback_parsed.program))
+}
+
+pub(crate) fn extract_js_ast_endpoints_from_program(
+    program: &oxc_ast::ast::Program<'_>,
+) -> Vec<JsEndpointCandidate> {
     let mut extractor = AstEndpointExtractor::default();
-    extractor.walk_statements(&fallback_parsed.program.body);
-    Ok(extractor.candidates)
+    extractor.walk_statements(&program.body);
+    extractor.candidates
+}
+
+/// Parses JavaScript, TypeScript, JSX, or TSX source into an `oxc` AST and recursively extracts
+/// `fetch`, `XMLHttpRequest.open`, `axios`, `ky`, and tRPC endpoint candidates.
+pub fn extract_js_ast_endpoints(
+    source: &str,
+    filename: &str,
+) -> Result<Vec<JsEndpointCandidate>, ToolError> {
+    with_parsed_js_program(source, filename, extract_js_ast_endpoints_from_program)
 }
 
 #[derive(Default)]

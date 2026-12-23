@@ -1,9 +1,26 @@
 //! Web hydration extractor (`__NEXT_DATA__`, JSON-LD, and inline API routes).
 
-use crate::extract_js_routes;
+use crate::extract_js_routes_regex_only;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+static RE_NEXT_DATA: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<script\b[^>]*\bid\s*=\s*["']__NEXT_DATA__["'][^>]*>(.*?)</script>"#).ok()
+});
+static RE_NEXT_MANIFEST: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"/_next/static/([A-Za-z0-9_-]{6,})/_(?:build|ssg)Manifest\.js"#).ok()
+});
+static RE_NEXT_RSC: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"__next_f\.push\(\[\s*\d+\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]\)"#).ok());
+static RE_JSON_LD: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>"#)
+        .ok()
+});
+static RE_NEXT_GRAPHQL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"["'`]((?:/_next/data|/graphql)[A-Za-z0-9_./{}$:-]*)["'`]"#).ok()
+});
 
 /// Structured metadata extracted from an HTML document's hydration payloads and inline scripts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,12 +35,12 @@ pub struct HydrationExtraction {
 pub fn extract_web_hydration(html: &str) -> HydrationExtraction {
     let mut next_build_id = None;
     let mut json_ld_types = BTreeSet::new();
-    let mut api_routes: BTreeSet<String> = extract_js_routes(html).into_iter().collect();
+    let mut api_routes: BTreeSet<String> = extract_js_routes_regex_only(html).into_iter().collect();
 
     // 1. Extract __NEXT_DATA__ script payload
-    if let Ok(re) = Regex::new(
-        r#"(?is)<script\b[^>]*\bid\s*=\s*["']__NEXT_DATA__["'][^>]*>(.*?)</script>"#,
-    ) && let Some(cap) = re.captures(html)
+    if html.contains("__NEXT_DATA__")
+        && let Some(re) = RE_NEXT_DATA.as_ref()
+        && let Some(cap) = re.captures(html)
         && let Some(body) = cap.get(1)
     {
         let json_str = body.as_str().trim();
@@ -33,16 +50,15 @@ pub fn extract_web_hydration(html: &str) -> HydrationExtraction {
         {
             next_build_id = Some(bid.to_string());
         }
-        for route in extract_js_routes(json_str) {
+        for route in extract_js_routes_regex_only(json_str) {
             api_routes.insert(route);
         }
     }
 
     // 1b. Fallback buildId from Next.js static manifest path or inline buildId JSON property
     if next_build_id.is_none()
-        && let Ok(re) = Regex::new(
-            r#"/_next/static/([A-Za-z0-9_-]{6,})/_(?:build|ssg)Manifest\.js"#,
-        )
+        && html.contains("/_next/static/")
+        && let Some(re) = RE_NEXT_MANIFEST.as_ref()
         && let Some(cap) = re.captures(html)
         && let Some(bid) = cap.get(1)
     {
@@ -50,25 +66,33 @@ pub fn extract_web_hydration(html: &str) -> HydrationExtraction {
     }
 
     // 1c. Extract routes from Next.js App Router RSC streaming payloads (self.__next_f.push([1,"..."]))
-    if let Ok(re) = Regex::new(r#"__next_f\.push\(\[\s*\d+\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]\)"#) {
+    if html.contains("__next_f.push")
+        && let Some(re) = RE_NEXT_RSC.as_ref()
+    {
         for cap in re.captures_iter(html) {
             if let Some(m) = cap.get(1) {
-                let unescaped = m
-                    .as_str()
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\")
-                    .replace("\\/", "/");
-                for route in extract_js_routes(&unescaped) {
-                    api_routes.insert(route);
+                let raw = m.as_str();
+                if raw.contains('\\') {
+                    let unescaped = raw
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                        .replace("\\/", "/");
+                    for route in extract_js_routes_regex_only(&unescaped) {
+                        api_routes.insert(route);
+                    }
+                } else {
+                    for route in extract_js_routes_regex_only(raw) {
+                        api_routes.insert(route);
+                    }
                 }
             }
         }
     }
 
     // 2. Extract JSON-LD <script type="application/ld+json"> @type declarations
-    if let Ok(re) = Regex::new(
-        r#"(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>"#,
-    ) {
+    if html.contains("ld+json")
+        && let Some(re) = RE_JSON_LD.as_ref()
+    {
         for cap in re.captures_iter(html) {
             if let Some(body) = cap.get(1)
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(body.as_str().trim())
@@ -79,7 +103,9 @@ pub fn extract_web_hydration(html: &str) -> HydrationExtraction {
     }
 
     // 3. Also capture `/_next/data/...` and `/graphql` routes in HTML/scripts
-    if let Ok(re) = Regex::new(r#"["'`]((?:/_next/data|/graphql)[A-Za-z0-9_./{}$:-]*)["'`]"#) {
+    if (html.contains("/_next/data") || html.contains("/graphql"))
+        && let Some(re) = RE_NEXT_GRAPHQL.as_ref()
+    {
         for cap in re.captures_iter(html) {
             if let Some(m) = cap.get(1) {
                 api_routes.insert(m.as_str().to_string());

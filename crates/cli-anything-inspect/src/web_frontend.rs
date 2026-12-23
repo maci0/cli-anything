@@ -9,8 +9,7 @@
 
 use crate::cdp::{HydrationExtraction, extract_web_hydration};
 use crate::js_ast::{
-    JsEndpointCandidate, JsGraphqlOperation, extract_js_ast_endpoints,
-    extract_js_graphql_operations,
+    JsEndpointCandidate, JsGraphqlOperation, extract_js_graphql_operations,
 };
 use crate::js_shapes::{
     FieldShape, FieldType, RequestShape, ShapeCollector, is_password_name, login_constants,
@@ -1461,10 +1460,13 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "bundle.js".to_string());
 
-        shapes.add_source(body, &filename);
-
-        // (a) Real oxc_parser AST extraction.
-        if let Ok(ast_cands) = extract_js_ast_endpoints(body, &filename) {
+        // (a) Parse each JS bundle once and share the oxc AST between shape recovery and endpoint extraction.
+        if let Ok(ast_cands) =
+            crate::js_ast::with_parsed_js_program(body, &filename, |program| {
+                shapes.add_program(body, program);
+                crate::js_ast::extract_js_ast_endpoints_from_program(program)
+            })
+        {
             for cand in ast_cands {
                 let is_ws_url = cand.path.starts_with("ws://") || cand.path.starts_with("wss://");
                 if let Some((origin_opt, clean_path)) =

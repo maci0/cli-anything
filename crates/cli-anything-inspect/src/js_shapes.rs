@@ -135,6 +135,18 @@ pub struct ShapeCollector {
 }
 
 impl ShapeCollector {
+    /// Records wrappers, HTTP calls, and call sites from an already-parsed `oxc` `Program`.
+    pub(crate) fn add_program(&mut self, source: &str, program: &oxc_ast::ast::Program<'_>) {
+        let mut walker = Walker {
+            out: self,
+            source,
+            scopes: vec![Scope::default()],
+            cond_depth: 0,
+        };
+        walker.visit_program(program);
+        walker.close_scope();
+    }
+
     /// Parses one bundle and records its wrappers, HTTP calls, and call sites. Unparseable input is
     /// ignored; route discovery reports it separately.
     pub fn add_source(&mut self, source: &str, filename: &str) {
@@ -145,14 +157,7 @@ impl ShapeCollector {
             if parsed.panicked {
                 continue;
             }
-            let mut walker = Walker {
-                out: self,
-                source,
-                scopes: vec![Scope::default()],
-                cond_depth: 0,
-            };
-            walker.visit_program(&parsed.program);
-            walker.close_scope();
+            self.add_program(source, &parsed.program);
             return;
         }
     }
@@ -732,10 +737,15 @@ impl Walker<'_, '_> {
         self.scopes.pop();
     }
 
-    fn new_function(&mut self, body_source: &str) -> FnId {
-        let is_md5 = body_source.len() < 400
-            && (body_source.contains("\"md5\"") || body_source.contains("'md5'"))
-            && body_source.contains("digest");
+    fn new_function(&mut self, span: oxc_span::Span) -> FnId {
+        let len = span.end.saturating_sub(span.start) as usize;
+        let is_md5 = if len < 400 {
+            let body_source = self.slice(span);
+            (body_source.contains("\"md5\"") || body_source.contains("'md5'"))
+                && body_source.contains("digest")
+        } else {
+            false
+        };
         self.out.functions.push(FnInfo { ret: None, is_md5 });
         self.out.functions.len() - 1
     }
@@ -756,8 +766,7 @@ impl Walker<'_, '_> {
                 _ => continue,
             };
             if let Some(id) = &func.id {
-                let source = self.slice(func.span).to_string();
-                let fid = self.new_function(&source);
+                let fid = self.new_function(func.span);
                 self.bind(id.name.as_str(), Val::Func(fid));
             }
         }
@@ -1309,10 +1318,7 @@ impl<'a> Visit<'a> for Walker<'_, '_> {
         });
         let id = match hoisted {
             Some(id) => id,
-            None => {
-                let source = self.slice(it.span).to_string();
-                self.new_function(&source)
-            }
+            None => self.new_function(it.span),
         };
         let saved = self.enter_function(id, &it.params);
         if let Some(body) = &it.body {
@@ -1322,8 +1328,7 @@ impl<'a> Visit<'a> for Walker<'_, '_> {
     }
 
     fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        let source = self.slice(it.span).to_string();
-        let id = self.new_function(&source);
+        let id = self.new_function(it.span);
         self.visit_arrow(it, id);
     }
 
@@ -1338,15 +1343,13 @@ impl<'a> Visit<'a> for Walker<'_, '_> {
             // Bind functions before visiting so recursion and later calls see the same id.
             match init {
                 Expression::ArrowFunctionExpression(arrow) => {
-                    let source = self.slice(arrow.span).to_string();
-                    let id = self.new_function(&source);
+                    let id = self.new_function(arrow.span);
                     self.bind(name.name.as_str(), Val::Func(id));
                     self.visit_arrow(arrow, id);
                     return;
                 }
                 Expression::FunctionExpression(func) => {
-                    let source = self.slice(func.span).to_string();
-                    let id = self.new_function(&source);
+                    let id = self.new_function(func.span);
                     self.bind(name.name.as_str(), Val::Func(id));
                     let saved = self.enter_function(id, &func.params);
                     if let Some(body) = &func.body {
