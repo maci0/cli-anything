@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
 ### Added
 - `cli-anything update` (alias `upgrade`) self-updater matching `gauntlet`/`microagent` conventions: checks GitHub Releases (`--check`, `--force`, `--version <TAG>`, `--repo <OWNER/REPO>`), verifies SHA-256 against `checksums.txt`, and atomically replaces the running executable.
 - Root `install.sh` POSIX installer with SHA-256 verification and `cargo install` fallback, linked directly from `README.md` Quick Start.
