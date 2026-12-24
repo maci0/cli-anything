@@ -39,29 +39,7 @@ xtask/                   Gov Workspace checks: layers, schemas, secrets, ci
 ## Quick Start
 
 ```bash
-# Build and verify the entire workspace + governance checks
-cargo xtask ci
-
-# Introspect cli-anything's own clispec v0.3 schema (offline, zero auth)
-cargo run -p cli-anything -- schema
-
-# Synthesize a TargetSpec IR + redacted cassettes from the sample HAR fixture
-cargo run -p cli-anything -- synthesize fixtures/sample-todo.har --name todo-cli --out /tmp/todo-ws
-
-# Generate a standalone Rust CLI + minimal SKILL.md + usage.kdl + tests
-cargo run -p cli-anything -- generate /tmp/todo-ws
-
-# Run the multi-gate verification suite (wire diff, clispec conformance, skill-lint, selftest)
-cargo run -p cli-anything -- gate /tmp/todo-ws
-
-# Lint any SKILL.md for minimal-word token economy
-cargo run -p cli-anything -- skill-lint skills/cli-anything/SKILL.md
-
-# Run mutation selftest proving the verification gates catch planted faults
-cargo run -p cli-anything -- selftest
-
-# Start scoped MCP stdio server
-cargo run -p cli-anything -- mcp --families inspect,verify
+curl -fsSL https://raw.githubusercontent.com/maci0/cli-anything/main/install.sh | sh
 ```
 
 ---
