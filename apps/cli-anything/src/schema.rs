@@ -21,6 +21,7 @@ pub fn own_clispec() -> CliSpecDocument {
         commands: vec![
             schema_command(),
             version_command(),
+            update_command(),
             doctor_command(),
             inspect_command(),
             synthesize_command(),
@@ -169,6 +170,57 @@ fn version_command() -> CommandSpec {
         ],
         None,
         &["internal"],
+    )
+}
+
+fn update_command() -> CommandSpec {
+    data_cmd(
+        "update",
+        "Check for and install the latest verified GitHub release (alias: upgrade)",
+        Effects::Idempotent,
+        vec![
+            arg(
+                "--check",
+                None,
+                "boolean",
+                false,
+                Some(serde_json::json!(false)),
+                "Check for a newer release without downloading or replacing the binary",
+            ),
+            arg(
+                "--force",
+                None,
+                "boolean",
+                false,
+                Some(serde_json::json!(false)),
+                "Reinstall even when the running version is current",
+            ),
+            arg(
+                "--version",
+                None,
+                "string",
+                false,
+                None,
+                "Install a specific release tag (e.g. v0.5.0)",
+            ),
+            arg(
+                "--repo",
+                None,
+                "string",
+                false,
+                Some(serde_json::json!("maci0/cli-anything")),
+                "GitHub repository in OWNER/REPO format",
+            ),
+        ],
+        vec![
+            scalar_field("current", FieldType::String),
+            scalar_field("latest", FieldType::String),
+            scalar_field("changed", FieldType::Boolean),
+            scalar_field("url", FieldType::String),
+            scalar_field("installed_to", FieldType::String),
+        ],
+        None,
+        &["usage", "not_found", "network", "policy_denied", "internal"],
     )
 }
 
@@ -1510,6 +1562,7 @@ mod tests {
         let expected = [
             "schema",
             "version",
+            "update",
             "doctor",
             "inspect",
             "synthesize",

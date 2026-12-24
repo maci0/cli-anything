@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cli-anything update` (alias `upgrade`) self-updater matching `gauntlet`/`microagent` conventions: checks GitHub Releases (`--check`, `--force`, `--version <TAG>`, `--repo <OWNER/REPO>`), verifies SHA-256 against `checksums.txt`, and atomically replaces the running executable.
+- Root `install.sh` POSIX installer with SHA-256 verification and `cargo install` fallback, linked directly from `README.md` Quick Start.
+
 ### Changed
 - Performance optimizations across `wire`, `inspect`, `codegen`, and `engine` (documented in `docs/PERFORMANCE.md` with reproducible `perf_bench` harness and offline SVG/HTML dashboard):
   - `wire_diff` **3,080× faster** (`1,008.7 ms → 0.327 ms`) via `LazyLock` built-in regexes, per-call `CompiledNormalizer`, `Cow<str>`, `HashMap` header indexing, and zero-clone JSON equality.

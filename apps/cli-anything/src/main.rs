@@ -4,6 +4,7 @@
 
 mod output;
 mod schema;
+mod update;
 
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -340,6 +341,23 @@ enum Commands {
 
     /// Print version and build mode metadata (text or JSON)
     Version,
+
+    /// Check for and install the latest verified GitHub release (alias: upgrade)
+    #[command(alias = "upgrade")]
+    Update {
+        /// Check for a newer release without downloading or replacing the binary
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even when the running version is current
+        #[arg(long)]
+        force: bool,
+        /// Install a specific release tag (e.g. v0.5.0)
+        #[arg(long = "version")]
+        target_version: Option<String>,
+        /// GitHub repository in OWNER/REPO format
+        #[arg(long, default_value = update::DEFAULT_REPO)]
+        repo: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1254,6 +1272,27 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
         Commands::Version => {
             let payload = version_payload();
             write_rendered(&mut stdout, &payload, resolved, ansi)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Update {
+            check,
+            force,
+            target_version,
+            repo,
+        } => {
+            if !check {
+                enforce_not_read_only(cli.read_only, "update")?;
+            }
+            let report = update::run_update(&repo, target_version.as_deref(), check, force)?;
+            if resolved == ResolvedFormat::Text {
+                let line = update::render_update_text(&report, check);
+                writeln!(stdout, "{line}").map_err(|e| {
+                    ToolError::new(ErrorKind::Internal, format!("failed to write output: {e}"))
+                })?;
+            } else {
+                write_rendered(&mut stdout, &report, resolved, ansi)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
