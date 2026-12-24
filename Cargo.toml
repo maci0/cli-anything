@@ -41,7 +41,7 @@ oxc_ast_visit = "0.69"
 oxc_parser = "0.69"
 oxc_span = "0.69"
 oxc_syntax = "0.69"
-rcgen = "0.13"
+rcgen = "0.14"
 regex = "1"
 ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
