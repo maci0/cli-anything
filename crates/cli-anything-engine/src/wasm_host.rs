@@ -72,12 +72,9 @@ pub fn execute_wasm_i32_fn(
 
     // Strict sandbox: empty Linker grants ZERO ambient WASI or host imports.
     let linker = <Linker<StoreLimits>>::new(&engine);
-    let pre = linker.instantiate(&mut store, &module).map_err(|e| {
-        classify_wasm_error("WASM module instantiation failed", &e, &store)
-    })?;
-    let instance = pre.start(&mut store).map_err(|e| {
-        classify_wasm_error("WASM module start failed", &e, &store)
-    })?;
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|e| classify_wasm_error("WASM module instantiation or start failed", &e, &store))?;
 
     let func = instance
         .get_typed_func::<i32, i32>(&store, export_name)

@@ -50,7 +50,7 @@ sha2 = "0.11"
 thiserror = "2"
 toml = "1.2"
 url = "2"
-wasmi = "0.40"
+wasmi = "2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
