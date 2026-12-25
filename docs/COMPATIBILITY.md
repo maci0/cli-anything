@@ -23,17 +23,46 @@ Living status document tracking deterministic synthesis, codegen, and `gate` ver
 | `BrowserSession` | CSRF headers, `credentials: "include"`, `/login` / `/auth/` / POST form actions | `COOKIE` env var + `auth status` |
 | `BearerToken` / `ApiKey` / `BasicAuth` / `MutualTls` / `HmacSigning` | OpenAPI multi-auth, JS bundles, mobile & native binaries | Runtime fallback across `auth_alternatives` and full `--dry-run` redaction |
 
-## 3. Tranco Top-1,000 Websites Sweep (2026-12-22)
+## 3. Tranco Top-1,000 Websites & Android APK Sweeps (`v0.7.0`, 2026-12-25)
 
-Automated sweep of the Tranco Top-1,000 domains (`synthesize` -> `generate` -> `gate`, `--max-crawl-secs 10 --max-bundles 8`, release binary):
+### Tranco Top-1,000 Live Websites (`191.0s` total, 24 workers, `--max-crawl-secs 10 --max-bundles 8`)
 
 | Metric | Count | Notes |
 |---|---:|---|
-| **PASS (`gate` 100/100)** | **347** | **100% of passing sites scored 100/100** (0 gate/codegen failures, 0 timeouts) |
-| Bot-Challenge Refused (`RC=11`) | 117 | Cloudflare/WAF HTTP 403/429 or challenge HTML (refused per policy) |
-| Static / No Frontend API (`RC=2`) | 185 | Static pages or non-API landing pages |
-| Non-Web / Infra / Unreachable (`RC=9`) | 351 | DNS/CDN/telemetry/root-server apex domains without HTTPS web pages |
-| **Reachable Non-Bot Pass Rate** | **347/532 (65.2%)** | Auth breakdown: `{'none': 158, 'browser_session': 114, 'bearer_token': 67, 'o_auth2_pkce': 8}` |
+| **PASS (`gate` 100/100)** | **347** | **100% of passing sites scored 100/100** (0 gate/codegen failures) |
+| Bot-Challenge Refused (`RC=11`) | 121 | Cloudflare/WAF HTTP 403/429 or challenge HTML (refused per policy) |
+| Static / No Frontend API (`RC=2`) | 175 | Static pages or non-API landing pages |
+| Non-Web / Infra / Unreachable (`RC=9`) | 356 | DNS/CDN/telemetry/root-server apex domains without HTTPS web pages |
+| Timeout (`>25s`) | 1 | Slow upstream response |
+| **Reachable Non-Bot Pass Rate** | **347/522 (66.5%)** | Auth breakdown: `{'none': 163, 'browser_session': 108, 'bearer_token': 67, 'o_auth2_pkce': 9}` |
+
+### Android APKs Sweep (`21/21 PASS` in `6.3s` total for `892 MB` — `142 MB/s` end-to-end)
+
+All 21 open-source APKs (`8.6 MB`–`103.7 MB` across Dalvik DEX, Flutter AOT, Kotlin/Retrofit/Ktor, Go/Rust/C++ JNI, and OAuth2) passed `synthesize --policy authorized-deep` → `generate` → `gate` (`100/100`, 0 failures):
+
+| APK | Size | Endpoints | Primary Auth | `synthesize` | `generate` | `gate` |
+|---|---:|---:|---|---:|---:|---:|
+| `element-x` | `83.8 MB` | 248 | `bearer_token` | `1,514.6 ms` | `26.1 ms` | `38.3 ms` |
+| `fairemail` | `27.1 MB` | 221 | `o_auth2_pkce` | `527.5 ms` | `20.1 ms` | `34.0 ms` |
+| `thunder-flutter` | `33.9 MB` | 161 | `bearer_token` | `284.9 ms` | `17.1 ms` | `28.4 ms` |
+| `breezy-weather` | `14.4 MB` | 114 | `api_key` | `295.2 ms` | `18.5 ms` | `29.3 ms` |
+| `tusky` | `20.0 MB` | 91 | `o_auth2_pkce` | `188.4 ms` | `7.7 ms` | `14.1 ms` |
+| `newpipe` | `16.2 MB` | 72 | `none` | `369.3 ms` | `18.7 ms` | `28.6 ms` |
+| `tailscale-go` | `102.9 MB` | 67 | `bearer_token` | `480.7 ms` | `14.8 ms` | `28.0 ms` |
+| `ankidroid` | `35.2 MB` | 59 | `bearer_token` | `687.2 ms` | `17.4 ms` | `22.1 ms` |
+| `streetcomplete` | `78.5 MB` | 55 | `o_auth2_pkce` | `857.3 ms` | `12.1 ms` | `22.6 ms` |
+| `immich` | `63.4 MB` | 40 | `o_auth2_pkce` | `527.0 ms` | `10.2 ms` | `22.4 ms` |
+| `bitwarden` | `95.8 MB` | 39 | `bearer_token` | `572.6 ms` | `14.6 ms` | `28.0 ms` |
+| `nextcloud` | `103.7 MB` | 30 | `basic_auth` | `676.5 ms` | `14.7 ms` | `26.5 ms` |
+| `rustdesk-flutter` | `26.4 MB` | 30 | `bearer_token` | `851.7 ms` | `10.2 ms` | `20.1 ms` |
+| `home-assistant` | `30.6 MB` | 24 | `o_auth2_pkce` | `1,093.5 ms` | `8.5 ms` | `16.3 ms` |
+| `davx5` | `17.4 MB` | 23 | `o_auth2_pkce` | `293.5 ms` | `14.5 ms` | `21.6 ms` |
+| `outertune` | `9.6 MB` | 18 | `o_auth2_pkce` | `273.3 ms` | `8.1 ms` | `21.3 ms` |
+| `syncthing` | `48.7 MB` | 17 | `api_key` | `722.8 ms` | `13.0 ms` | `22.3 ms` |
+| `organicmaps` | `63.1 MB` | 12 | `none` | `595.0 ms` | `10.5 ms` | `21.5 ms` |
+| `jellyfin` | `8.6 MB` | 11 | `none` | `333.1 ms` | `10.4 ms` | `26.7 ms` |
+| `localsend-flutter` | `37.8 MB` | 3 | `none` | `305.5 ms` | `5.1 ms` | `23.3 ms` |
+| `fossify-gallery` | `15.1 MB` | 1 | `none` | `284.5 ms` | `10.6 ms` | `24.7 ms` |
 
 ### Top Verified Tranco Websites (by Discovered Endpoints)
 
