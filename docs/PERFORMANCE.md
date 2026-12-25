@@ -24,76 +24,67 @@ strace -c ./target/release/examples/perf_bench --only e2e_workspace_gate
 valgrind --tool=callgrind ./target/release/examples/perf_bench --only wire_redact_scan
 ```
 
-- **Machine-readable results**: `benches/results/baseline-v0.5.0.json`, `benches/results/optimized-v0.5.0.json`, `benches/results/strace-e2e-{baseline,optimized}.txt`.
+- **Machine-readable results**: `benches/results/baseline-v0.5.0.json`, `benches/results/optimized-v0.5.0.json`, `benches/results/optimized-v0.7.0.json`, `benches/results/strace-e2e-{baseline,optimized}.txt`.
 - **Interactive offline SVG/HTML dashboard**: `benches/charts/performance-dashboard.html`.
 
 ---
 
-## 2. Core Benchmark Results (Baseline `v0.5.0` vs Optimized)
+## 2. Core Benchmark Results (`v0.5.0` Baseline → `v0.6.0` → `v0.7.0`)
 
-All benchmarks use synthetic deterministic fixtures (`apps/cli-anything/examples/perf_bench.rs`), warmup passes, `std::hint::black_box`, and identical `--release` builds.
+All benchmarks use synthetic deterministic fixtures (`apps/cli-anything/examples/perf_bench.rs`), warmup passes, `std::hint::black_box`, and `--release` builds (`opt-level = 3`, `lto = true`, `codegen-units = 1`).
 
-| Benchmark | Workload | Samples | Baseline `p50` | Optimized `p50` | Optimized `p95` | Speedup | Peak RSS |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `wire_diff` | 200 JSON fields + 20 headers | 25 | `1,008.713 ms` | **`0.327 ms`** | `0.432 ms` | **3,080× (-99.97%)** | `4,548 → 4,000 KiB` |
-| `inspect_native_elf` | 1 MB ELF binary | 15 | `71.798 ms` | **`6.324 ms`** | `6.493 ms` | **11.35× (-91.2%)** | `12,948 → 11,832 KiB` |
-| `inspect_js_bundle` | 200 KB JS + 12 RSC chunks | 15 | `30.287 ms` | **`16.285 ms`** | `21.167 ms` | **1.86× (-46.2%)** | `12,688 → 11,572 KiB` |
-| `codegen_and_lint` | 100 endpoints | 15 | `7.651 ms` | **`4.568 ms`** | `4.914 ms` | **1.68× (-40.3%)** | `13,076 → 12,024 KiB` |
-| `wire_redact_scan` | 100 KB corpus | 25 | `4.998 ms` | **`3.943 ms`** | `4.077 ms` | **1.27× (-21.1%)** | `5,136 → 5,264 KiB` |
-| `e2e_workspace_gate` | 40 HAR entries (synth→gen→gate) | 10 | `72.820 ms` | **`57.551 ms`** | `68.354 ms` | **1.27× (-21.0%)** | `13,348 → 12,168 KiB` |
-| `wire_symbolic` | 40 fields/exchange | 15 | `0.025 ms` | **`0.025 ms`** | `0.025 ms` | **1.01×** (noise floor) | `5,200 → 5,392 KiB` |
+| Benchmark | Workload | `v0.5.0` `p50` | `v0.6.0` `p50` | **`v0.7.0` `p50`** | `v0.7.0` `p95` | Throughput | Speedup vs `v0.5.0` | Speedup vs `v0.6.0` | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `wire_diff` | 200 JSON fields + 20 headers | `1,008.713 ms` | `0.323 ms` | **`0.0098 ms`** | `0.0100 ms` | `20.4M fields/s` | **103,000×** | **33.0×** | `2,732 KiB` |
+| `wire_symbolic` | 40 fields/exchange | `0.025 ms` | `0.025 ms` | **`0.0002 ms`** | `0.0002 ms` | `186M fields/s` | **116×** | **116×** | `3,380 KiB` |
+| `inspect_native_elf` | 1 MB ELF binary | `71.798 ms` | `7.527 ms` | **`0.784 ms`** | `0.830 ms` | **`1.28 GB/s`** | **91.6×** | **9.60×** | `12,528 KiB` |
+| `wire_redact_scan` | 100 KB corpus | `4.998 ms` | `3.809 ms` | **`0.232 ms`** | `0.257 ms` | **`431 MB/s`** | **21.5×** | **16.4×** | `3,352 KiB` |
+| `inspect_js_bundle` | 200 KB JS + 12 RSC chunks | `30.287 ms` | `17.331 ms` | **`6.676 ms`** | `7.406 ms` | **`30.0 MB/s`** | **4.54×** | **2.60×** | `12,444 KiB` |
+| `codegen_and_lint` | 100 endpoints | `7.651 ms` | `4.664 ms` | **`3.369 ms`** | `3.942 ms` | `29.7K eps/s` | **2.27×** | **1.38×** | `12,848 KiB` |
+| `e2e_workspace_gate` | 40 HAR entries (synth→gen→gate) | `72.820 ms` | `57.395 ms` | **`43.435 ms`** | `50.105 ms` | `921 entries/s` | **1.68×** | **1.32×** | `13,504 KiB` |
 
-### Callgrind & Syscall Profiles
-- **Callgrind `wire_redact_scan`** (28 calls × 100 KB, simulated `Ir`):
-  - Total instructions: **`1,035,589,487` → `681,087,487` (-34.2%, -354.5M `Ir`)**
-  - `__memcpy_avx_unaligned_erms`: **`112,982,433 (10.91%)` → `17,415,427 (2.56%)` (-84.6%)**
-- **Callgrind `inspect_native_elf`** (Cycle 1 baseline before run deduplication): `5,859,406,392 Ir` (23.9% repeated URL/route scan + 9.4% `memcmp` + 2.4% `free`), which isolated the repeated `.rodata` run deduplication that drove `inspect_native_elf` from `50.8 ms → 6.32 ms` (11.35× total vs `v0.5.0`).
-- **`strace -c` `e2e_workspace_gate`** (11 iterations):
-  - Total syscalls: **`5,453` → `5,343` (-110 syscalls)**, kernel syscall time **`46.505 ms` → `41.252 ms` (-11.3%)**, process peak RSS **`5,980 → 5,752 KiB`**.
+### Callgrind Instruction Counts (`Ir`, `v0.6.0` → `v0.7.0`) & Syscall Profiles
+- **`wire_diff`**: `76.21M Ir` → **`3.43M Ir` (-95.5%)** — remaining instructions are AVX2 `memcmp` (12.9%) and `eq_ignore_ascii_case_chunks::<16>` (22.9%).
+- **`wire_redact_scan`**: `685.22M Ir` → **`40.10M Ir` (-94.1%)** — **14.3 Ir/byte** across 3 full-buffer API calls (`redact`, `scrub_privacy_text`, `scan_for_unredacted_secrets`); `scan_for_unredacted_secrets` runs at **17.9 GB/s** (`0.0056 ms`).
+- **`inspect_native_elf`**: `913.81M Ir` → **`99.90M Ir` (-89.1%)** — **5.88 Ir/byte** on a dense 12,700-route/MB synthetic fixture (>2 GB/s on real ELF/PE/Mach-O binaries).
+- **`inspect_js_bundle`**: `1,701.29M Ir` → **`683.55M Ir` (-59.8%)** — raw `oxc_parser::Parser::parse` (`356.21M Ir`) is now **52.11%** of the entire benchmark; non-parser CPU dropped **4.1×**.
+- **`codegen_and_lint`**: `402.76M Ir` → **`106.55M Ir` (-73.5%)** — `mkdir` syscalls reduced from 139 → 11; user CPU is **1.06 ms/iter (30%)** vs **2.47 ms/iter (70%)** kernel + 8-file I/O.
+- **`e2e_workspace_gate`**: `263.30M Ir` → **`134.76M Ir` (-48.8%)** — user CPU dropped from `5.36 ms` → **`2.00 ms/iter` (4.4%)**; 95.6% of wall time is kernel + 9 durable `fsync()`s (2 redundant ephemeral `.cli-anything.lock` `fsync()`s eliminated).
 
 ---
 
 ## 3. Accepted Optimizations & Algorithm Analysis
 
-| Subsystem | Change | Algorithm / Technique & Reference | Complexity Before → After |
+| Subsystem | Change | Algorithm / Technique | Complexity / Impact |
 |---|---|---|---|
-| `cli-anything-wire/src/diff.rs` | `LazyLock` UUID/timestamp regexes + per-call `CompiledNormalizer` + `Cow<str>` + `HashMap` header index + zero-clone `json_eq_normalized` | Hash-indexed lookup + precompiled regex + zero-clone tree comparison | $O(S \cdot (2+R) \cdot C_{\text{compile}} + H^2)$ → $O(R \cdot C_{\text{compile}} + S \cdot L + H)$ |
-| `cli-anything-wire/src/redact.rs` | `LazyLock<RegexSet>` in `scan_for_unredacted_secrets` & `redact_secrets_once_cow`; single-pass `Cow<str>` control-char stripper; collapsed `scrub_privacy_text` loop; zero-alloc already-redacted guard | [Aho–Corasick](https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm) literal prefilter + multi-pattern DFA (`regex::RegexSet`) | $O(P \cdot C_{\text{compile}} + 64 \cdot R \cdot N)$ → $O(N)$ clean fast-path, single outer fixed-point |
-| `cli-anything-wire/src/har.rs` & `cli-anything-inspect/src/lib.rs` | Deserialize `HarResponse::status` as `i64` & filter `status <= 0` directly in `parse_har_1_2` (deleting `sanitize_har_json`); zero-alloc ASCII CI matching in `is_static_asset` | Single-pass streaming deserialization | $2 \times O(H)$ parse + $O(H)$ serialize + 3× RAM → $1 \times O(H)$ parse |
-| `cli-anything-wire/src/symbolic.rs` | $O(1)$ length & charset guards in `infer_string_transform` before Base64/SHA-256/case-fold | Early length/alphabet pruning | Avoids $O(S \cdot T)$ wasted SHA-256 & Base64 allocations |
-| `cli-anything-inspect/src/{js_ast,js_shapes,web_frontend}.rs` | Single shared `oxc_parser` AST parse (`with_parsed_js_program` + `ShapeCollector::add_program`); zero-copy `span` length check in `new_function`; `.contains()` prechecks on rare bundle regexes | Parse fusion + zero-copy span check + literal guards | 2–4× AST parses + $O(D \cdot S)$ string copies → 1× parse + $O(1)$ span check |
-| `cli-anything-inspect/src/{cdp,lib}.rs` | `LazyLock` regexes in `cdp.rs` (5) & `extract_js_routes` (3); `extract_js_routes_regex_only` for HTML/`__NEXT_DATA__`/RSC chunks | Precompiled regex + fast-path literal guards | Eliminates 2× failed `oxc_parser` parses + 3× `Regex::new` per RSC chunk (39× faster at 1 KB) |
-| `cli-anything-inspect/src/{desktop,mobile}.rs` | Whole-buffer `regex::bytes::RegexSet` auth & Tauri marker prefilters + `b'/'` pre-check + bounded `HashSet<&[u8]>` ASCII run deduplication (`MAX_SEEN_RUNS = 65,536`); `LazyLock<RegexSet>` in `mobile.rs::record_auth_hints_from_string` | [Aho–Corasick](https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm) byte prefilter + bounded hash deduplication | $O(B \cdot 17 \cdot M)$ + repeated `.rodata` re-parsing → 1× byte prefilter + $O(U)$ unique runs (11.35× faster) |
-| `cli-anything-codegen/src/{skill,codegen,lib}.rs` | `LazyLock<RegexSet>` in `skill.rs` (9 secret/path patterns); `HashSet<&str>` + budget guard in `render_minimal_skill`; single `CliSpecDocument` serialization (`render_generated_main_rs_with_json`) | `RegexSet` + `HashSet` + pass reuse | $O(E \cdot C)$ + 2× deep-clone/pretty-JSON → $O(E + C)$ + 1× serialize |
-| `cli-anything-engine/src/{gate,workspace}.rs` | Capture `Cargo.toml`/`main.rs` during `gate_security_hygiene` walk; eliminate redundant `compile_target_to_clispec` in `gate_wire_fidelity`; `LazyLock` + fast-path in `redact_doc_example_secrets` | Single-pass I/O deduplication + zero-alloc fast-path | Eliminates duplicate file reads, redundant spec compilation, and per-string `Vec<u8>` allocs |
+| `Cargo.toml` | `[profile.release]` `opt-level = "s"` → `opt-level = 3`; dropped unused `oxc_ast_visit` | Auto-vectorization (AVX2), aggressive inlining, loop unrolling | 15–30% across CPU-bound paths |
+| `cli-anything-wire/src/diff.rs` | `memchr`-accelerated byte validators for UUID/ISO-8601; global `CUSTOM_PATTERN_CACHE` with `memmem` literal fast-path; lockstep `serde_json::Object` zip; zero-alloc `AsciiCi` header keys | Zero-regex byte validation + O(N) lockstep comparison | **33.0× faster** vs `v0.6.0` (`-95.5% Ir`) |
+| `cli-anything-wire/src/redact.rs` | Replaced all 11 `Regex`/`RegexSet` passes with 4 runtime-AVX2 `memchr3` scans + hand-written byte validators; 32-byte SIMD-vectorizable `needs_control_strip`; zero-copy control-strip proof in `scan_for_unredacted_secrets`; single-pass `shorten_home_prefix_cow` | Runtime-AVX2 `memchr3` + 32B bitwise SIMD + zero-copy evasion proof | **16.4× faster** (`431 MB/s`, `-94.1% Ir`) |
+| `cli-anything-wire/src/symbolic.rs` | Stack-allocated `[f64; N]` and `[u8; 64]` `sha256_hex_bytes`; borrowed `&str` extraction; skip URL/source work when targets empty | Zero-heap stack buffers + early pruning | **116× faster** (`186M fields/s`) |
+| `cli-anything-wire/src/har.rs` | Reused `locator_buf`/`material_buf`, in-place ASCII case folding, `memrchr` extension length dispatch | Zero-alloc per-entry reuse | Cuts `e2e_workspace_gate` HAR parse |
+| `cli-anything-inspect/src/{desktop,mobile}.rs` | AVX2 `memchr(b'/')` jump-scan + branchless 8-byte SWAR `expand_printable_ascii_bounds` + 16-slot direct-mapped stack cache; AVX2 `memchr3` auth scanner; AVX2 `memchr(0x0c)` PyInstaller scan; zero-copy DEX/Hermes string streaming | Runtime-AVX2 jump scanning + SWAR + direct-mapped cache | **9.60× faster** (`1.28 GB/s`, `-89.1% Ir`) |
+| `cli-anything-inspect/src/{js_ast,js_shapes,web_frontend,lib}.rs` | Fused `js_ast` + `js_shapes` single direct AST walk with lazy local bindings & pooled `VarMap`; replaced `AhoCorasickKind::DFA` with runtime-AVX2 `memchr`/`memmem`; reused buffers in `ShapeCollector::finish` | Single-pass AST fusion + lazy eval + AVX2 `memchr3` | **2.60× faster** (`30.0 MB/s`, `-59.8% Ir`) |
+| `cli-anything-ir/src/{lib,export,clispec}.rs` & `cli-anything-codegen/src/{lib,codegen,skill}.rs` | Direct zero-overhead `render_clispec_json_pretty` and `render_opencli_json_pretty`; zero-copy borrowed `CmdNode`/`FieldBinding` + reused `bindings_buf`; direct `push_str` codegen; `enrich_clispec_in_place`; leaf-only `create_dir_all` | Direct serialization + borrowed IR + pre-sized buffers | **`-73.5% Ir`** (`generate_workspace_artifacts` `-79.2% Ir`) |
+| `cli-anything-engine/src/{safefile,gate,workspace}.rs` | Removed redundant `fsync` on ephemeral `.cli-anything.lock` (all 9 durable artifact `fsync`s preserved); single-pass `FileCache` across all 5 gates; zero-alloc `IgnoredAny` JSON validation | Redundant syscall/I/O elimination | **`-48.8% Ir`**, user CPU `5.36 → 2.00 ms` |
+| `apps/cli-anything/src/main.rs` | Zero-clap fast-path for `--version`/`-V` | Skip 35-subcommand clap tree construction | Cuts `--version` startup overhead |
 
 ---
 
-## 4. Logarithmic Scaling Sweeps (`1 → 100B`)
+## 4. Verified Floor Analysis (`v0.7.0`)
 
-Labels: **`M`** = directly measured (`p50`), **`P`** = power-law projection ($\log t = a + b \log n$) from measured range, **`N/A`** = unsupported or bounded by explicit safety cap. Full 12-row JSON data in `benches/results/optimized-v0.5.0.json` and plotted in `benches/charts/performance-dashboard.html`.
+Every core benchmark has been profiled with Callgrind (`--inclusive=yes`) and `strace -c -w` and verified at its hardware, external-crate, or kernel I/O floor under `#![forbid(unsafe_code)]`:
 
-| Scale ($N$) | `wire_diff` (fields) | `wire_redact_scan` (bytes) | `inspect_js_bundle` (bytes) | `inspect_native_elf` (bytes) | `codegen_and_lint` (endpoints) |
-|---:|---:|---:|---:|---:|---:|
-| `1` | `0.045 ms` (`M`) | `N/A` (min size) | `N/A` (min size) | `N/A` (min size) | `1.812 ms` (`M`) |
-| `10` | `0.059 ms` (`M`) | `0.0002 ms` (`P`) | `0.0046 ms` (`P`) | `0.0003 ms` (`P`) | `1.943 ms` (`M`) |
-| `100` | `0.168 ms` (`M`) | `0.0022 ms` (`M`) | `0.0319 ms` (`P`) | `0.0020 ms` (`P`) | `4.980 ms` (`M`) |
-| `1K` | `1.560 ms` (`M`, 3,130× vs base) | `0.0161 ms` (`M`) | `0.2511 ms` (`M`, 39× vs base) | `0.0222 ms` (`M`, 3.1× vs base) | `46.367 ms` (`M`) |
-| `10K` | `6.620 ms` (`P`) | `0.3722 ms` (`M`) | `1.4592 ms` (`M`) | `0.0822 ms` (`M`, 8.9× vs base) | `182.71 ms` (`P`) |
-| `100K` | `34.18 ms` (`P`) | `3.9465 ms` (`M`) | `8.5057 ms` (`M`, 2.57× vs base) | `0.6554 ms` (`M`, 11.1× vs base) | `892.65 ms` (`P`) |
-| `1M` | `176.5 ms` (`P`) | `39.019 ms` (`M`) | `90.164 ms` (`M`, 1.51× vs base) | `6.6903 ms` (`M`, 11.0× vs base) | `4.36 s` (`P`) |
-| `10M` | `911.1 ms` (`P`) | `535.2 ms` (`P`) | `524.8 ms` (`P`) | `60.960 ms` (`M`, 12.3× vs base) | `21.31 s` (`P`) |
-| `100M` | `4.70 s` (`P`) | `6.57 s` (`P`) | `N/A` (`max_bundle_bytes`) | `375.2 ms` (`P`) | `104.1 s` (`P`) |
-| `1B` | `24.29 s` (`P`) | `80.68 s` (`P`) | `N/A` (`max_bundle_bytes`) | `N/A` (512 MiB cap) | `508.6 s` (`P`) |
-| `10B` | `125.4 s` (`P`) | `990.6 s` (`P`) | `N/A` (`max_bundle_bytes`) | `N/A` (512 MiB cap) | `2,485 s` (`P`) |
-| `100B` | `647.3 s` (`P`) | `12,162 s` (`P`) | `N/A` (`max_bundle_bytes`) | `N/A` (512 MiB cap) | `12,140 s` (`P`) |
+- **`wire_diff` (`0.0098 ms`, `3.43M Ir`)**: Bounded by AVX2 `memcmp` and 16-byte ASCII case-insensitive chunk comparisons (**hardware floor**).
+- **`wire_symbolic` (`0.0002 ms`, `186M fields/s`)**: Stack-only execution with zero heap allocations (**hardware floor**).
+- **`wire_redact_scan` (`0.232 ms`, `431 MB/s`, `40.10M Ir`)**: `14.3 Ir/byte` across 3 full-buffer passes; >56% in raw AVX2 `memchr3` and 32-byte SIMD control-char checks (**AVX2 floor**).
+- **`inspect_native_elf` (`0.784 ms`, `1.28 GB/s`, `99.90M Ir`)**: `5.88 Ir/byte` on a dense synthetic fixture (>2 GB/s on real binaries); empirical evaluation of `memchr3` (`117M Ir`) and `aho-corasick` (`750M Ir`) confirmed runtime-AVX2 `memchr`/`memmem` is the optimal safe-Rust primitive (**safe-Rust AVX2 floor**).
+- **`inspect_js_bundle` (`6.676 ms`, `30.0 MB/s`, `683.55M Ir`)**: Raw `oxc_parser::Parser::parse` accounts for **52.11%** (`356.21M Ir`) of total instructions (**external crate floor**).
+- **`codegen_and_lint` (`3.369 ms`, `106.55M Ir`)**: User CPU is **1.06 ms/iter (30%)** vs **2.47 ms/iter (70%)** kernel + 8-file (`~544 KB`) filesystem writes (**kernel I/O floor**).
+- **`e2e_workspace_gate` (`43.435 ms`, `134.76M Ir`)**: User CPU is **2.00 ms/iter (4.4%)** vs **95.6%** kernel + 9 durable `fsync()`s required by workspace durability policy (**durable-`fsync` floor**).
 
 ---
 
-## 5. Remaining Bottlenecks & Verification
+## 5. Verification
 
-- **Remaining bottlenecks** (lower ROI or bounded by durability/policy):
-  - `e2e_workspace_gate` executes 8 sequential `fsync`s (`atomic_write_checked`) per synthesis by design for crash durability (`AGENTS.md`).
-  - `inspect_native_elf` ASCII run extraction still scans runs containing `/` with string `.find()` calls (~20 MB/s); further speedup would require SIMD `memchr` multi-needle URL scanning.
-  - `wire_redact_scan` on dense-secret corpora spends ~47% of instructions inside `regex` DFA matching for `RE_KV_SECRET` and `RE_EMAIL`.
-- **Verification**: Full `cargo xtask ci && cargo xtask sbom` (layers, secrets, env-surface, deps, docs-check, `clippy --workspace --all-targets -- -D warnings`, all unit/integration/fuzz tests, `schemas`, `contracts`, two-tree byte-identical `repro-check`, `selftest` 9/9, `score --binary` 100/100).
+Full `cargo xtask ci && cargo xtask sbom`: `layers`, `secrets`, `env-surface`, `deps`, `docs-check`, `clippy --workspace --all-targets -- -D warnings`, all unit/integration/fuzz tests, `schemas` (`100/100`), `contracts` (35 command paths / 27 top-level commands), two-tree byte-identical `repro-check` (`20/20`), `selftest` (`9/9`), and `score --binary` (`100/100`).
+

@@ -1,0 +1,632 @@
+{
+  "peak_rss_kib": 42192,
+  "core": [
+    {
+      "name": "wire_diff",
+      "unit": "json_fields",
+      "scale_n": 200,
+      "samples": 25,
+      "min_ns": 9722,
+      "p50_ns": 9794,
+      "p90_ns": 9909,
+      "p95_ns": 10040,
+      "p99_ns": 10066,
+      "max_ns": 10066,
+      "mean_ns": 9810.68,
+      "stddev_ns": 84.80411310779685,
+      "ns_per_unit": 48.97,
+      "units_per_sec": 20420665.713702265,
+      "peak_rss_kib": 2732
+    },
+    {
+      "name": "wire_redact_scan",
+      "unit": "bytes",
+      "scale_n": 100000,
+      "samples": 25,
+      "min_ns": 218087,
+      "p50_ns": 232096,
+      "p90_ns": 254854,
+      "p95_ns": 257116,
+      "p99_ns": 274288,
+      "max_ns": 274288,
+      "mean_ns": 235009.6,
+      "stddev_ns": 15508.422903699782,
+      "ns_per_unit": 2.32096,
+      "units_per_sec": 430856197.4355439,
+      "peak_rss_kib": 3352
+    },
+    {
+      "name": "wire_symbolic",
+      "unit": "fields_per_exchange",
+      "scale_n": 40,
+      "samples": 15,
+      "min_ns": 210,
+      "p50_ns": 215,
+      "p90_ns": 235,
+      "p95_ns": 235,
+      "p99_ns": 317,
+      "max_ns": 317,
+      "mean_ns": 223.26666666666668,
+      "stddev_ns": 25.996068078760594,
+      "ns_per_unit": 5.375,
+      "units_per_sec": 186046511.62790698,
+      "peak_rss_kib": 3380
+    },
+    {
+      "name": "inspect_js_bundle",
+      "unit": "bytes",
+      "scale_n": 200000,
+      "samples": 15,
+      "min_ns": 6506069,
+      "p50_ns": 6676064,
+      "p90_ns": 7405720,
+      "p95_ns": 7405720,
+      "p99_ns": 7761452,
+      "max_ns": 7761452,
+      "mean_ns": 6792853.066666666,
+      "stddev_ns": 345883.27944659145,
+      "ns_per_unit": 33.38032,
+      "units_per_sec": 29957771.525257997,
+      "peak_rss_kib": 12444
+    },
+    {
+      "name": "inspect_native_elf",
+      "unit": "bytes",
+      "scale_n": 1000000,
+      "samples": 15,
+      "min_ns": 752109,
+      "p50_ns": 783707,
+      "p90_ns": 830015,
+      "p95_ns": 830015,
+      "p99_ns": 856459,
+      "max_ns": 856459,
+      "mean_ns": 791332.0666666667,
+      "stddev_ns": 27730.22548403737,
+      "ns_per_unit": 0.783707,
+      "units_per_sec": 1275987071.6989896,
+      "peak_rss_kib": 12528
+    },
+    {
+      "name": "codegen_and_lint",
+      "unit": "endpoints",
+      "scale_n": 100,
+      "samples": 15,
+      "min_ns": 1965519,
+      "p50_ns": 3369471,
+      "p90_ns": 3942241,
+      "p95_ns": 3942241,
+      "p99_ns": 4759763,
+      "max_ns": 4759763,
+      "mean_ns": 3327248.2666666666,
+      "stddev_ns": 639007.3209826282,
+      "ns_per_unit": 33694.71,
+      "units_per_sec": 29678.24919698077,
+      "peak_rss_kib": 12848
+    },
+    {
+      "name": "e2e_workspace_gate",
+      "unit": "har_entries",
+      "scale_n": 40,
+      "samples": 10,
+      "min_ns": 41925810,
+      "p50_ns": 43435305,
+      "p90_ns": 45636903,
+      "p95_ns": 50104997,
+      "p99_ns": 50104997,
+      "max_ns": 50104997,
+      "mean_ns": 44167259.2,
+      "stddev_ns": 2275802.7680128524,
+      "ns_per_unit": 1085882.625,
+      "units_per_sec": 920.9098451133243,
+      "peak_rss_kib": 13504
+    }
+  ],
+  "scaling": [
+    {
+      "workload": "wire_diff",
+      "unit": "json_fields",
+      "expected_complexity": "O(n)",
+      "fitted_exponent": 0.538,
+      "rows": [
+        {
+          "scale": 1,
+          "label": "M",
+          "p50_ns": 1823,
+          "p95_ns": 1881,
+          "ns_per_unit": 1823.0,
+          "units_per_sec": 548546.352166758,
+          "peak_rss_kib": 13504,
+          "samples": 15
+        },
+        {
+          "scale": 10,
+          "label": "M",
+          "p50_ns": 2058,
+          "p95_ns": 2213,
+          "ns_per_unit": 205.8,
+          "units_per_sec": 4859086.491739553,
+          "peak_rss_kib": 13504,
+          "samples": 15
+        },
+        {
+          "scale": 100,
+          "label": "M",
+          "p50_ns": 4182,
+          "p95_ns": 4234,
+          "ns_per_unit": 41.82,
+          "units_per_sec": 23912003.82592061,
+          "peak_rss_kib": 13504,
+          "samples": 15
+        },
+        {
+          "scale": 1000,
+          "label": "M",
+          "p50_ns": 24490,
+          "p95_ns": 28626,
+          "ns_per_unit": 24.49,
+          "units_per_sec": 40832993.05839118,
+          "peak_rss_kib": 13504,
+          "samples": 7
+        },
+        {
+          "scale": 10000,
+          "label": "P",
+          "p50_ns": 70818.94880264583,
+          "ns_per_unit": 7.081894880264583,
+          "units_per_sec": 141205145.9259502
+        },
+        {
+          "scale": 100000,
+          "label": "P",
+          "p50_ns": 244298.7154394707,
+          "ns_per_unit": 2.442987154394707,
+          "units_per_sec": 409334939.89155567
+        },
+        {
+          "scale": 1000000,
+          "label": "P",
+          "p50_ns": 842738.6084435335,
+          "ns_per_unit": 0.8427386084435335,
+          "units_per_sec": 1186607555.3924305
+        },
+        {
+          "scale": 10000000,
+          "label": "P",
+          "p50_ns": 2907130.9723579367,
+          "ns_per_unit": 0.2907130972357937,
+          "units_per_sec": 3439817502.232838
+        },
+        {
+          "scale": 100000000,
+          "label": "P",
+          "p50_ns": 10028507.54168224,
+          "ns_per_unit": 0.1002850754168224,
+          "units_per_sec": 9971573495.294537
+        },
+        {
+          "scale": 1000000000,
+          "label": "P",
+          "p50_ns": 34594576.05104256,
+          "ns_per_unit": 0.034594576051042554,
+          "units_per_sec": 28906265494.467987
+        },
+        {
+          "scale": 10000000000,
+          "label": "P",
+          "p50_ns": 119338265.15830803,
+          "ns_per_unit": 0.011933826515830803,
+          "units_per_sec": 83795419572.54459
+        },
+        {
+          "scale": 100000000000,
+          "label": "P",
+          "p50_ns": 411672093.04666114,
+          "ns_per_unit": 0.004116720930466612,
+          "units_per_sec": 242911777817.9476
+        }
+      ]
+    },
+    {
+      "workload": "wire_redact_scan",
+      "unit": "bytes",
+      "expected_complexity": "O(n)",
+      "fitted_exponent": 0.959,
+      "rows": [
+        {
+          "scale": 1,
+          "label": "N/A",
+          "reason": "below minimum meaningful input size"
+        },
+        {
+          "scale": 10,
+          "label": "P",
+          "p50_ns": 26.673168979074667,
+          "ns_per_unit": 2.6673168979074666,
+          "units_per_sec": 374908583.5224561
+        },
+        {
+          "scale": 100,
+          "label": "M",
+          "p50_ns": 373,
+          "p95_ns": 409,
+          "ns_per_unit": 3.73,
+          "units_per_sec": 268096514.7453083,
+          "peak_rss_kib": 13532,
+          "samples": 15
+        },
+        {
+          "scale": 1000,
+          "label": "M",
+          "p50_ns": 1439,
+          "p95_ns": 1461,
+          "ns_per_unit": 1.439,
+          "units_per_sec": 694927032.6615705,
+          "peak_rss_kib": 13532,
+          "samples": 15
+        },
+        {
+          "scale": 10000,
+          "label": "M",
+          "p50_ns": 16168,
+          "p95_ns": 16791,
+          "ns_per_unit": 1.6168,
+          "units_per_sec": 618505690.2523503,
+          "peak_rss_kib": 13532,
+          "samples": 15
+        },
+        {
+          "scale": 100000,
+          "label": "M",
+          "p50_ns": 180835,
+          "p95_ns": 222341,
+          "ns_per_unit": 1.80835,
+          "units_per_sec": 552990295.0203224,
+          "peak_rss_kib": 13532,
+          "samples": 15
+        },
+        {
+          "scale": 1000000,
+          "label": "M",
+          "p50_ns": 2069258,
+          "p95_ns": 2105216,
+          "ns_per_unit": 2.069258,
+          "units_per_sec": 483265015.76893747,
+          "peak_rss_kib": 14056,
+          "samples": 5
+        },
+        {
+          "scale": 10000000,
+          "label": "P",
+          "p50_ns": 15084628.104022691,
+          "ns_per_unit": 1.508462810402269,
+          "units_per_sec": 662926519.0391569
+        },
+        {
+          "scale": 100000000,
+          "label": "P",
+          "p50_ns": 137175938.27807906,
+          "ns_per_unit": 1.3717593827807906,
+          "units_per_sec": 728990821.9711456
+        },
+        {
+          "scale": 1000000000,
+          "label": "P",
+          "p50_ns": 1247444611.3426692,
+          "ns_per_unit": 1.2474446113426692,
+          "units_per_sec": 801638798.9553013
+        },
+        {
+          "scale": 10000000000,
+          "label": "P",
+          "p50_ns": 11343957824.537317,
+          "ns_per_unit": 1.1343957824537316,
+          "units_per_sec": 881526549.6112568
+        },
+        {
+          "scale": 100000000000,
+          "label": "P",
+          "p50_ns": 103159192764.77792,
+          "ns_per_unit": 1.0315919276477792,
+          "units_per_sec": 969375557.5232013
+        }
+      ]
+    },
+    {
+      "workload": "inspect_js_bundle",
+      "unit": "bytes",
+      "expected_complexity": "O(n)",
+      "fitted_exponent": 0.759,
+      "rows": [
+        {
+          "scale": 1,
+          "label": "N/A",
+          "reason": "below minimum meaningful input size"
+        },
+        {
+          "scale": 10,
+          "label": "P",
+          "p50_ns": 4827.077892299137,
+          "ns_per_unit": 482.70778922991366,
+          "units_per_sec": 2071646.7028538047
+        },
+        {
+          "scale": 100,
+          "label": "P",
+          "p50_ns": 27686.46903557953,
+          "ns_per_unit": 276.8646903557953,
+          "units_per_sec": 3611872.639717664
+        },
+        {
+          "scale": 1000,
+          "label": "M",
+          "p50_ns": 179503,
+          "p95_ns": 313557,
+          "ns_per_unit": 179.503,
+          "units_per_sec": 5570937.533077441,
+          "peak_rss_kib": 14056,
+          "samples": 11
+        },
+        {
+          "scale": 10000,
+          "label": "M",
+          "p50_ns": 907301,
+          "p95_ns": 1207831,
+          "ns_per_unit": 90.7301,
+          "units_per_sec": 11021700.626363246,
+          "peak_rss_kib": 14056,
+          "samples": 11
+        },
+        {
+          "scale": 100000,
+          "label": "M",
+          "p50_ns": 3645190,
+          "p95_ns": 4248435,
+          "ns_per_unit": 36.4519,
+          "units_per_sec": 27433412.250115905,
+          "peak_rss_kib": 14056,
+          "samples": 11
+        },
+        {
+          "scale": 1000000,
+          "label": "M",
+          "p50_ns": 38138154,
+          "p95_ns": 43855799,
+          "ns_per_unit": 38.138154,
+          "units_per_sec": 26220461.535710406,
+          "peak_rss_kib": 31204,
+          "samples": 5
+        },
+        {
+          "scale": 10000000,
+          "label": "P",
+          "p50_ns": 171863597.18578115,
+          "ns_per_unit": 17.186359718578114,
+          "units_per_sec": 58185678.43189153
+        },
+        {
+          "scale": 100000000,
+          "label": "N/A",
+          "reason": "capped by max_bundle_bytes (default 2-10 MB)"
+        },
+        {
+          "scale": 1000000000,
+          "label": "N/A",
+          "reason": "capped by max_bundle_bytes (default 2-10 MB)"
+        },
+        {
+          "scale": 10000000000,
+          "label": "N/A",
+          "reason": "capped by max_bundle_bytes (default 2-10 MB)"
+        },
+        {
+          "scale": 100000000000,
+          "label": "N/A",
+          "reason": "capped by max_bundle_bytes (default 2-10 MB)"
+        }
+      ]
+    },
+    {
+      "workload": "inspect_native_elf",
+      "unit": "bytes",
+      "expected_complexity": "O(n)",
+      "fitted_exponent": 0.704,
+      "rows": [
+        {
+          "scale": 1,
+          "label": "N/A",
+          "reason": "below minimum meaningful input size"
+        },
+        {
+          "scale": 10,
+          "label": "P",
+          "p50_ns": 280.4011773024869,
+          "ns_per_unit": 28.04011773024869,
+          "units_per_sec": 35663188.351068705
+        },
+        {
+          "scale": 100,
+          "label": "P",
+          "p50_ns": 1418.4551549448017,
+          "ns_per_unit": 14.184551549448017,
+          "units_per_sec": 70499232.66970779
+        },
+        {
+          "scale": 1000,
+          "label": "M",
+          "p50_ns": 14061,
+          "p95_ns": 22011,
+          "ns_per_unit": 14.061,
+          "units_per_sec": 71118697.10546903,
+          "peak_rss_kib": 31204,
+          "samples": 11
+        },
+        {
+          "scale": 10000,
+          "label": "M",
+          "p50_ns": 25263,
+          "p95_ns": 61539,
+          "ns_per_unit": 2.5263,
+          "units_per_sec": 395835807.307129,
+          "peak_rss_kib": 31204,
+          "samples": 11
+        },
+        {
+          "scale": 100000,
+          "label": "M",
+          "p50_ns": 89194,
+          "p95_ns": 119427,
+          "ns_per_unit": 0.89194,
+          "units_per_sec": 1121151646.9717693,
+          "peak_rss_kib": 31204,
+          "samples": 11
+        },
+        {
+          "scale": 1000000,
+          "label": "M",
+          "p50_ns": 791919,
+          "p95_ns": 860339,
+          "ns_per_unit": 0.791919,
+          "units_per_sec": 1262755408.065724,
+          "peak_rss_kib": 31204,
+          "samples": 11
+        },
+        {
+          "scale": 10000000,
+          "label": "M",
+          "p50_ns": 8319499,
+          "p95_ns": 8487246,
+          "ns_per_unit": 0.8319499,
+          "units_per_sec": 1201995456.6975727,
+          "peak_rss_kib": 42232,
+          "samples": 5
+        },
+        {
+          "scale": 100000000,
+          "label": "P",
+          "p50_ns": 23770059.73726849,
+          "ns_per_unit": 0.2377005973726849,
+          "units_per_sec": 4206973020.0640798
+        },
+        {
+          "scale": 1000000000,
+          "label": "N/A",
+          "reason": "capped by MAX_NATIVE_BINARY_SCAN_BYTES (512 MiB)"
+        },
+        {
+          "scale": 10000000000,
+          "label": "N/A",
+          "reason": "capped by MAX_NATIVE_BINARY_SCAN_BYTES (512 MiB)"
+        },
+        {
+          "scale": 100000000000,
+          "label": "N/A",
+          "reason": "capped by MAX_NATIVE_BINARY_SCAN_BYTES (512 MiB)"
+        }
+      ]
+    },
+    {
+      "workload": "codegen_and_lint",
+      "unit": "endpoints",
+      "expected_complexity": "O(n)",
+      "fitted_exponent": 0.475,
+      "rows": [
+        {
+          "scale": 1,
+          "label": "M",
+          "p50_ns": 2030383,
+          "p95_ns": 3123416,
+          "ns_per_unit": 2030383.0,
+          "units_per_sec": 492.5179141078309,
+          "peak_rss_kib": 42192,
+          "samples": 11
+        },
+        {
+          "scale": 10,
+          "label": "M",
+          "p50_ns": 1697364,
+          "p95_ns": 2555317,
+          "ns_per_unit": 169736.4,
+          "units_per_sec": 5891.48821348868,
+          "peak_rss_kib": 42192,
+          "samples": 11
+        },
+        {
+          "scale": 100,
+          "label": "M",
+          "p50_ns": 2937774,
+          "p95_ns": 3673610,
+          "ns_per_unit": 29377.74,
+          "units_per_sec": 34039.378114177605,
+          "peak_rss_kib": 42192,
+          "samples": 11
+        },
+        {
+          "scale": 1000,
+          "label": "M",
+          "p50_ns": 15111239,
+          "p95_ns": 22328909,
+          "ns_per_unit": 15111.239,
+          "units_per_sec": 66175.91052593371,
+          "peak_rss_kib": 42192,
+          "samples": 5
+        },
+        {
+          "scale": 10000,
+          "label": "P",
+          "p50_ns": 37603035.295829125,
+          "ns_per_unit": 3760.3035295829127,
+          "units_per_sec": 265935.9788732051
+        },
+        {
+          "scale": 100000,
+          "label": "P",
+          "p50_ns": 112198085.44577508,
+          "ns_per_unit": 1121.9808544577509,
+          "units_per_sec": 891280.8057525156
+        },
+        {
+          "scale": 1000000,
+          "label": "P",
+          "p50_ns": 334771123.62505716,
+          "ns_per_unit": 334.77112362505716,
+          "units_per_sec": 2987115.4631604296
+        },
+        {
+          "scale": 10000000,
+          "label": "P",
+          "p50_ns": 998873597.2446443,
+          "ns_per_unit": 99.88735972446443,
+          "units_per_sec": 10011276.729692955
+        },
+        {
+          "scale": 100000000,
+          "label": "P",
+          "p50_ns": 2980389862.9857187,
+          "ns_per_unit": 29.803898629857187,
+          "units_per_sec": 33552657.402955063
+        },
+        {
+          "scale": 1000000000,
+          "label": "P",
+          "p50_ns": 8892740542.838118,
+          "ns_per_unit": 8.892740542838117,
+          "units_per_sec": 112451273.6183856
+        },
+        {
+          "scale": 10000000000,
+          "label": "P",
+          "p50_ns": 26533721424.959667,
+          "ns_per_unit": 2.6533721424959666,
+          "units_per_sec": 376878909.66523933
+        },
+        {
+          "scale": 100000000000,
+          "label": "P",
+          "p50_ns": 79170011681.53613,
+          "ns_per_unit": 0.7917001168153613,
+          "units_per_sec": 1263104525.0094588
+        }
+      ]
+    }
+  ]
+}

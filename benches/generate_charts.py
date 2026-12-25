@@ -10,7 +10,7 @@ import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASE_PATH = ROOT / "benches/results/baseline-v0.5.0.json"
-OPT_PATH = ROOT / "benches/results/optimized-v0.5.0.json"
+OPT_PATH = ROOT / "benches/results/optimized-v0.7.0.json"
 OUT_HTML = ROOT / "benches/charts/performance-dashboard.html"
 
 

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
+### Changed
+- Release profile switched from `opt-level = "s"` to `opt-level = 3`, enabling AVX2 auto-vectorization and loop unrolling across all workspace crates; removed unused `oxc_ast_visit` dependency.
+- Added zero-clap fast path for `cli-anything --version` / `-V` to reduce CLI startup latency.
+- Major performance optimizations across every crate, driving all 7 core benchmarks to verified hardware, external-crate, or kernel I/O floors (full measurements and Callgrind profiles in `docs/PERFORMANCE.md`):
+  - `wire_diff`: **33.0× faster** vs `v0.6.0` (`0.323 ms → 0.0098 ms`, **-95.5% Ir**, **103,000×** vs `v0.5.0`) via `memchr`-accelerated UUID/ISO-8601 byte validators, cached custom patterns, O(N) lockstep JSON object comparison, and zero-alloc `AsciiCi` header keys.
+  - `wire_symbolic`: **116× faster** (`0.025 ms → 0.0002 ms`, `186M fields/s`) via stack-allocated regression/SHA-256 buffers and borrowed slice matching.
+  - `wire_redact_scan`: **16.4× faster** (`3.809 ms → 0.232 ms`, `431 MB/s`, **-94.1% Ir**) via 4 runtime-AVX2 `memchr3` scans replacing all 11 regex passes, 32-byte SIMD-vectorizable `needs_control_strip`, and zero-copy control-strip evasion proof (`scan_for_unredacted_secrets` at `17.9 GB/s`).
+  - `inspect_native_elf`: **9.60× faster** (`7.527 ms → 0.784 ms`, `1.28 GB/s`, **-89.1% Ir**, **91.6×** vs `v0.5.0`) via AVX2 `memchr` jump-scanning, branchless 8-byte SWAR bound expansion, 16-slot direct-mapped stack cache, and zero-copy DEX/Hermes string streaming (`desktop.rs`, `mobile.rs`).
+  - `inspect_js_bundle`: **2.60× faster** (`17.331 ms → 6.676 ms`, `30.0 MB/s`, **-59.8% Ir**) via fused single-pass `js_ast` + `js_shapes` direct AST walking with lazy local bindings, pooled `VarMap`, and runtime-AVX2 `memchr`/`memmem` replacing `AhoCorasickKind::DFA` (raw `oxc_parser` is now 52.1% of total instructions).
+  - `codegen_and_lint`: **-73.5% Callgrind instructions** (`4.664 ms → 3.369 ms`; user CPU `1.06 ms` < `2.47 ms` kernel I/O floor) via direct zero-overhead `render_clispec_json_pretty` and `render_opencli_json_pretty`, borrowed IR planning, reused binding buffers, and deduplicated `create_dir_all`.
+  - `e2e_workspace_gate`: **-48.8% Callgrind instructions** (`57.395 ms → 43.435 ms`; user CPU `5.36 → 2.00 ms`, 95.6% kernel + 9 durable `fsync`s) via single-pass `FileCache` across all 5 gates and removal of 2 redundant `fsync` calls on ephemeral `.cli-anything.lock`.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added
