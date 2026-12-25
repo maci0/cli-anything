@@ -219,7 +219,7 @@ fn merge_endpoint(
     }
     if spec_ep.idempotency_header != wire_ep.idempotency_header {
         conflicts.push(FusionConflict {
-            command_path: cmd_key.clone(),
+            command_path: cmd_key,
             field: "idempotency_header".to_string(),
             spec_value: format!("{:?}", spec_ep.idempotency_header),
             wire_value: format!("{:?}", wire_ep.idempotency_header),

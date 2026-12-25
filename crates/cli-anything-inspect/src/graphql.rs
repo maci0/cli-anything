@@ -43,21 +43,20 @@ pub fn synthesize_from_graphql_sdl(
 ) -> Result<SynthesisBundle, ToolError> {
     let parsed = parse_sdl(sdl);
 
-    let endpoint_path = url::Url::parse(base_url)
-        .ok()
-        .map(|u| {
+    let endpoint_path = url::Url::parse(base_url).ok().map_or_else(
+        || "/graphql".to_string(),
+        |u| {
             let p = u.path();
             if p.is_empty() || p == "/" {
                 "/graphql".to_string()
             } else {
                 p.to_string()
             }
-        })
-        .unwrap_or_else(|| "/graphql".to_string());
+        },
+    );
 
     let origin_url = url::Url::parse(base_url)
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_else(|_| base_url.to_string());
+        .map_or_else(|_| base_url.to_string(), |u| u.origin().ascii_serialization());
 
     let mut ledger = EvidenceLedger::new();
     let mut endpoints = Vec::new();

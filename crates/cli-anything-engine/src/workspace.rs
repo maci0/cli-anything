@@ -856,17 +856,12 @@ pub(crate) fn redact_doc_example_secrets(input: &str) -> String {
             while p < len && (bytes[p].is_ascii_uppercase() || bytes[p] == b' ') {
                 p += 1;
             }
-            if let Some(rel) = input.get(i..).and_then(|s| s.find("PRIVATE KEY-----")) {
-                let end = i + rel + "PRIVATE KEY-----".len();
-                let middle = &bytes[i + 11..i + rel];
-                if middle
-                    .iter()
-                    .all(|b| b.is_ascii_uppercase() || *b == b' ')
-                {
-                    out.push_str("<REDACTED:PRIVATE_KEY_PEM_EXAMPLE>");
-                    i = end;
-                    continue;
-                }
+            if input.get(i + 11..p).is_some_and(|s| s.ends_with("PRIVATE KEY"))
+                && bytes.get(p..p + 5) == Some(b"-----")
+            {
+                out.push_str("<REDACTED:PRIVATE_KEY_PEM_EXAMPLE>");
+                i = p + 5;
+                continue;
             }
         }
 
@@ -932,9 +927,15 @@ fn sanitize_spec_bundle_secrets(bundle: &mut SynthesisBundle) {
     redact_doc_example_secrets_in_place(&mut bundle.target.description);
     for ep in &mut bundle.target.endpoints {
         redact_doc_example_secrets_in_place(&mut ep.description);
+        for (_, hv) in &mut ep.static_headers {
+            redact_doc_example_secrets_in_place(hv);
+        }
         for p in &mut ep.params {
             if let Some(desc) = &mut p.description {
                 redact_doc_example_secrets_in_place(desc);
+            }
+            if let Some(default_val) = &mut p.default {
+                redact_json_strings(default_val);
             }
         }
     }

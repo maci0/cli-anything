@@ -52,11 +52,10 @@ pub(crate) fn with_parsed_js_program<R>(
     let fallback_type = base_type.with_module(false);
     let fallback_parsed = Parser::new(&fallback_allocator, source, fallback_type).parse();
     if fallback_parsed.panicked {
-        let first_err = parsed
-            .errors
-            .first()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "unrecoverable syntax error".to_string());
+        let first_err = parsed.errors.first().map_or_else(
+            || "unrecoverable syntax error".to_string(),
+            ToString::to_string,
+        );
         return Err(ToolError::new(
             ErrorKind::Usage,
             format!("failed to parse JS/TS source '{filename}': {first_err}"),
@@ -1005,8 +1004,7 @@ fn render_template_literal(tpl: &TemplateLiteral<'_>, consts: &HashMap<&str, Str
             .value
             .cooked
             .as_ref()
-            .map(|c| c.as_str())
-            .unwrap_or_else(|| quasi.value.raw.as_str());
+            .map_or_else(|| quasi.value.raw.as_str(), |c| c.as_str());
         out.push_str(segment);
         if let Some(expr) = tpl.expressions.get(idx) {
             if let Expression::Identifier(id) = expr
@@ -1032,8 +1030,7 @@ pub(crate) fn extract_placeholder_name(expr: &Expression<'_>) -> String {
             .arguments
             .first()
             .and_then(Argument::as_expression)
-            .map(extract_placeholder_name)
-            .unwrap_or_else(|| "param".to_string()),
+            .map_or_else(|| "param".to_string(), extract_placeholder_name),
         Expression::ParenthesizedExpression(p) => extract_placeholder_name(&p.expression),
         Expression::TSAsExpression(t) => extract_placeholder_name(&t.expression),
         Expression::TSNonNullExpression(t) => extract_placeholder_name(&t.expression),

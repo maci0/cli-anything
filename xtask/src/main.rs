@@ -298,6 +298,16 @@ struct ParsedManifest {
 fn parse_manifest(content: &str, path: &Path) -> Result<ParsedManifest, String> {
     let mut out = ParsedManifest::default();
     let mut section = String::new();
+    let mut pending_sub_dep: Option<(String, Option<String>)> = None;
+
+    let flush_sub_dep = |out: &mut ParsedManifest, pending: &mut Option<(String, Option<String>)>| {
+        if let Some((alias, pkg_override)) = pending.take() {
+            let resolved = pkg_override.unwrap_or(alias);
+            if !resolved.is_empty() && !out.dependencies.contains(&resolved) {
+                out.dependencies.push(resolved);
+            }
+        }
+    };
 
     for raw_line in content.lines() {
         let line = strip_toml_comment(raw_line).trim();
@@ -305,7 +315,17 @@ fn parse_manifest(content: &str, path: &Path) -> Result<ParsedManifest, String> 
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
+            flush_sub_dep(&mut out, &mut pending_sub_dep);
             section = line[1..line.len() - 1].trim().to_string();
+            if let Some(sub) = section
+                .strip_prefix("dependencies.")
+                .or_else(|| section.strip_prefix("build-dependencies."))
+            {
+                let dep_key = unquote_toml_string(sub.trim());
+                if !dep_key.is_empty() {
+                    pending_sub_dep = Some((dep_key, None));
+                }
+            }
             continue;
         }
 
@@ -327,25 +347,18 @@ fn parse_manifest(content: &str, path: &Path) -> Result<ParsedManifest, String> 
                     out.dependencies.push(actual_pkg);
                 }
             }
-        } else if let Some(sub) = section
-            .strip_prefix("dependencies.")
-            .or_else(|| section.strip_prefix("build-dependencies."))
+        } else if let Some((_, pkg_override)) = pending_sub_dep.as_mut()
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "package"
         {
-            let dep_key = unquote_toml_string(sub.trim());
-            if let Some((key, val)) = line.split_once('=')
-                && key.trim() == "package"
-            {
-                let actual = unquote_toml_string(val.trim());
-                if !actual.is_empty() {
-                    out.dependencies.push(actual);
-                    continue;
-                }
-            }
-            if !dep_key.is_empty() && !out.dependencies.contains(&dep_key) {
-                out.dependencies.push(dep_key);
+            let actual = unquote_toml_string(val.trim());
+            if !actual.is_empty() {
+                *pkg_override = Some(actual);
             }
         }
     }
+
+    flush_sub_dep(&mut out, &mut pending_sub_dep);
 
     if out.name.is_empty() {
         return Err(format!(
@@ -1114,25 +1127,28 @@ fn parse_json_string(bytes: &[u8], idx: &mut usize) -> Result<String, String> {
         return Err("expected '\"' at start of JSON string".to_string());
     }
     *idx += 1;
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     while let Some(&b) = bytes.get(*idx) {
         *idx += 1;
         match b {
-            b'"' => return Ok(out),
+            b'"' => {
+                return String::from_utf8(out)
+                    .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"));
+            }
             b'\\' => {
                 let Some(&esc) = bytes.get(*idx) else {
                     return Err("unterminated escape sequence in JSON string".to_string());
                 };
                 *idx += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
                     b'u' => {
                         if *idx + 4 > bytes.len() {
                             return Err("truncated \\u escape in JSON string".to_string());
@@ -1142,14 +1158,15 @@ fn parse_json_string(bytes: &[u8], idx: &mut usize) -> Result<String, String> {
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|e| format!("invalid hex in \\u escape: {e}"))?;
                         if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         }
                         *idx += 4;
                     }
-                    other => out.push(other as char),
+                    other => out.push(other),
                 }
             }
-            other => out.push(other as char),
+            other => out.push(other),
         }
     }
     Err("unterminated JSON string".to_string())
@@ -1329,6 +1346,118 @@ fn collect_rs_files_excluding_tests(
     Ok(())
 }
 
+#[derive(Default)]
+struct BraceScanState {
+    block_comment_depth: usize,
+    raw_string_hashes: Option<usize>,
+}
+
+/// Counts `{` and `}` in Rust code on `line`, ignoring string literals, char literals,
+/// and `//` or `/* ... */` comments.
+fn count_code_braces(line: &str, state: &mut BraceScanState) -> (isize, isize) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut opens = 0isize;
+    let mut closes = 0isize;
+    let mut in_string = false;
+
+    while i < len {
+        if let Some(hashes) = state.raw_string_hashes {
+            if bytes[i] == b'"' {
+                let mut h = 0usize;
+                while h < hashes && i + 1 + h < len && bytes[i + 1 + h] == b'#' {
+                    h += 1;
+                }
+                if h == hashes {
+                    state.raw_string_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if state.block_comment_depth > 0 {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                state.block_comment_depth += 1;
+                i += 2;
+            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                state.block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if in_string {
+            if bytes[i] == b'\\' {
+                i += 2;
+            } else if bytes[i] == b'"' {
+                in_string = false;
+                i += 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Line comment
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        // Block comment start
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            state.block_comment_depth += 1;
+            i += 2;
+            continue;
+        }
+        // Raw string start: r"...", r#"..."#, br"...", br#"..."#
+        if (bytes[i] == b'r' || (bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'r'))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let r_pos = if bytes[i] == b'b' { i + 1 } else { i };
+            let mut j = r_pos + 1;
+            while j < len && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                state.raw_string_hashes = Some(j - (r_pos + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        // Normal string literal
+        if bytes[i] == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        // Char literal (e.g. '{', '}', '\'') without misreading lifetimes ('a)
+        if bytes[i] == b'\'' {
+            if i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+            if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                i += 4;
+                continue;
+            }
+        }
+
+        match bytes[i] {
+            b'{' => opens += 1,
+            b'}' => closes += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    (opens, closes)
+}
+
 /// Scans Rust source for `env::var("...")` / `env::var_os("...")` string-literal reads
 /// outside `#[cfg(test)]` blocks.
 fn extract_prod_env_var_literals(src: &str) -> Vec<(usize, String)> {
@@ -1336,17 +1465,19 @@ fn extract_prod_env_var_literals(src: &str) -> Vec<(usize, String)> {
     let mut pending_cfg_test = false;
     let mut in_test_block = false;
     let mut test_brace_depth = 0isize;
+    let mut brace_state = BraceScanState::default();
 
     for (idx, line) in src.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with("#[cfg(test)]") {
+        if !in_test_block && brace_state.block_comment_depth == 0 && brace_state.raw_string_hashes.is_none()
+            && trimmed.starts_with("#[cfg(test)]")
+        {
             pending_cfg_test = true;
             continue;
         }
 
         if pending_cfg_test {
-            let opens = line.bytes().filter(|&b| b == b'{').count() as isize;
-            let closes = line.bytes().filter(|&b| b == b'}').count() as isize;
+            let (opens, closes) = count_code_braces(line, &mut brace_state);
             if opens > 0 {
                 pending_cfg_test = false;
                 test_brace_depth = opens - closes;
@@ -1361,8 +1492,7 @@ fn extract_prod_env_var_literals(src: &str) -> Vec<(usize, String)> {
         }
 
         if in_test_block {
-            let opens = line.bytes().filter(|&b| b == b'{').count() as isize;
-            let closes = line.bytes().filter(|&b| b == b'}').count() as isize;
+            let (opens, closes) = count_code_braces(line, &mut brace_state);
             test_brace_depth += opens - closes;
             if test_brace_depth <= 0 {
                 in_test_block = false;
@@ -1370,6 +1500,9 @@ fn extract_prod_env_var_literals(src: &str) -> Vec<(usize, String)> {
             }
             continue;
         }
+
+        // Keep comment/raw-string state in sync on non-test lines too
+        let _ = count_code_braces(line, &mut brace_state);
 
         for pattern in ["env::var(", "env::var_os("] {
             let mut search_from = 0usize;
@@ -1685,11 +1818,17 @@ fn check_workflow_action_pins(content: &str, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for (idx, raw_line) in content.lines().enumerate() {
         let uncommented = strip_toml_comment(raw_line).trim();
-        let after_uses = uncommented
-            .strip_prefix("uses:")
-            .or_else(|| uncommented.strip_prefix("- uses:"));
+        let candidate = if let Some(rest) = uncommented.strip_prefix('-') {
+            if rest.starts_with(char::is_whitespace) {
+                rest.trim_start()
+            } else {
+                uncommented
+            }
+        } else {
+            uncommented
+        };
 
-        let Some(raw_target) = after_uses else {
+        let Some(raw_target) = candidate.strip_prefix("uses:") else {
             continue;
         };
         let target = unquote_toml_string(raw_target.trim());
@@ -2184,15 +2323,11 @@ fn run_ci(root: &Path) -> Result<(), String> {
 }
 
 fn cargo_bin() -> PathBuf {
-    env::var_os("CARGO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cargo"))
+    env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
 }
 
 fn target_dir_path(root: &Path) -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target"))
+    env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
 
 fn cli_binary_path(root: &Path) -> PathBuf {
@@ -2530,6 +2665,73 @@ serde.workspace = true
         assert_eq!(member_info.license, MemberLicense::Workspace);
         assert!(member_info.referenced_deps.contains("serde"));
         assert!(!member_info.referenced_deps.contains("unused_dep"));
+    }
+
+    #[test]
+    fn parse_json_string_preserves_multibyte_utf8() {
+        let input = "\"café 日本語 🚀 \\u00e9\"";
+        let mut idx = 0;
+        let decoded = parse_json_string(input.as_bytes(), &mut idx).unwrap();
+        assert_eq!(decoded, "café 日本語 🚀 é");
+        assert_eq!(idx, input.len());
+    }
+
+    #[test]
+    fn extract_prod_env_var_literals_ignores_braces_in_test_strings_and_comments() {
+        let src = r##"
+fn prod() {
+    let _ = std::env::var("HOME");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tricky() {
+        // stray closing brace in comment: }}}
+        let _s = "stray closing braces in string }}}";
+        let _r = r#"raw closing braces }}}"#;
+        /* block comment }}} */
+        let _ = std::env::var("TEST_ONLY_SECRET_VAR");
+    }
+}
+"##;
+        let vars = extract_prod_env_var_literals(src);
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].1, "HOME");
+    }
+
+    #[test]
+    fn parse_manifest_handles_dependency_alias_package_key_after_version() {
+        let toml = r#"
+[package]
+name = "cli-anything-codegen"
+
+[dependencies.wire_alias]
+version = "0.7.0"
+package = "cli-anything-wire"
+
+[dependencies.plain_dep]
+version = "1.0"
+"#;
+        let parsed = parse_manifest(toml, Path::new("Cargo.toml")).unwrap();
+        assert_eq!(parsed.name, "cli-anything-codegen");
+        assert!(parsed.dependencies.contains(&"cli-anything-wire".to_string()));
+        assert!(!parsed.dependencies.contains(&"wire_alias".to_string()));
+        assert!(parsed.dependencies.contains(&"plain_dep".to_string()));
+    }
+
+    #[test]
+    fn check_workflow_action_pins_catches_extra_whitespace_after_dash() {
+        let workflow = r#"
+steps:
+  -  uses: actions/checkout@v4
+  -	uses: actions/cache@v4
+  -  uses: actions/setup-node@0123456789abcdef0123456789abcdef01234567
+"#;
+        let violations = check_workflow_action_pins(workflow, ".github/workflows/ci.yml");
+        assert_eq!(violations.len(), 2);
+        assert!(violations[0].contains("actions/checkout@v4"));
+        assert!(violations[1].contains("actions/cache@v4"));
     }
 }
 

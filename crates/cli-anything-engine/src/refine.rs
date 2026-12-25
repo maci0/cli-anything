@@ -373,7 +373,7 @@ pub fn refine_workspace(
         } else {
             Vec::new()
         };
-        all_exchanges.extend(new_bundle.scrubbed_exchanges.clone());
+        all_exchanges.extend(new_bundle.scrubbed_exchanges);
 
         let mut cassette_jsonl = String::new();
         let mut total_redactions = 0usize;

@@ -15,6 +15,7 @@ const RESERVED_GLOBAL_FLAGS: &[&str] = &[
     "no-input",
     "read-only",
     "max-bytes",
+    "record-har",
     "help",
     "version",
 ];
@@ -49,9 +50,9 @@ fn auth_scheme_name(auth: &AuthFlow) -> &'static str {
     }
 }
 
-/// Enriches a [`CliSpecDocument`] with codegen-provided built-in flags (`--max-bytes`),
-/// embedded MCP stdio command (`mcp-serve`), and auth lifecycle commands (`auth login`,
-/// `auth logout`, `auth profiles`) while keeping 100/100 `clispec` v0.3 conformance.
+/// Enriches a [`CliSpecDocument`] with codegen-provided built-in flags (`--max-bytes`,
+/// `--record-har`), embedded MCP stdio command (`mcp-serve`), and auth lifecycle commands
+/// (`auth login`, `auth logout`, `auth profiles`) while keeping 100/100 `clispec` v0.3 conformance.
 pub fn enrich_clispec(target: &TargetSpec, base: &CliSpecDocument) -> CliSpecDocument {
     let mut spec = base.clone();
     enrich_clispec_in_place(target, &mut spec);
@@ -68,6 +69,17 @@ pub fn enrich_clispec_in_place(target: &TargetSpec, spec: &mut CliSpecDocument) 
             enum_values: Vec::new(),
             default: Some(serde_json::json!(65536)),
             description: "Maximum bytes for structured JSON output before spilling to a temp file"
+                .to_string(),
+        });
+    }
+    if !spec.global_args.iter().any(|g| g.name == "--record-har") {
+        spec.global_args.push(GlobalArg {
+            name: "--record-har".to_string(),
+            short: None,
+            arg_type: "string".to_string(),
+            enum_values: Vec::new(),
+            default: None,
+            description: "Record redacted HTTP request/response exchanges to a HAR 1.2 file"
                 .to_string(),
         });
     }
@@ -2261,11 +2273,155 @@ mod runtime {
                 | "x-csrf-token"
                 | "x-xsrf-token"
                 | "x-csrftoken"
+                | "x-amz-security-token"
+                | "x-goog-api-key"
+                | "x-functions-key"
+                | "x-vault-token"
         ) || low.contains("token")
             || low.contains("secret")
+            || low.contains("auth")
+            || low.contains("key")
+            || low.contains("cookie")
+            || low.contains("session")
+            || low.contains("password")
+            || low.contains("passwd")
+            || low.contains("credential")
             || super::REDACT_AUTH_HEADERS
                 .iter()
                 .any(|h| h.eq_ignore_ascii_case(name))
+    }
+
+    fn scrub_har_text(input: &str) -> String {
+        let is_b64url = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=');
+        let is_tok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'~');
+        let bytes = input.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0usize;
+        while i < len {
+            // 1. Bearer token (case-insensitive).
+            if i + 7 < len
+                && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ")
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            {
+                let mut p = i + 7;
+                while p < len && is_tok(bytes[p]) {
+                    p += 1;
+                }
+                if p - (i + 7) >= 8 {
+                    out.push_str("Bearer <REDACTED>");
+                    i = p;
+                    continue;
+                }
+            }
+            // 2. AWS Access Key ID (AKIA/ASIA + 16 uppercase alnum).
+            if i + 20 <= len
+                && (&bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA")
+                && bytes[i + 4..i + 20]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                out.push_str("<REDACTED:AWS_KEY>");
+                i += 20;
+                continue;
+            }
+            // 3. GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_/github_pat_).
+            let gh_prefix = if i + 11 < len && &bytes[i..i + 11] == b"github_pat_" {
+                Some(11usize)
+            } else if i + 4 < len
+                && matches!(
+                    &bytes[i..i + 4],
+                    b"ghp_" | b"gho_" | b"ghu_" | b"ghs_" | b"ghr_"
+                )
+            {
+                Some(4usize)
+            } else {
+                None
+            };
+            if let Some(plen) = gh_prefix {
+                let mut p = i + plen;
+                while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+                    p += 1;
+                }
+                if p - (i + plen) >= 16 {
+                    out.push_str("<REDACTED:GH_TOKEN>");
+                    i = p;
+                    continue;
+                }
+            }
+            // 4. Stripe keys (sk_live_/rk_live_/sk_test_/rk_test_).
+            if i + 20 <= len
+                && matches!(
+                    &bytes[i..i + 8],
+                    b"sk_live_" | b"rk_live_" | b"sk_test_" | b"rk_test_"
+                )
+            {
+                let mut p = i + 8;
+                while p < len && bytes[p].is_ascii_alphanumeric() {
+                    p += 1;
+                }
+                if p - (i + 8) >= 12 {
+                    out.push_str("<REDACTED:STRIPE_KEY>");
+                    i = p;
+                    continue;
+                }
+            }
+            // 5. JWT (eyJ<hdr>.<payload>.<sig>).
+            if i + 24 <= len && &bytes[i..i + 3] == b"eyJ" {
+                let mut p1 = i + 3;
+                while p1 < len && is_b64url(bytes[p1]) {
+                    p1 += 1;
+                }
+                if p1 - (i + 3) >= 8 && p1 < len && bytes[p1] == b'.' {
+                    let mut p2 = p1 + 1;
+                    while p2 < len && is_b64url(bytes[p2]) {
+                        p2 += 1;
+                    }
+                    if p2 - (p1 + 1) >= 8 && p2 < len && bytes[p2] == b'.' {
+                        let mut p3 = p2 + 1;
+                        while p3 < len && is_b64url(bytes[p3]) {
+                            p3 += 1;
+                        }
+                        if p3 - (p2 + 1) >= 4 {
+                            out.push_str("<REDACTED:JWT>");
+                            i = p3;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // 6. PEM private key blocks.
+            if i + 27 <= len && &bytes[i..i + 11] == b"-----BEGIN " {
+                let mut p = i + 11;
+                while p < len && (bytes[p].is_ascii_uppercase() || bytes[p] == b' ') {
+                    p += 1;
+                }
+                let marker = "PRIVATE KEY-----";
+                if let Some(tail) = input.get(i + 11..p)
+                    && tail.ends_with("PRIVATE KEY")
+                    && bytes.get(p..p + 5) == Some(b"-----")
+                {
+                    let mut end = p + 5;
+                    if let Some(rest) = input.get(end..)
+                        && let Some(end_pos) = rest.find("-----END ")
+                        && let Some(after_end) = rest.get(end_pos..)
+                        && let Some(close_pos) = after_end.find(marker)
+                    {
+                        end += end_pos + close_pos + marker.len();
+                    }
+                    out.push_str("<REDACTED:PEM>");
+                    i = end;
+                    continue;
+                }
+            }
+            if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
     }
 
     fn redact_har_json_value(v: &Value) -> Value {
@@ -2278,8 +2434,17 @@ mod runtime {
                         || low.contains("passwd")
                         || low.contains("secret")
                         || low.contains("token")
-                        || low == "api_key"
-                        || low == "apikey"
+                        || low.contains("api_key")
+                        || low.contains("apikey")
+                        || low.contains("private_key")
+                        || low.contains("access_key")
+                        || low.contains("credential")
+                        || low.contains("authorization")
+                        || low.contains("cookie")
+                        || low.contains("passphrase")
+                        || low.contains("session_id")
+                        || low.contains("sessionid")
+                        || matches!(low.as_str(), "jwt" | "bearer" | "pin" | "otp" | "totp")
                     {
                         out.insert(k.clone(), Value::String("<REDACTED>".to_string()));
                     } else {
@@ -2289,14 +2454,22 @@ mod runtime {
                 Value::Object(out)
             }
             Value::Array(arr) => Value::Array(arr.iter().map(redact_har_json_value).collect()),
+            Value::String(s) => Value::String(scrub_har_text(s)),
             other => other.clone(),
         }
     }
 
     fn record_har_exchange(req: &WireRequestSpec, resp: &HttpResponse, elapsed_ms: u128) {
+        static HAR_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Some(path) = RECORD_HAR_PATH.get() else {
             return;
         };
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_file() => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
         let full_url = format!(
             "{}{}",
             req.base_url.trim_end_matches('/'),
@@ -2307,9 +2480,9 @@ mod runtime {
             .iter()
             .map(|(k, v)| {
                 let safe_v = if is_sensitive_har_header(k) {
-                    "<REDACTED>"
+                    "<REDACTED>".to_string()
                 } else {
-                    v.as_str()
+                    scrub_har_text(v)
                 };
                 serde_json::json!({ "name": k, "value": safe_v })
             })
@@ -2319,9 +2492,9 @@ mod runtime {
             .iter()
             .map(|(k, v)| {
                 let safe_v = if is_sensitive_har_header(k) {
-                    "<REDACTED>"
+                    "<REDACTED>".to_string()
                 } else {
-                    v.as_str()
+                    scrub_har_text(v)
                 };
                 serde_json::json!({ "name": k, "value": safe_v })
             })
@@ -2340,10 +2513,11 @@ mod runtime {
                     .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                     .map(|(_, v)| v.as_str())
                     .unwrap_or("application/octet-stream");
-                let text = if mime.contains("multipart") || mime.contains("form-urlencoded") {
+                let mime_low = mime.to_ascii_lowercase();
+                let text = if mime_low.contains("multipart") || mime_low.contains("form-urlencoded") {
                     "<REDACTED:FORM_BODY>".to_string()
                 } else {
-                    String::from_utf8_lossy(&raw[..raw.len().min(65536)]).into_owned()
+                    scrub_har_text(&String::from_utf8_lossy(&raw[..raw.len().min(65536)]))
                 };
                 serde_json::json!({ "mimeType": mime, "text": text })
             })
@@ -2362,7 +2536,7 @@ mod runtime {
                 serde_json::to_string(&safe).unwrap_or_default()
             } else {
                 let cap = resp.body.len().min(262_144);
-                String::from_utf8_lossy(&resp.body[..cap]).into_owned()
+                scrub_har_text(&String::from_utf8_lossy(&resp.body[..cap]))
             }
         } else {
             format!("<binary {} bytes>", resp.body.len())
@@ -2425,18 +2599,38 @@ mod runtime {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
-            let tmp = path.with_extension("har.tmp");
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("record.har");
+            let pid = std::process::id();
+            let seq = HAR_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+            let tmp = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+                _ => std::path::PathBuf::from(tmp_name),
+            };
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            if let Ok(mut file) = opts.open(&tmp)
-                && std::io::Write::write_all(&mut file, &bytes).is_ok()
-            {
-                let _ = std::fs::rename(&tmp, path);
+            if let Ok(mut file) = opts.open(&tmp) {
+                #[cfg(unix)]
+                let perms_ok = {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .is_ok()
+                };
+                #[cfg(not(unix))]
+                let perms_ok = true;
+                let wrote = perms_ok && std::io::Write::write_all(&mut file, &bytes).is_ok();
+                drop(file);
+                if !wrote || std::fs::rename(&tmp, path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
     }
@@ -3821,7 +4015,7 @@ fn emit_trie_level<'a>(
 
     for (&seg, node) in nodes {
         unique_pascal_ident_push(seg, reserved_variants, &mut used_variants);
-        let variant = used_variants.last().map(String::as_str).unwrap_or("Cmd");
+        let variant = used_variants.last().map_or("Cmd", String::as_str);
 
         if node.children.is_empty() {
             if let Some(ep) = node.leaf {
@@ -3957,7 +4151,7 @@ fn is_command_reserved_flag(ep: &EndpointSpec, flag_no_dashes: &str) -> bool {
     }
     if flag_no_dashes == "fields"
         && ep.output_kind == OutputKind::Data
-        && ep.cardinality == Some(Cardinality::Unbounded)
+        && (ep.cardinality == Some(Cardinality::Unbounded) || ep.output_fields.len() > 10)
     {
         return true;
     }
@@ -3986,21 +4180,46 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
 
     for p in ep.params.iter().filter(|p| p.param_type != "const") {
         if is_secret_param(p) {
-            let long = p.cli_flag.trim_start_matches('-');
+            let trimmed = p.cli_flag.trim_start_matches('-');
+            let candidate: Cow<'a, str> = if trimmed.is_empty() {
+                Cow::Owned(p.name.replace('_', "-"))
+            } else {
+                Cow::Borrowed(trimmed)
+            };
+            let base_long: Cow<'a, str> = if is_command_reserved_flag(ep, candidate.as_ref()) {
+                Cow::Owned(format!("param-{candidate}"))
+            } else {
+                candidate
+            };
             let target = (p.name.as_str(), p.param_type == "secret_md5");
             if let Some(BindingKind::Secret { targets, required }) = bindings
                 .iter_mut()
-                .find(|b: &&mut FieldBinding<'a>| b.clap_long.as_deref() == Some(long))
+                .find(|b: &&mut FieldBinding<'a>| {
+                    matches!(b.kind, BindingKind::Secret { .. })
+                        && b.clap_long.as_deref() == Some(base_long.as_ref())
+                })
                 .map(|b| &mut b.kind)
             {
                 targets.push(target);
                 *required |= p.required;
                 continue;
             }
-            let field_ident = unique_arg_field(long, bindings);
+            let long_name: Cow<'a, str> = if is_flag_available(bindings, base_long.as_ref()) {
+                base_long
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let disambig = format!("{base_long}-{suffix}");
+                    if is_flag_available(bindings, &disambig) {
+                        break Cow::Owned(disambig);
+                    }
+                    suffix += 1;
+                }
+            };
+            let field_ident = unique_arg_field(long_name.as_ref(), bindings);
             bindings.push(FieldBinding {
                 field_ident,
-                clap_long: Some(Cow::Borrowed(long)),
+                clap_long: Some(long_name),
                 rust_type: RustArgType::BoolFlag,
                 help: Cow::Borrowed(p.description.as_deref().unwrap_or("")),
                 param_type: p.param_type.as_str(),
@@ -4077,7 +4296,8 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
         });
     }
 
-    // Wire pagination & --fields for unbounded data commands (matching compile_target_to_clispec).
+    // Wire pagination & --fields for unbounded data commands, and --fields for wide
+    // Single/Bounded data commands (matching compile_target_to_clispec).
     if ep.output_kind == OutputKind::Data && ep.cardinality == Some(Cardinality::Unbounded) {
         if is_flag_available(bindings, "limit") {
             let field_ident = unique_arg_field("limit", bindings);
@@ -4161,6 +4381,20 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
                 kind: BindingKind::Fields,
             });
         }
+    } else if ep.output_kind == OutputKind::Data
+        && ep.output_fields.len() > 10
+        && is_flag_available(bindings, "fields")
+    {
+        let field_ident = unique_arg_field("fields", bindings);
+        bindings.push(FieldBinding {
+            param_type: "",
+            default: None,
+            field_ident,
+            clap_long: Some(Cow::Borrowed("fields")),
+            rust_type: RustArgType::StringOpt,
+            help: Cow::Borrowed("Comma-separated output fields to project"),
+            kind: BindingKind::Fields,
+        });
     }
 
     if ep.effects != Effects::ReadOnly && is_flag_available(bindings, "dry-run") {
@@ -5441,8 +5675,6 @@ fn push_rust_str_body(out: &mut String, s: &str) {
         let esc = match b {
             b'"' => "\\\"",
             b'\\' => "\\\\",
-            0x08 => "\\b",
-            0x0c => "\\f",
             b'\n' => "\\n",
             b'\r' => "\\r",
             b'\t' => "\\t",
@@ -5453,9 +5685,7 @@ fn push_rust_str_body(out: &mut String, s: &str) {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 let esc_buf = [
                     b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
+                    b'x',
                     HEX[(b >> 4) as usize],
                     HEX[(b & 0x0f) as usize],
                 ];
@@ -5541,13 +5771,182 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn rust_str_lit_matches_serde_json_byte_for_byte() {
-        let mut all_ascii = String::new();
-        for b in 0u8..128 {
-            all_ascii.push(b as char);
-        }
-        all_ascii.push_str("héllo 🚀 \"quoted\" \\backslash\\ \n\r\t\x08\x0c");
-        assert_eq!(rust_str_lit(&all_ascii), serde_json::to_string(&all_ascii).unwrap());
+    fn rust_str_lit_emits_valid_rust_escapes() {
+        let ctrl_only: String = (0u8..=0x1f).map(|b| b as char).collect();
+        let ctrl_lit = rust_str_lit(&ctrl_only);
+        assert!(ctrl_lit.starts_with('"') && ctrl_lit.ends_with('"'));
+        assert!(ctrl_lit.contains("\\x00"), "NUL must use \\x00: {ctrl_lit}");
+        assert!(ctrl_lit.contains("\\x08"), "BS must use \\x08: {ctrl_lit}");
+        assert!(ctrl_lit.contains("\\x0c"), "FF must use \\x0c: {ctrl_lit}");
+        assert!(ctrl_lit.contains("\\x1f"), "US must use \\x1f: {ctrl_lit}");
+        assert!(ctrl_lit.contains("\\n"));
+        assert!(ctrl_lit.contains("\\r"));
+        assert!(ctrl_lit.contains("\\t"));
+        assert!(!ctrl_lit.contains("\\b"), "must never emit JSON \\b escape: {ctrl_lit}");
+        assert!(!ctrl_lit.contains("\\f"), "must never emit JSON \\f escape: {ctrl_lit}");
+        assert!(!ctrl_lit.contains("\\u00"), "must never emit JSON \\u00xx escape: {ctrl_lit}");
+
+        let mixed = "héllo 🚀 \"quoted\" \\backslash\\";
+        let mixed_lit = rust_str_lit(mixed);
+        assert!(mixed_lit.contains("\\\""));
+        assert!(mixed_lit.contains("\\\\"));
+        assert!(mixed_lit.contains("héllo 🚀"));
+    }
+
+    #[test]
+    fn record_har_reserved_and_declared_in_enriched_clispec() {
+        assert!(RESERVED_GLOBAL_FLAGS.contains(&"record-har"));
+        let target = TargetSpec {
+            schema_version: 1,
+            cli_name: "demo-har".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Demo HAR CLI".to_string(),
+            kind: TargetKind::Spec,
+            policy: PolicyMode::CleanRoom,
+            base_url: "https://api.example.com".to_string(),
+            extra_origins: Vec::new(),
+            auth: AuthFlow::None,
+            auth_alternatives: Vec::new(),
+            endpoints: vec![EndpointSpec {
+                command_path: "items get".to_string(),
+                description: "Get item".to_string(),
+                method: "GET".to_string(),
+                path_template: "/items".to_string(),
+                effects: Effects::ReadOnly,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                destructive: false,
+                idempotency_header: None,
+                static_headers: Vec::new(),
+                params: vec![ParamSpec {
+                    name: "record_har".to_string(),
+                    cli_flag: "--record-har".to_string(),
+                    location: ParamLocation::Query,
+                    required: false,
+                    param_type: "string".to_string(),
+                    description: Some("Colliding param".to_string()),
+                    default: None,
+                }],
+                output_fields: Vec::new(),
+                media_type: None,
+                evidence_ids: Vec::new(),
+            }],
+            unknowns: Vec::new(),
+        };
+        let base = compile_target_to_clispec(&target);
+        let enriched = enrich_clispec(&target, &base);
+        assert!(
+            enriched.global_args.iter().any(|g| g.name == "--record-har"),
+            "enriched clispec must declare --record-har"
+        );
+        let report = cli_anything_ir::validate_clispec(&enriched);
+        assert!(report.valid && report.score == 100, "findings: {:?}", report.findings);
+
+        let plan = build_endpoint_plan(&target.endpoints[0], 0);
+        assert!(
+            plan.bindings
+                .iter()
+                .any(|b| b.clap_long.as_deref() == Some("param-record-har")),
+            "colliding --record-har param must be disambiguated: {:?}",
+            plan.bindings
+                .iter()
+                .map(|b| b.clap_long.as_deref())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn secret_param_disambiguates_reserved_and_duplicate_flags() {
+        let ep = EndpointSpec {
+            command_path: "auth check".to_string(),
+            description: "Check auth".to_string(),
+            method: "POST".to_string(),
+            path_template: "/auth".to_string(),
+            effects: Effects::Idempotent,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            destructive: false,
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params: vec![
+                ParamSpec {
+                    name: "secret_out".to_string(),
+                    cli_flag: "--output".to_string(),
+                    location: ParamLocation::Body,
+                    required: true,
+                    param_type: "secret".to_string(),
+                    description: Some("Secret colliding with global --output".to_string()),
+                    default: None,
+                },
+                ParamSpec {
+                    name: "normal_tok".to_string(),
+                    cli_flag: "--tok".to_string(),
+                    location: ParamLocation::Body,
+                    required: false,
+                    param_type: "string".to_string(),
+                    description: Some("Normal param".to_string()),
+                    default: None,
+                },
+                ParamSpec {
+                    name: "secret_tok".to_string(),
+                    cli_flag: "--tok".to_string(),
+                    location: ParamLocation::Body,
+                    required: false,
+                    param_type: "secret".to_string(),
+                    description: Some("Secret colliding with normal --tok".to_string()),
+                    default: None,
+                },
+            ],
+            output_fields: Vec::new(),
+            media_type: None,
+            evidence_ids: Vec::new(),
+        };
+        let plan = build_endpoint_plan(&ep, 0);
+        let longs: Vec<Option<&str>> = plan.bindings.iter().map(|b| b.clap_long.as_deref()).collect();
+        assert!(longs.contains(&Some("param-output")), "got {longs:?}");
+        assert!(longs.contains(&Some("tok")), "got {longs:?}");
+        assert!(longs.contains(&Some("tok-2")), "got {longs:?}");
+    }
+
+    #[test]
+    fn wide_single_command_wires_fields_projection_binding() {
+        let output_fields: Vec<OutputField> = (0..11)
+            .map(|i| OutputField {
+                name: format!("col_{i}"),
+                field_type: FieldType::String,
+                nullable: false,
+                enum_values: Vec::new(),
+                items: None,
+                fields: None,
+            })
+            .collect();
+        let ep = EndpointSpec {
+            command_path: "users get".to_string(),
+            description: "Get wide user".to_string(),
+            method: "GET".to_string(),
+            path_template: "/users/me".to_string(),
+            effects: Effects::ReadOnly,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            destructive: false,
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params: Vec::new(),
+            output_fields,
+            media_type: None,
+            evidence_ids: Vec::new(),
+        };
+        assert!(is_command_reserved_flag(&ep, "fields"));
+        let plan = build_endpoint_plan(&ep, 0);
+        assert!(
+            plan.bindings
+                .iter()
+                .any(|b| matches!(b.kind, BindingKind::Fields) && b.clap_long.as_deref() == Some("fields")),
+            "wide Single command must wire --fields binding"
+        );
     }
 
     #[test]

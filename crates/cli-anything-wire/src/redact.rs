@@ -90,8 +90,8 @@ impl Redactor {
                     || h.name.eq_ignore_ascii_case("proxy-authorization")
                 {
                     let (scheme, raw) = match h.value.split_once(' ') {
-                        Some((s, r)) => (Some(s), r),
-                        None => (None, h.value.as_str()),
+                        Some((s, r)) => (Some(s), r.trim_start()),
+                        None => (None, h.value.trim_start()),
                     };
                     if !raw.starts_with("<REDACTED:") {
                         let cat = if scheme.is_some_and(|s| s.trim().eq_ignore_ascii_case("bearer"))
@@ -111,7 +111,7 @@ impl Redactor {
                             placeholder: ph,
                         });
                     }
-                } else if !h.value.starts_with("<REDACTED:") {
+                } else if !h.value.trim_start().starts_with("<REDACTED:") {
                     let cat = if h.name.len() == 6 || h.name.len() == 10 {
                         "COOKIE"
                     } else {
@@ -138,37 +138,56 @@ impl Redactor {
     }
 
     fn scrub_url_query(&mut self, url_str: &mut String, records: &mut Vec<RedactionRecord>) {
-        if !url_str.as_bytes().contains(&b'?') {
+        if !url_str.as_bytes().contains(&b'?') && !url_str.as_bytes().contains(&b'@') {
             return;
         }
         let Ok(mut parsed) = url::Url::parse(url_str) else {
             return;
         };
+        let mut changed = false;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let userinfo_raw = match parsed.password() {
+                Some(pw) => format!("{}:{pw}", parsed.username()),
+                None => parsed.username().to_string(),
+            };
+            let ph = self.placeholder_for("URL_USERINFO", &userinfo_raw);
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            records.push(RedactionRecord {
+                location: "request.url.userinfo".to_string(),
+                category: "url_userinfo".to_string(),
+                placeholder: ph,
+            });
+            changed = true;
+        }
         let pairs: Vec<(String, String)> = parsed
             .query_pairs()
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
-        if pairs.is_empty() {
-            return;
-        }
-        let mut changed = false;
-        let mut new_pairs = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            if (is_sensitive_key_ci(&k) || looks_like_jwt(&v)) && !v.starts_with("<REDACTED:") {
-                let ph = self.placeholder_for("QUERY_SECRET", &v);
-                records.push(RedactionRecord {
-                    location: format!("request.query.{k}"),
-                    category: "query_secret".to_string(),
-                    placeholder: ph.clone(),
-                });
-                new_pairs.push((k, ph));
+        if !pairs.is_empty() {
+            let mut query_changed = false;
+            let mut new_pairs = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                if (is_sensitive_key_ci(&k) || looks_like_jwt(&v)) && !v.starts_with("<REDACTED:")
+                {
+                    let ph = self.placeholder_for("QUERY_SECRET", &v);
+                    records.push(RedactionRecord {
+                        location: format!("request.query.{k}"),
+                        category: "query_secret".to_string(),
+                        placeholder: ph.clone(),
+                    });
+                    new_pairs.push((k, ph));
+                    query_changed = true;
+                } else {
+                    new_pairs.push((k, v));
+                }
+            }
+            if query_changed {
+                parsed.query_pairs_mut().clear().extend_pairs(new_pairs);
                 changed = true;
-            } else {
-                new_pairs.push((k, v));
             }
         }
         if changed {
-            parsed.query_pairs_mut().clear().extend_pairs(new_pairs);
             *url_str = parsed.to_string();
         }
     }
@@ -234,17 +253,22 @@ impl Redactor {
                     path.push('.');
                     path.push_str(k);
                     if is_sensitive_key_ci(k) {
-                        if let serde_json::Value::String(s) = v
-                            && !s.is_empty()
-                            && !s.starts_with("<REDACTED:")
-                        {
-                            let ph = self.placeholder_for("SECRET", s);
-                            *s = ph.clone();
-                            records.push(RedactionRecord {
-                                location: path.clone(),
-                                category: "json_secret".to_string(),
-                                placeholder: ph,
-                            });
+                        match v {
+                            serde_json::Value::String(s) => {
+                                if !s.is_empty() && !s.starts_with("<REDACTED:") {
+                                    let ph = self.placeholder_for("SECRET", s);
+                                    *s = ph.clone();
+                                    records.push(RedactionRecord {
+                                        location: path.clone(),
+                                        category: "json_secret".to_string(),
+                                        placeholder: ph,
+                                    });
+                                }
+                            }
+                            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                                self.scrub_json_value(path, v, records);
+                            }
+                            _ => {}
                         }
                     } else {
                         self.scrub_json_value(path, v, records);
@@ -757,10 +781,13 @@ fn match_ansi_escape_at(bytes: &[u8], pos: usize) -> Option<usize> {
         None
     } else if next == b'[' {
         let mut j = pos + 2;
-        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+        while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
             j += 1;
         }
-        if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+        while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+            j += 1;
+        }
+        if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
             Some(j + 1)
         } else {
             None
@@ -858,12 +885,31 @@ struct RedactEdit {
 
 #[inline]
 fn match_url_userinfo_at_at(bytes: &[u8], at_pos: usize) -> Option<usize> {
-    // Pattern: ([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@?#]+)@
+    // Pattern: ([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@?#"' ,;<>()\[\]{}\\]+)@
     // Returns start of userinfo (immediately after `://`).
     let mut p = at_pos;
     while p > 0 {
         let b = bytes[p - 1];
-        if b == b'/' || b == b'@' || b == b'?' || b == b'#' || is_ascii_ws(b) {
+        if matches!(
+            b,
+            b'/' | b'@'
+                | b'?'
+                | b'#'
+                | b'"'
+                | b'\''
+                | b','
+                | b';'
+                | b'<'
+                | b'>'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'\\'
+        ) || is_ascii_ws(b)
+        {
             break;
         }
         p -= 1;
@@ -991,6 +1037,14 @@ fn match_kv_value_after_key(bytes: &[u8], key_start: usize, key_end: usize) -> O
         return None;
     }
     let mut p = key_end;
+    // Allow matching closing quote around JSON/dict keys, e.g. `"password": "hunter2"`.
+    if key_start > 0
+        && matches!(bytes[key_start - 1], b'"' | b'\'')
+        && p < bytes.len()
+        && bytes[p] == bytes[key_start - 1]
+    {
+        p += 1;
+    }
     while p < bytes.len() && is_ascii_ws(bytes[p]) {
         p += 1;
     }
@@ -1001,13 +1055,31 @@ fn match_kv_value_after_key(bytes: &[u8], key_start: usize, key_end: usize) -> O
     while p < bytes.len() && is_ascii_ws(bytes[p]) {
         p += 1;
     }
-    let val_start = p;
-    while p < bytes.len()
-        && !is_ascii_ws(bytes[p])
-        && !matches!(bytes[p], b'"' | b'\'' | b'&' | b',' | b';')
-    {
-        p += 1;
+    if p >= bytes.len() {
+        return None;
     }
+    let val_start = if bytes[p] == b'"' || bytes[p] == b'\'' {
+        let quote = bytes[p];
+        p += 1;
+        let start = p;
+        while p < bytes.len() && bytes[p] != quote && bytes[p] != b'\n' && bytes[p] != b'\r' {
+            if bytes[p] == b'\\' && p + 1 < bytes.len() {
+                p += 2;
+            } else {
+                p += 1;
+            }
+        }
+        start
+    } else {
+        let start = p;
+        while p < bytes.len()
+            && !is_ascii_ws(bytes[p])
+            && !matches!(bytes[p], b'"' | b'\'' | b'&' | b',' | b';')
+        {
+            p += 1;
+        }
+        start
+    };
     if p == val_start || bytes[val_start..p].starts_with(b"<REDACTED") {
         return None;
     }
@@ -1328,18 +1400,52 @@ fn apply_redact_edits(input: &str, mut edits: Vec<RedactEdit>) -> (String, bool)
         for edit in edits {
             let idx = accepted.partition_point(|a| a.end <= edit.start);
             let overlap = accepted.get(idx).filter(|a| a.start < edit.end);
-            if let Some(winner) = overlap {
-                // If a KV/Auth rule had non-whitespace value bytes before the higher-priority
-                // token it overlapped (e.g. `token=prefix_AKIA...`), the prefix remains
-                // unredacted and needs a second pass. Pure leading whitespace (e.g. `Bearer eyJ...`)
-                // leaves the value starting with `<REDACTED:...>` so no recheck is needed.
-                if (edit.priority == 5 || edit.priority == 6)
-                    && edit.start < winner.start
+            if let Some(&winner) = overlap {
+                let has_leading = edit.start < winner.start
                     && bytes[edit.start..winner.start]
                         .iter()
-                        .any(|&b| !is_ascii_ws(b))
-                {
+                        .any(|&b| !is_ascii_ws(b));
+                let has_trailing = edit.end > winner.end
+                    && bytes[winner.end..edit.end]
+                        .iter()
+                        .any(|&b| !is_ascii_ws(b));
+                if has_leading || has_trailing {
                     needs_recheck = true;
+                }
+                if (edit.priority == 5 || edit.priority == 6) && has_trailing {
+                    // Any unredacted suffix after the overlapping winner(s) inside a KV/Auth
+                    // value would be skipped on recheck once the value begins with `<REDACTED:`,
+                    // so strip uncovered trailing segments up to `edit.end`.
+                    let mut scan_pos = winner.end;
+                    let mut next_idx = idx + 1;
+                    while scan_pos < edit.end {
+                        let gap_end = match accepted.get(next_idx) {
+                            Some(next) if next.start < edit.end => next.start,
+                            _ => edit.end,
+                        };
+                        if gap_end > scan_pos
+                            && bytes[scan_pos..gap_end].iter().any(|&b| !is_ascii_ws(b))
+                        {
+                            accepted.insert(
+                                next_idx,
+                                RedactEdit {
+                                    start: scan_pos,
+                                    end: gap_end,
+                                    priority: edit.priority,
+                                    replacement: "",
+                                },
+                            );
+                            next_idx += 1;
+                        }
+                        if let Some(next) = accepted.get(next_idx)
+                            && next.start < edit.end
+                        {
+                            scan_pos = next.end;
+                            next_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             } else {
                 if edit.priority == 0 {
@@ -1619,8 +1725,7 @@ pub fn scrub_privacy_text(input: &str, home_dir: Option<&str>) -> String {
         };
         let next = match (after_home, redacted) {
             (Cow::Borrowed(_), None) => break,
-            (_, Some(s)) => s,
-            (Cow::Owned(s), None) => s,
+            (_, Some(s)) | (Cow::Owned(s), None) => s,
         };
         if next == current {
             break;
@@ -1803,5 +1908,121 @@ mod tests {
         assert!(scan_for_unredacted_secrets(&nl_jwt).iter().any(|h| h.contains("jwt")));
         let nl_pem = ["-----BEGIN ", "PRIVATE \n", "KEY-----"].concat();
         assert!(scan_for_unredacted_secrets(&nl_pem).iter().any(|h| h.contains("private_key_pem")));
+    }
+
+    #[test]
+    fn redact_regressions_userinfo_overlap_csi_quoted_kv() {
+        // 2. URL userinfo backward scan stops on RFC 3986 delimiters (does not corrupt JSON).
+        let json_line = r#"{"url":"https://example.com","email":"user@example.com"}"#;
+        let out = redact(json_line);
+        assert_eq!(
+            out,
+            r#"{"url":"https://example.com","email":"<REDACTED:EMAIL>"}"#
+        );
+
+        // 3. Overlapping edit leaks: trailing suffix and leading prefix on priority 5/6 edits.
+        let aws = ["AK", "IAIOSFODNN7EXAMPLE"].concat();
+        let kv_tail = format!("token={aws}_trailing_secret");
+        let kv_tail_redacted = redact(&kv_tail);
+        assert!(
+            !kv_tail_redacted.contains("trailing_secret"),
+            "leaked trailing suffix: {kv_tail_redacted}"
+        );
+        assert_eq!(redact(&kv_tail_redacted), kv_tail_redacted);
+
+        let kv_both = format!("token=prefix_{aws}_trailing_secret");
+        let kv_both_redacted = redact(&kv_both);
+        assert!(
+            !kv_both_redacted.contains("prefix_") && !kv_both_redacted.contains("trailing_secret"),
+            "leaked prefix or suffix: {kv_both_redacted}"
+        );
+        assert_eq!(redact(&kv_both_redacted), kv_both_redacted);
+
+        let auth_tail = format!("Bearer {aws}_tail_secret");
+        let auth_tail_redacted = redact(&auth_tail);
+        assert!(
+            !auth_tail_redacted.contains("tail_secret"),
+            "leaked bearer suffix: {auth_tail_redacted}"
+        );
+        assert_eq!(redact(&auth_tail_redacted), auth_tail_redacted);
+
+        // 4. Full ECMA-48 CSI sequences (private params `?`, intermediate bytes, non-alpha final `~`).
+        let csi = "hi\x1b[?25l\x1b[1~\x1b[2 qthere";
+        assert_eq!(strip_control_chars(csi), "hithere");
+        let split_aws = format!("AK\x1b[?25l{}", "IAIOSFODNN7EXAMPLE");
+        assert_eq!(redact(&split_aws), "<REDACTED:TOKEN>");
+
+        // 7. Quoted KV values and JSON-quoted keys.
+        assert_eq!(redact(r#"password="hunter2""#), r#"password="<REDACTED:SECRET>""#);
+        assert_eq!(redact("api_key='s3cr3t_val'"), "api_key='<REDACTED:SECRET>'");
+        let json_kv = r#"{"password": "hunter2", "ok": true}"#;
+        let json_kv_redacted = redact(json_kv);
+        assert_eq!(json_kv_redacted, r#"{"password": "<REDACTED:SECRET>", "ok": true}"#);
+        assert_eq!(redact(&json_kv_redacted), json_kv_redacted);
+    }
+
+    #[test]
+    fn redactor_scrubs_nested_json_url_userinfo_and_trimmed_headers() {
+        use cli_anything_ir::{ContentEncoding, TransportProtocol, WireRequest, WireResponse};
+        let mut ex = WireExchange {
+            id: "ex_reg".to_string(),
+            evidence_id: None,
+            captured_at: None,
+            request: WireRequest {
+                method: "POST".to_string(),
+                url: "https://alice:hunter2@api.example.com/v1/login".to_string(),
+                protocol: TransportProtocol::Http11,
+                headers: vec![
+                    OrderedHeader::new("Authorization", "Bearer   <REDACTED:BEARER:1>"),
+                    OrderedHeader::new("Cookie", "  <REDACTED:COOKIE:1>"),
+                ],
+                content_encoding: ContentEncoding::Identity,
+                body: WireBody::Json {
+                    value: serde_json::json!({
+                        "auth": {
+                            "access_token": "nested_tok_123",
+                            "items": [{"password": "nested_pw_456"}]
+                        }
+                    }),
+                    raw: None,
+                },
+            },
+            response: WireResponse {
+                status: 200,
+                protocol: TransportProtocol::Http11,
+                headers: vec![],
+                content_encoding: ContentEncoding::Identity,
+                body: WireBody::Empty,
+                stream_frames: vec![],
+            },
+            redactions: vec![],
+            volatile_pointers: vec![],
+        };
+
+        let mut redactor = Redactor::new();
+        redactor.scrub_exchange(&mut ex);
+
+        // 6. URL userinfo stripped & recorded even without `?`.
+        assert_eq!(ex.request.url, "https://api.example.com/v1/login");
+        assert!(
+            ex.redactions
+                .iter()
+                .any(|r| r.location == "request.url.userinfo" && r.category == "url_userinfo")
+        );
+
+        // 8. Pre-redacted headers with leading spaces are not double-redacted.
+        assert_eq!(ex.request.headers[0].value, "Bearer   <REDACTED:BEARER:1>");
+        assert_eq!(ex.request.headers[1].value, "  <REDACTED:COOKIE:1>");
+        assert!(!ex.redactions.iter().any(|r| r.location.starts_with("request.headers.")));
+
+        // 5. Nested Object/Array under sensitive key `auth` was recursed into.
+        if let WireBody::Json { value, .. } = &ex.request.body {
+            let tok = value["auth"]["access_token"].as_str().unwrap();
+            let pw = value["auth"]["items"][0]["password"].as_str().unwrap();
+            assert!(tok.starts_with("<REDACTED:SECRET:"), "got {tok}");
+            assert!(pw.starts_with("<REDACTED:SECRET:"), "got {pw}");
+        } else {
+            panic!("expected JSON body");
+        }
     }
 }

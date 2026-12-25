@@ -15,6 +15,9 @@ need_cmd() {
 
 need_cmd curl
 need_cmd uname
+need_cmd mktemp
+need_cmd awk
+need_cmd tr
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
@@ -24,6 +27,7 @@ case "$ARCH" in
 esac
 
 ASSET="${BIN_NAME}-${OS}-${ARCH}"
+TAG=""
 
 if [ "$VERSION" = "latest" ]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
@@ -32,37 +36,69 @@ else
         v*) TAG="$VERSION" ;;
         *)  TAG="v${VERSION}" ;;
     esac
+    case "$TAG" in
+        ""|.|*[!A-Za-z0-9._+-]*|*..*)
+            printf 'error: invalid version tag: %s\n' "$TAG" >&2
+            exit 1
+            ;;
+    esac
     BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 fi
 
+TMP_DIR=""
+STAGE=""
+cleanup() {
+    [ -n "$STAGE" ] && rm -f "$STAGE"
+    [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
 printf 'Installing %s (%s/%s)...\n' "$BIN_NAME" "$OS" "$ARCH"
 
-if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" 2>/dev/null \
-    && curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
-    EXPECTED="$(awk -v f="$ASSET" '$2 == f { print $1 }' "${TMP_DIR}/checksums.txt")"
-    if [ -n "$EXPECTED" ]; then
-        if command -v sha256sum >/dev/null 2>&1; then
-            ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
-        elif command -v shasum >/dev/null 2>&1; then
-            ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
-        else
-            ACTUAL="$EXPECTED"
-        fi
-        if [ "$ACTUAL" != "$EXPECTED" ]; then
-            printf 'error: SHA-256 checksum mismatch for %s\n' "$ASSET" >&2
+if curl -fsSL --proto '=https' --tlsv1.2 -o "${TMP_DIR}/${ASSET}" -- "${BASE_URL}/${ASSET}" 2>/dev/null \
+    && curl -fsSL --proto '=https' --tlsv1.2 -o "${TMP_DIR}/checksums.txt" -- "${BASE_URL}/checksums.txt" 2>/dev/null; then
+    EXPECTED="$(awk -v f="$ASSET" '{ sub(/^\*/, "", $2); if ($2 == f) { print $1; exit } }' "${TMP_DIR}/checksums.txt" | tr '[:upper:]' '[:lower:]')"
+    case "$EXPECTED" in
+        ""|*[!0-9a-f]*)
+            printf 'error: missing or invalid SHA-256 entry for %s in checksums.txt\n' "$ASSET" >&2
             exit 1
-        fi
+            ;;
+    esac
+    if [ "${#EXPECTED}" -ne 64 ]; then
+        printf 'error: invalid SHA-256 length for %s in checksums.txt\n' "$ASSET" >&2
+        exit 1
+    fi
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
+    elif command -v shasum >/dev/null 2>&1; then
+        ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }' | tr '[:upper:]' '[:lower:]')"
+    elif command -v openssl >/dev/null 2>&1; then
+        ACTUAL="$(openssl dgst -sha256 "${TMP_DIR}/${ASSET}" | awk '{ print $NF }' | tr '[:upper:]' '[:lower:]')"
+    else
+        printf 'error: no SHA-256 tool found (need sha256sum, shasum, or openssl); refusing unverified install\n' >&2
+        exit 1
+    fi
+
+    if [ "$ACTUAL" != "$EXPECTED" ]; then
+        printf 'error: SHA-256 checksum mismatch for %s\n' "$ASSET" >&2
+        exit 1
     fi
 
     mkdir -p "$INSTALL_DIR"
-    mv "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/${BIN_NAME}"
-    chmod 0755 "${INSTALL_DIR}/${BIN_NAME}"
+    STAGE="$(mktemp "${INSTALL_DIR}/.${BIN_NAME}.XXXXXX")"
+    cp "${TMP_DIR}/${ASSET}" "$STAGE"
+    chmod 0755 "$STAGE"
+    mv -f "$STAGE" "${INSTALL_DIR}/${BIN_NAME}"
+    STAGE=""
+
     printf 'Installed %s to %s/%s\n' "$BIN_NAME" "$INSTALL_DIR" "$BIN_NAME"
     "${INSTALL_DIR}/${BIN_NAME}" --version || true
-    case ":${PATH}:" in
+    case ":${PATH:-}:" in
         *":${INSTALL_DIR}:"*) ;;
         *) printf 'Add %s to your PATH:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR" ;;
     esac
@@ -71,7 +107,11 @@ fi
 
 if command -v cargo >/dev/null 2>&1; then
     printf 'No prebuilt binary for %s/%s; building from source via cargo...\n' "$OS" "$ARCH"
-    cargo install --git "https://github.com/${REPO}" --locked "$BIN_NAME"
+    if [ "$VERSION" = "latest" ]; then
+        cargo install --git "https://github.com/${REPO}" --locked "$BIN_NAME"
+    else
+        cargo install --git "https://github.com/${REPO}" --tag "$TAG" --locked "$BIN_NAME"
+    fi
     exit 0
 fi
 

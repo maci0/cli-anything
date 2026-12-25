@@ -785,20 +785,20 @@ pub fn inspect_macos_app_zip_bytes(
 
     let dir = parse_zip_directory(source_name, bytes)?;
     if let Some(parts) = collect_macos_bundle_parts_from_zip(bytes, &dir) {
-        return inspect_macos_bundle_parts(source_name, &parts, policy);
+        return Ok(inspect_macos_bundle_parts(source_name, &parts, policy));
     }
 
     // Fallback 1: direct JVM `.jar` / `.war` archive (fall through to generic zip if empty,
     // e.g. hybrid desktop zip bundles containing both `.class` files and native executables/plugins).
-    if is_jvm_zip_directory(&dir)
-        && let Ok(jvm) = inspect_jvm_zip_directory(source_name, bytes, &dir, policy)
-        && (!jvm.endpoints.is_empty() || !jvm.tauri_commands.is_empty())
-    {
-        return Ok(native_report_to_macos_app_report(
-            source_name,
-            &jvm,
-            dir.len(),
-        ));
+    if is_jvm_zip_directory(&dir) {
+        let jvm = inspect_jvm_zip_directory(source_name, bytes, &dir, policy);
+        if !jvm.endpoints.is_empty() || !jvm.tauri_commands.is_empty() {
+            return Ok(native_report_to_macos_app_report(
+                source_name,
+                &jvm,
+                dir.len(),
+            ));
+        }
     }
 
     // Fallback 2: generic `.zip` containing embedded `app.asar`, `.jar`/`.war`, or ELF/PE/Mach-O binaries.
@@ -817,15 +817,15 @@ pub fn synthesize_from_macos_app_zip_bytes(
 
     let dir = parse_zip_directory(source_name, bytes)?;
     if let Some(parts) = collect_macos_bundle_parts_from_zip(bytes, &dir) {
-        return synthesize_from_macos_bundle_parts(cli_name, source_name, &parts, policy);
+        return Ok(synthesize_from_macos_bundle_parts(cli_name, source_name, &parts, policy));
     }
 
     // Fallback 1: direct JVM `.jar` / `.war` archive (fall through to generic zip if empty).
-    if is_jvm_zip_directory(&dir)
-        && let Ok(jvm) = inspect_jvm_zip_directory(source_name, bytes, &dir, policy)
-        && (!jvm.endpoints.is_empty() || !jvm.tauri_commands.is_empty())
-    {
-        return synthesize_from_native_report(cli_name, source_name, &jvm, policy);
+    if is_jvm_zip_directory(&dir) {
+        let jvm = inspect_jvm_zip_directory(source_name, bytes, &dir, policy);
+        if !jvm.endpoints.is_empty() || !jvm.tauri_commands.is_empty() {
+            return synthesize_from_native_report(cli_name, source_name, &jvm, policy);
+        }
     }
 
     // Fallback 2: generic `.zip` containing embedded `app.asar`, `.jar`/`.war`, or ELF/PE/Mach-O binaries.
@@ -838,7 +838,7 @@ pub fn inspect_macos_app_dir(path: &Path, policy: PolicyMode) -> Result<MacosApp
     enforce_macos_app_zip_policy(policy)?;
     let source_name = path.to_string_lossy().into_owned();
     let parts = collect_macos_bundle_parts_from_dir(path)?;
-    inspect_macos_bundle_parts(&source_name, &parts, policy)
+    Ok(inspect_macos_bundle_parts(&source_name, &parts, policy))
 }
 
 /// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
@@ -851,7 +851,7 @@ pub fn synthesize_from_macos_app_dir(
     enforce_macos_app_zip_policy(policy)?;
     let source_name = path.to_string_lossy().into_owned();
     let parts = collect_macos_bundle_parts_from_dir(path)?;
-    synthesize_from_macos_bundle_parts(cli_name, &source_name, &parts, policy)
+    Ok(synthesize_from_macos_bundle_parts(cli_name, &source_name, &parts, policy))
 }
 
 /// Inspects a `.tar.gz` / `.tgz` release archive under `AuthorizedDeep` policy using a pure-Rust
@@ -867,7 +867,7 @@ pub fn inspect_tar_gz_bytes(
     enforce_macos_app_zip_policy(policy)?;
     let scanned = scan_tar_gz_archive(source_name, bytes, policy)?;
     match scanned {
-        TarScanResult::MacosBundle(parts) => inspect_macos_bundle_parts(source_name, &parts, policy),
+        TarScanResult::MacosBundle(parts) => Ok(inspect_macos_bundle_parts(source_name, &parts, policy)),
         TarScanResult::Generic {
             report,
             asar_report,
@@ -891,7 +891,7 @@ pub fn synthesize_from_tar_gz_bytes(
     let scanned = scan_tar_gz_archive(source_name, bytes, policy)?;
     match scanned {
         TarScanResult::MacosBundle(parts) => {
-            synthesize_from_macos_bundle_parts(cli_name, source_name, &parts, policy)
+            Ok(synthesize_from_macos_bundle_parts(cli_name, source_name, &parts, policy))
         }
         TarScanResult::Generic {
             report: _,
@@ -947,7 +947,7 @@ pub fn inspect_jvm_archive_bytes(
             format!("'{source_name}' is not a recognized JVM .jar/.war archive (missing META-INF/MANIFEST.MF and .class entries)"),
         ));
     }
-    inspect_jvm_zip_directory(source_name, bytes, &dir, policy)
+    Ok(inspect_jvm_zip_directory(source_name, bytes, &dir, policy))
 }
 
 /// Synthesizes a deterministic [`TargetSpec`] (`TargetKind::Desktop`) and [`EvidenceLedger`]
@@ -1165,7 +1165,7 @@ fn inspect_macos_bundle_parts(
     source_name: &str,
     parts: &MacosBundleParts<'_>,
     policy: PolicyMode,
-) -> Result<MacosAppReport, ToolError> {
+) -> MacosAppReport {
     let mut app_name: Option<String> = None;
     let mut bundle_id: Option<String> = None;
     let mut version: Option<String> = None;
@@ -1299,7 +1299,7 @@ fn inspect_macos_bundle_parts(
     }
 
     let _ = source_name;
-    Ok(MacosAppReport {
+    MacosAppReport {
         app_name,
         bundle_id,
         version,
@@ -1313,7 +1313,7 @@ fn inspect_macos_bundle_parts(
         api_routes: api_routes.into_iter().collect(),
         entries_count: parts.entries_count,
         auth_detected,
-    })
+    }
 }
 
 fn synthesize_from_macos_bundle_parts(
@@ -1321,8 +1321,8 @@ fn synthesize_from_macos_bundle_parts(
     source_name: &str,
     parts: &MacosBundleParts<'_>,
     policy: PolicyMode,
-) -> Result<SynthesisBundle, ToolError> {
-    let report = inspect_macos_bundle_parts(source_name, parts, policy)?;
+) -> SynthesisBundle {
+    let report = inspect_macos_bundle_parts(source_name, parts, policy);
 
     let mut ledger = EvidenceLedger::new();
     let mut endpoints = Vec::new();
@@ -1339,8 +1339,7 @@ fn synthesize_from_macos_bundle_parts(
     let version = report
         .version
         .as_deref()
-        .map(normalize_semver_version)
-        .unwrap_or_else(|| "0.1.0".to_string());
+        .map_or_else(|| "0.1.0".to_string(), normalize_semver_version);
 
     // 1. Synthesize endpoints from any embedded `.sdef` AppleScript dictionaries.
     for (name, payload) in &parts.sdef_entries {
@@ -1561,7 +1560,7 @@ fn synthesize_from_macos_bundle_parts(
 
     let auth = rebind_auth_flow_env_var(&report.auth_detected, cli_name);
 
-    Ok(SynthesisBundle {
+    SynthesisBundle {
         target: TargetSpec {
             schema_version: 1,
             cli_name: cli_name.to_string(),
@@ -1580,7 +1579,7 @@ fn synthesize_from_macos_bundle_parts(
         },
         scrubbed_exchanges: Vec::new(),
         ledger,
-    })
+    }
 }
 
 fn native_report_to_macos_app_report(
@@ -2230,22 +2229,22 @@ fn scan_tar_reader<R: Read>(
                 {
                     let depth = norm.matches('/').count();
                     if best_info_plist.as_ref().is_none_or(|(d, _, _)| depth < *d) {
-                        best_info_plist = Some((depth, norm.clone(), payload));
+                        best_info_plist = Some((depth, norm, payload));
                     }
                 } else if lower.ends_with(".sdef") && lower.contains(".app/contents/resources/") {
-                    sdef_entries.push((norm.clone(), payload));
+                    sdef_entries.push((norm, payload));
                 } else if lower.ends_with(".app/contents/resources/app.asar")
                     && !is_nested_macos_subbundle(&lower)
                     && app_asar_entry.is_none()
                 {
-                    app_asar_entry = Some((norm.clone(), payload));
+                    app_asar_entry = Some((norm, payload));
                 } else if is_top_level_macos_executable_path(&norm, &lower) {
                     let depth = norm.matches('/').count();
-                    app_macho_entries.push((depth, norm.clone(), payload));
+                    app_macho_entries.push((depth, norm, payload));
                 } else if lower == "app.asar" || lower.ends_with("/app.asar") {
                     if let Ok(rep) = inspect_electron_asar_bytes(&norm, &payload, policy) {
                         scanned_any_generic = true;
-                        detected_executable = Some(norm.clone());
+                        detected_executable = Some(norm);
                         generic_asar = Some(rep);
                     }
                 } else if lower.ends_with(".jar") || lower.ends_with(".war") {
@@ -2254,7 +2253,7 @@ fn scan_tar_reader<R: Read>(
                         scanned_any_generic = true;
                         if detected_format.is_none() {
                             detected_format = Some(jvm.format);
-                            detected_executable = Some(norm.clone());
+                            detected_executable = Some(norm);
                         }
                         if auth_detected == AuthFlow::None && jvm.auth_detected != AuthFlow::None {
                             auth_detected = jvm.auth_detected;
@@ -2268,7 +2267,7 @@ fn scan_tar_reader<R: Read>(
                     if let Ok(native) = inspect_native_binary_bytes(&norm, &payload, policy) {
                         if detected_format.is_none() {
                             detected_format = Some(fmt.to_string());
-                            detected_executable = Some(norm.clone());
+                            detected_executable = Some(norm);
                         }
                         if auth_detected == AuthFlow::None
                             && native.auth_detected != AuthFlow::None
@@ -2291,7 +2290,7 @@ fn scan_tar_reader<R: Read>(
                     web_js_scanned += 1;
                     web_js_bytes = web_js_bytes.saturating_add(payload.len());
                     if first_web_js.is_none() {
-                        first_web_js = Some(norm.clone());
+                        first_web_js = Some(norm);
                     }
                     let text = String::from_utf8_lossy(&payload);
                     if lower.ends_with(".rs")
@@ -2758,7 +2757,7 @@ fn inspect_jvm_zip_directory(
     bytes: &[u8],
     dir: &[ZipEntryMeta],
     _policy: PolicyMode,
-) -> Result<NativeBinaryReport, ToolError> {
+) -> NativeBinaryReport {
     let mut origins = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
     let mut auth_hints = BTreeSet::new();
@@ -2896,14 +2895,14 @@ fn inspect_jvm_zip_directory(
         &origins_vec,
     );
 
-    Ok(NativeBinaryReport {
+    NativeBinaryReport {
         format: if is_war { "jvm-war" } else { "jvm-jar" }.to_string(),
         origins: origins_vec,
         endpoints: endpoints_vec,
         auth_detected,
         tauri_commands: Vec::new(),
         ipc_channels: Vec::new(),
-    })
+    }
 }
 
 fn enforce_macos_app_zip_policy(policy: PolicyMode) -> Result<(), ToolError> {
@@ -3331,12 +3330,13 @@ fn scan_pyinstaller_carchive(
     let search_start = bytes.len().saturating_sub(2 * 1024 * 1024);
     let tail = &bytes[search_start..];
     let mut rel_cookie = None;
-    for pos in memchr::memchr_iter(0x0c, tail) {
+    for pos in memchr::memrchr_iter(0x0c, tail) {
         if pos >= 3
             && pos + 5 <= tail.len()
             && &tail[pos - 3..pos + 5] == PYINSTALLER_MAGIC
         {
             rel_cookie = Some(pos - 3);
+            break;
         }
     }
     let Some(rel_cookie) = rel_cookie else {
@@ -3790,15 +3790,12 @@ fn infer_native_auth_flow(
     if auth_hints.contains("oauth2") || (oauth_auth.is_some() && oauth_tok.is_some()) {
         let base = origins
             .first()
-            .map(String::as_str)
-            .unwrap_or(base_url)
+            .map_or(base_url, String::as_str)
             .trim_end_matches('/');
         let authorize_url = oauth_auth
-            .map(|p| format!("{base}{p}"))
-            .unwrap_or_else(|| format!("{base}/oauth/authorize"));
+            .map_or_else(|| format!("{base}/oauth/authorize"), |p| format!("{base}{p}"));
         let token_url = oauth_tok
-            .map(|p| format!("{base}{p}"))
-            .unwrap_or_else(|| format!("{base}/oauth/token"));
+            .map_or_else(|| format!("{base}/oauth/token"), |p| format!("{base}{p}"));
         return AuthFlow::OAuth2Pkce {
             authorize_url,
             token_url,
@@ -7045,11 +7042,12 @@ fn tauri_ipc_url_regex() -> Option<&'static Regex> {
 fn has_tauri_marker(text: &str) -> bool {
     text.contains("__TAURI__")
         || text.contains("__TAURI_INTERNALS__")
-        || text.contains("tauri://localhost")
+        || text.contains("tauri://")
         || text.contains("ipc://localhost")
         || text.contains("ipc.localhost")
         || text.contains("tauri::ipc")
         || text.contains("tauri_plugin_")
+        || text.contains("tauri_runtime")
         || text.contains("__cmd__")
         || text.contains("@tauri-apps/")
 }
@@ -7161,6 +7159,8 @@ fn has_tauri_marker_bytes(bytes: &[u8]) -> bool {
     for pos in F_TAURI_LO.find_iter(bytes) {
         let rest = &bytes[pos..];
         if rest.starts_with(b"tauri://")
+            || rest.starts_with(b"tauri::ipc")
+            || rest.starts_with(b"tauri_plugin_")
             || rest.starts_with(b"tauri_runtime")
             || (pos >= 1 && bytes[pos - 1] == b'@' && rest.starts_with(b"tauri-apps/"))
         {
@@ -7179,8 +7179,10 @@ static TAURI_RUN_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
             b"ipc://localhost".as_slice(),
             b"ipc.localhost".as_slice(),
             b"tauri://".as_slice(),
-            b"@tauri-apps/".as_slice(),
+            b"tauri::ipc".as_slice(),
+            b"tauri_plugin_".as_slice(),
             b"tauri_runtime".as_slice(),
+            b"@tauri-apps/".as_slice(),
             b"invoke(".as_slice(),
             b"invoke (".as_slice(),
         ])
@@ -7513,7 +7515,7 @@ pub fn inspect_deb_bytes(
                 ipc_channels.extend(report.ipc_channels);
             }
             TarScanResult::MacosBundle(parts) => {
-                let rep = inspect_macos_bundle_parts(source_name, &parts, policy)?;
+                let rep = inspect_macos_bundle_parts(source_name, &parts, policy);
                 origins.extend(extract_clean_desktop_origins(&rep.api_routes));
                 for route in &rep.api_routes {
                     if route.starts_with('/') {
@@ -7995,8 +7997,7 @@ fn parse_rpm_file_table(bytes: &[u8], header_offset: usize) -> Vec<(String, u64,
         let dir = dir_indexes
             .get(idx)
             .and_then(|&di| dirnames.get(usize::try_from(di).unwrap_or(usize::MAX)))
-            .map(String::as_str)
-            .unwrap_or("");
+            .map_or("", String::as_str);
         let full_path = format!("{dir}{base}");
         let size = sizes_u64
             .get(idx)
@@ -8366,10 +8367,10 @@ fn extract_xar_payload_ranges(toc_xml: &str) -> Vec<(usize, usize)> {
         let block_start = toc_xml[..name_pos]
             .rfind("<file")
             .unwrap_or_else(|| name_pos.saturating_sub(1024));
-        let block_end = toc_xml[name_pos..]
-            .find("</file>")
-            .map(|e| name_pos + e + "</file>".len())
-            .unwrap_or_else(|| toc_xml.len().min(name_pos + 2048));
+        let block_end = toc_xml[name_pos..].find("</file>").map_or_else(
+            || toc_xml.len().min(name_pos + 2048),
+            |e| name_pos + e + "</file>".len(),
+        );
         let block = &toc_xml[block_start..block_end];
         if let Some(data_start) = block.find("<data>") {
             let data_block = &block[data_start..];
@@ -9039,8 +9040,7 @@ pub fn synthesize_from_dmg_bytes(
     let version = report
         .version
         .as_deref()
-        .map(normalize_semver_version)
-        .unwrap_or_else(|| "0.1.0".to_string());
+        .map_or_else(|| "0.1.0".to_string(), normalize_semver_version);
 
     for cmd in &report.tauri_commands {
         push_tauri_ipc_endpoint(
@@ -11255,5 +11255,25 @@ mod tests {
         assert_eq!(report.format, "macos-pkg");
         assert!(report.origins.iter().any(|o| o == "https://api.pkgdemo.dev"));
         assert!(report.endpoints.iter().any(|e| e == "/api/v1/tunnels"));
+    }
+
+    #[test]
+    fn tauri_markers_aligned_for_ipc_and_plugin_only_binaries() {
+        let ipc_only = b"\x00tauri::ipc::Channel\x00invoke(\"sync_vault\")\x00";
+        assert!(has_tauri_marker("tauri::ipc::Channel"));
+        assert!(has_tauri_marker_bytes(ipc_only));
+        let mut cmds = BTreeSet::new();
+        assert!(scan_tauri_bytes(ipc_only, &mut cmds));
+        assert!(cmds.contains("sync_vault"), "got: {cmds:?}");
+
+        let plugin_only = b"\x00tauri_plugin_fs\x00invoke(\"read_notes\")\x00";
+        assert!(has_tauri_marker("tauri_plugin_fs"));
+        assert!(has_tauri_marker_bytes(plugin_only));
+        let mut cmds2 = BTreeSet::new();
+        assert!(scan_tauri_bytes(plugin_only, &mut cmds2));
+        assert!(cmds2.contains("read_notes"), "got: {cmds2:?}");
+
+        assert!(has_tauri_marker("tauri_runtime_wry"));
+        assert!(has_tauri_marker_bytes(b"\x00tauri_runtime_wry\x00"));
     }
 }

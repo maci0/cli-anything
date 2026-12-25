@@ -2,7 +2,7 @@ use cli_anything_ir::{OrderedHeader, WireBody, WireExchange};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{LazyLock, Mutex};
 
@@ -24,7 +24,7 @@ impl CustomPattern {
     fn replace_all<'a>(&self, input: &'a str, replacement: &str) -> Cow<'a, str> {
         match self {
             Self::Literal(needle) => replace_literal_cow(input, needle, replacement),
-            Self::Regex(re) => re.replace_all(input, replacement),
+            Self::Regex(re) => re.replace_all(input, regex::NoExpand(replacement)),
         }
     }
 }
@@ -68,19 +68,19 @@ static CUSTOM_PATTERN_CACHE: LazyLock<Mutex<HashMap<String, Option<CustomPattern
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn get_or_compile_custom(pattern: &str) -> Option<CustomPattern> {
+    if let Ok(cache) = CUSTOM_PATTERN_CACHE.lock()
+        && let Some(entry) = cache.get(pattern)
+    {
+        return entry.clone();
+    }
+    let compiled = CustomPattern::compile(pattern);
     if let Ok(mut cache) = CUSTOM_PATTERN_CACHE.lock() {
-        if let Some(entry) = cache.get(pattern) {
-            return entry.clone();
-        }
-        let compiled = CustomPattern::compile(pattern);
         if cache.len() >= CUSTOM_REGEX_CACHE_LIMIT {
             cache.clear();
         }
         cache.insert(pattern.to_string(), compiled.clone());
-        compiled
-    } else {
-        CustomPattern::compile(pattern)
     }
+    compiled
 }
 
 struct CompiledNormalizer<'a> {
@@ -365,6 +365,7 @@ fn diff_headers(
     findings: &mut Vec<WireDiffFinding>,
 ) {
     let cfg = norm.cfg;
+    let findings_before = findings.len();
 
     // Zero-allocation fast path when expected and actual headers have identical length,
     // no volatile headers (or both skip the same indices), distinct names, and matching values.
@@ -379,7 +380,7 @@ fn diff_headers(
                 && (e.value == a.value
                     || normalize_text_cow(&e.value, norm) == normalize_text_cow(&a.value, norm))
         });
-        if all_match_in_order {
+        if all_match_in_order && expected.len() <= 32 {
             let has_dup = expected.len() > 1
                 && (1..expected.len()).any(|i| {
                     expected[..i]
@@ -420,19 +421,41 @@ fn diff_headers(
         }
     }
 
-    // Index actual headers by ASCII-case-insensitive name (first occurrence wins).
-    let mut act_by_lower: HashMap<AsciiCi<'_>, &OrderedHeader> = HashMap::with_capacity(act.len());
-    for &ah in &act {
-        act_by_lower.entry(AsciiCi(&ah.name)).or_insert(ah);
+    // Index actual headers by ASCII-case-insensitive name, preserving all occurrences for duplicates.
+    let mut act_by_lower: HashMap<AsciiCi<'_>, Vec<usize>> = HashMap::with_capacity(act.len());
+    for (i, &ah) in act.iter().enumerate() {
+        act_by_lower.entry(AsciiCi(&ah.name)).or_default().push(i);
     }
+    let mut act_used = vec![false; act.len()];
 
-    let mut exp_lower_set: HashSet<AsciiCi<'_>> = HashSet::with_capacity(exp.len());
     // Check missing / value / casing
     for &eh in &exp {
         let key = AsciiCi(&eh.name);
-        let matched = act_by_lower.get(&key).copied();
-        exp_lower_set.insert(key);
-        match matched {
+        let matched_idx = act_by_lower.get(&key).and_then(|indices| {
+            let mut first_unused = None;
+            let mut value_match = None;
+            for &i in indices {
+                if act_used[i] {
+                    continue;
+                }
+                if first_unused.is_none() {
+                    first_unused = Some(i);
+                }
+                let ah = act[i];
+                let val_eq = eh.value == ah.value
+                    || normalize_text_cow(&eh.value, norm) == normalize_text_cow(&ah.value, norm);
+                if val_eq {
+                    if !cfg.strict_header_casing || eh.name == ah.name {
+                        return Some(i);
+                    }
+                    if value_match.is_none() {
+                        value_match = Some(i);
+                    }
+                }
+            }
+            value_match.or(first_unused)
+        });
+        match matched_idx {
             None => findings.push(WireDiffFinding {
                 exchange_index: idx,
                 category: WireDiffCategory::MissingHeader,
@@ -440,7 +463,9 @@ fn diff_headers(
                 expected: eh.value.clone(),
                 actual: "<missing>".to_string(),
             }),
-            Some(ah) => {
+            Some(ai) => {
+                act_used[ai] = true;
+                let ah = act[ai];
                 if cfg.strict_header_casing && eh.name != ah.name {
                     findings.push(WireDiffFinding {
                         exchange_index: idx,
@@ -467,8 +492,8 @@ fn diff_headers(
         }
     }
 
-    for &ah in &act {
-        if !exp_lower_set.contains(&AsciiCi(&ah.name)) {
+    for (i, &ah) in act.iter().enumerate() {
+        if !act_used[i] {
             findings.push(WireDiffFinding {
                 exchange_index: idx,
                 category: WireDiffCategory::ExtraHeader,
@@ -479,7 +504,7 @@ fn diff_headers(
         }
     }
 
-    if cfg.strict_header_order && findings.is_empty() {
+    if cfg.strict_header_order && findings.len() == findings_before {
         let order_matches = exp.len() == act.len()
             && exp
                 .iter()
@@ -601,15 +626,16 @@ fn json_eq_normalized(
             if xm.len() != ym.len() {
                 return false;
             }
-            // serde_json::Map is a sorted BTreeMap by default: lockstep zip is O(N) with zero
-            // tree lookups; fall back to ym.get(k) if preserve_order ever yields different order.
-            for ((kx, xv), (ky, yv)) in xm.iter().zip(ym.iter()) {
+            // Fast path when both maps yield keys in the same iteration order (always true for
+            // serde_json's default BTreeMap, and common with preserve_order/IndexMap); fall back
+            // to ym.get(k) for remaining entries from `idx` onward if iteration order diverges.
+            for (idx, ((kx, xv), (ky, yv))) in xm.iter().zip(ym.iter()).enumerate() {
                 if kx == ky {
                     if !json_eq_normalized(xv, yv, norm) {
                         return false;
                     }
                 } else {
-                    return xm.iter().all(|(k, v)| {
+                    return xm.iter().skip(idx).all(|(k, v)| {
                         ym.get(k).is_some_and(|yv2| json_eq_normalized(v, yv2, norm))
                     });
                 }
@@ -903,5 +929,83 @@ mod tests {
             normalize_text_cow("a trace_id_42 and exact_marker end", &norm),
             "a <TRACE> and <LIT> end"
         );
+    }
+
+    #[test]
+    fn custom_regex_replacement_does_not_expand_dollar_groups() {
+        let cfg = NormalizerConfig {
+            custom_regexes: vec![("USD$1".to_string(), r"amt_(\d+)".to_string())],
+            ..Default::default()
+        };
+        let norm = CompiledNormalizer::new(&cfg);
+        assert_eq!(normalize_text_cow("total=amt_99", &norm), "total=<USD$1>");
+    }
+
+    #[test]
+    fn diff_headers_handles_duplicates_and_scoped_strict_order() {
+        let cfg = NormalizerConfig {
+            strict_header_order: true,
+            ..Default::default()
+        };
+        let norm = CompiledNormalizer::new(&cfg);
+
+        // Duplicate Set-Cookie headers matching in order should yield 0 findings.
+        let exp = vec![
+            OrderedHeader::new("Set-Cookie", "a=1"),
+            OrderedHeader::new("Set-Cookie", "b=2"),
+        ];
+        let act = vec![
+            OrderedHeader::new("Set-Cookie", "a=1"),
+            OrderedHeader::new("Set-Cookie", "b=2"),
+        ];
+        let mut findings = Vec::new();
+        diff_headers(0, "response.headers", &exp, &act, &norm, &mut findings);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+
+        // Extra duplicate header is reported as ExtraHeader.
+        let act_extra = vec![
+            OrderedHeader::new("Set-Cookie", "a=1"),
+            OrderedHeader::new("Set-Cookie", "b=2"),
+            OrderedHeader::new("Set-Cookie", "c=3"),
+        ];
+        findings.clear();
+        diff_headers(0, "response.headers", &exp, &act_extra, &norm, &mut findings);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].category, WireDiffCategory::ExtraHeader);
+
+        // Pre-existing findings from earlier sections must not suppress strict_header_order.
+        let mut prior = vec![WireDiffFinding {
+            exchange_index: 0,
+            category: WireDiffCategory::StatusMismatch,
+            location: "response.status".to_string(),
+            expected: "200".to_string(),
+            actual: "201".to_string(),
+        }];
+        let exp_ord = vec![
+            OrderedHeader::new("X-A", "1"),
+            OrderedHeader::new("X-B", "2"),
+        ];
+        let act_ord = vec![
+            OrderedHeader::new("X-B", "2"),
+            OrderedHeader::new("X-A", "1"),
+        ];
+        diff_headers(0, "response.headers", &exp_ord, &act_ord, &norm, &mut prior);
+        assert!(
+            prior
+                .iter()
+                .any(|f| f.category == WireDiffCategory::HeaderOrderMismatch),
+            "expected HeaderOrderMismatch despite prior finding: {prior:?}"
+        );
+    }
+
+    #[test]
+    fn json_eq_normalized_handles_divergent_key_order() {
+        let cfg = NormalizerConfig::default();
+        let norm = CompiledNormalizer::new(&cfg);
+        let a = serde_json::json!({"a": 1, "b": "2026-12-22T12:34:56Z", "c": 3});
+        let b = serde_json::json!({"a": 1, "c": 3, "b": "2026-12-23T01:02:03Z"});
+        let c = serde_json::json!({"a": 1, "c": 4, "b": "2026-12-23T01:02:03Z"});
+        assert!(json_eq_normalized(&a, &b, &norm));
+        assert!(!json_eq_normalized(&a, &c, &norm));
     }
 }

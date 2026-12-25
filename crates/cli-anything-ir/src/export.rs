@@ -358,7 +358,7 @@ pub fn render_usage_kdl(doc: &CliSpecDocument) -> String {
     for g in &doc.global_args {
         out.push_str("flag \"");
         if let Some(short) = g.short.as_deref() {
-            out.push_str(short);
+            push_escaped_kdl(&mut out, short);
             out.push(' ');
         }
         push_escaped_kdl(&mut out, &g.name);
@@ -992,17 +992,45 @@ pub fn render_opencli_json(doc: &CliSpecDocument) -> serde_json::Value {
 }
 
 fn push_escaped_kdl(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = s.as_bytes();
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\\' || b == b'"' {
+        let esc = match b {
+            b'\\' => "\\\\",
+            b'"' => "\\\"",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let esc_buf = [
+                    b'\\',
+                    b'u',
+                    b'{',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                    b'}',
+                ];
+                if let Ok(esc_str) = std::str::from_utf8(&esc_buf) {
+                    out.push_str(esc_str);
+                }
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
             out.push_str(&s[start..i]);
-            out.push('\\');
-            out.push(b as char);
-            start = i + 1;
         }
+        out.push_str(esc);
+        start = i + 1;
     }
-    out.push_str(&s[start..]);
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
 }
 
 #[cfg(test)]
@@ -1069,5 +1097,52 @@ mod tests {
         let expected_clispec = serde_json::to_string_pretty(&doc).unwrap();
         let actual_clispec = render_clispec_json_pretty(&doc);
         assert_eq!(actual_clispec, expected_clispec);
+    }
+
+    #[test]
+    fn render_usage_kdl_escapes_control_chars_and_short_flag() {
+        let mut doc = CliSpecDocument {
+            clispec: "0.3".to_string(),
+            name: "demo".to_string(),
+            version: "1.0.0".to_string(),
+            description: Some("line1\nline2\r\t\x00\x1f".to_string()),
+            output: OutputDefaults::default(),
+            global_args: vec![crate::clispec::GlobalArg {
+                name: "--opt".to_string(),
+                short: Some("-x\"\\\n".to_string()),
+                arg_type: "string".to_string(),
+                enum_values: vec![],
+                default: None,
+                description: "desc\nwith\tcontrols\x07".to_string(),
+            }],
+            commands: vec![],
+            errors: CliSpecDocument::standard_errors(),
+            outcomes: vec![],
+        };
+        doc.commands.push(CommandSpec {
+            name: "ping".to_string(),
+            description: "Ping\r\nnow".to_string(),
+            effects: Effects::ReadOnly,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            fields_arg: None,
+            stream_format: None,
+            media_type: None,
+            confirmation_bypass_arg: None,
+            idempotency_key_arg: None,
+            requires_tty: false,
+            args: vec![],
+            output_fields: vec![],
+            stdout_schema: Some(serde_json::json!({})),
+            errors: vec!["usage".to_string()],
+        });
+        let kdl = render_usage_kdl(&doc);
+        assert!(kdl.contains(r#"about "line1\nline2\r\t\u{00}\u{1f}""#), "{kdl}");
+        assert!(
+            kdl.contains(r#"flag "-x\"\\\n --opt" help="desc\nwith\tcontrols\u{07}" global=#true"#),
+            "{kdl}"
+        );
+        assert!(kdl.contains(r#"cmd "ping" help="Ping\r\nnow""#), "{kdl}");
     }
 }

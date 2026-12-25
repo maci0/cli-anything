@@ -155,12 +155,76 @@ fn write_artifact_ready(
     out_root: &Path,
     files_written: &mut Vec<String>,
 ) -> Result<(), ToolError> {
-    std::fs::write(path, content).map_err(|e| {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ARTIFACT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ToolError::new(
+                ErrorKind::Internal,
+                format!("refusing to overwrite symlink '{}'", path.display()),
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(ToolError::new(
+                ErrorKind::Internal,
+                format!(
+                    "refusing to overwrite non-regular file '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ToolError::new(
+                ErrorKind::Internal,
+                format!("failed to stat '{}': {e}", path.display()),
+            ));
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let pid = std::process::id();
+    let seq = ARTIFACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    let mut file = opts.open(&tmp_path).map_err(|e| {
         ToolError::new(
             ErrorKind::Internal,
-            format!("failed to write '{}': {e}", path.display()),
+            format!("failed to create temp file '{}': {e}", tmp_path.display()),
         )
     })?;
+
+    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to write '{}': {e}", path.display()),
+        ));
+    }
+    drop(file);
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to rename temp file into '{}': {e}", path.display()),
+        ));
+    }
+
     let rel = path
         .strip_prefix(out_root)
         .unwrap_or(path)
@@ -1407,5 +1471,23 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_artifact_ready_rejects_symlink_target() {
+        let dir = temp_out_dir("symlink_reject");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.txt");
+        std::fs::write(&target, "original").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut files = Vec::new();
+        let err = write_artifact_ready(&link, "overwritten", &dir, &mut files)
+            .expect_err("write_artifact_ready must reject symlink");
+        assert!(err.message.contains("symlink"), "unexpected error: {err:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

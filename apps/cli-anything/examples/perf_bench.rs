@@ -679,8 +679,7 @@ fn run_core_benchmarks(only: Option<&str>) -> Vec<BenchStats> {
                     PolicyMode::CleanRoom,
                     &fetcher,
                 )
-                .map(|b| b.target.endpoints.len())
-                .unwrap_or(0)
+                .map_or(0, |b| b.target.endpoints.len())
             },
         ));
     }
@@ -695,8 +694,7 @@ fn run_core_benchmarks(only: Option<&str>) -> Vec<BenchStats> {
             15,
             || {
                 inspect_native_binary_bytes("bench.elf", &elf, PolicyMode::AuthorizedDeep)
-                    .map(|r| r.endpoints.len())
-                    .unwrap_or(0)
+                    .map_or(0, |r| r.endpoints.len())
             },
         ));
     }
@@ -719,8 +717,7 @@ fn run_core_benchmarks(only: Option<&str>) -> Vec<BenchStats> {
                 let skill_ok = gen_out
                     .as_ref()
                     .and_then(|g| std::fs::read_to_string(&g.skill_path).ok())
-                    .map(|s| lint_skill(&s, Some(&spec), &SkillBudget::default()).passed)
-                    .unwrap_or(false);
+                    .is_some_and(|s| lint_skill(&s, Some(&spec), &SkillBudget::default()).passed);
                 (conf.score, skill_ok)
             },
         ));
@@ -753,9 +750,9 @@ fn run_core_benchmarks(only: Option<&str>) -> Vec<BenchStats> {
                 let g = generate_for_workspace(&ws).ok();
                 let gate = run_workspace_gate(&ws).ok();
                 (
-                    s.map(|x| x.endpoints).unwrap_or(0),
-                    g.map(|x| x.files_written.len()).unwrap_or(0),
-                    gate.map(|x| x.passed).unwrap_or(false),
+                    s.map_or(0, |x| x.endpoints),
+                    g.map_or(0, |x| x.files_written.len()),
+                    gate.is_some_and(|x| x.passed),
                 )
             },
         ));
@@ -825,8 +822,7 @@ fn run_scaling_sweeps() -> Vec<Value> {
                     PolicyMode::CleanRoom,
                     &fetcher,
                 )
-                .map(|b| b.target.endpoints.len())
-                .unwrap_or(0)
+                .map_or(0, |b| b.target.endpoints.len())
             });
             pts.push((n, st));
         }
@@ -847,8 +843,7 @@ fn run_scaling_sweeps() -> Vec<Value> {
             let samples = if n >= 10_000_000 { 5 } else { 11 };
             let st = measure("inspect_native_elf", "bytes", n, 1, samples, || {
                 inspect_native_binary_bytes("bench.elf", &elf, PolicyMode::AuthorizedDeep)
-                    .map(|r| r.endpoints.len())
-                    .unwrap_or(0)
+                    .map_or(0, |r| r.endpoints.len())
             });
             pts.push((n, st));
         }
@@ -877,8 +872,7 @@ fn run_scaling_sweeps() -> Vec<Value> {
                 let skill_ok = gen_out
                     .as_ref()
                     .and_then(|g| std::fs::read_to_string(&g.skill_path).ok())
-                    .map(|s| lint_skill(&s, Some(&spec), &SkillBudget::default()).passed)
-                    .unwrap_or(false);
+                    .is_some_and(|s| lint_skill(&s, Some(&spec), &SkillBudget::default()).passed);
                 (conf.score, skill_ok)
             });
             pts.push((n, st));

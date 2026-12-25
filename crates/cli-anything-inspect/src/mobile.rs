@@ -2893,6 +2893,7 @@ where
     if storage_off >= bytes.len() {
         return false;
     }
+    let storage_end = storage_off.saturating_add(string_storage_size).min(bytes.len());
 
     let count = string_count.min(MAX_HERMES_STRING_COUNT);
     let mut decoded_any = false;
@@ -2913,6 +2914,9 @@ where
         let mut len = ((val >> 24) & 0xff) as usize;
 
         if len == 0xff {
+            if off >= overflow_count {
+                continue;
+            }
             let Some(ov_off) = off
                 .checked_mul(8)
                 .and_then(|o| overflow_str_off.checked_add(o))
@@ -2947,6 +2951,9 @@ where
             let Some(end) = start.checked_add(byte_len) else {
                 return decoded_any;
             };
+            if end > storage_end {
+                continue;
+            }
             let Some(raw) = bytes.get(start..end) else {
                 continue;
             };
@@ -2963,6 +2970,9 @@ where
             let Some(end) = start.checked_add(len) else {
                 return decoded_any;
             };
+            if end > storage_end {
+                continue;
+            }
             let Some(raw) = bytes.get(start..end) else {
                 continue;
             };
@@ -3838,24 +3848,26 @@ fn extract_plist_dict_keys_for_key(xml: &str, key: &str) -> Vec<String> {
     let mut i = 0usize;
     let bytes = after_open.as_bytes();
 
-    while i < bytes.len() {
-        if after_open[i..].starts_with("<dict>") {
+    while let Some(rel) = memchr::memchr(b'<', &bytes[i..]) {
+        i += rel;
+        let rest_bytes = &bytes[i..];
+        if rest_bytes.starts_with(b"<dict>") {
             depth += 1;
-            i += "<dict>".len();
-        } else if after_open[i..].starts_with("</dict>") {
+            i += b"<dict>".len();
+        } else if rest_bytes.starts_with(b"</dict>") {
             if depth == 0 {
                 break;
             }
             depth -= 1;
-            i += "</dict>".len();
-        } else if depth == 0 && after_open[i..].starts_with("<key>") {
-            let kstart = i + "<key>".len();
+            i += b"</dict>".len();
+        } else if depth == 0 && rest_bytes.starts_with(b"<key>") {
+            let kstart = i + b"<key>".len();
             if let Some(kend_rel) = after_open[kstart..].find("</key>") {
                 let domain = after_open[kstart..kstart + kend_rel].trim();
                 if !domain.is_empty() {
                     keys.push(domain.to_string());
                 }
-                i = kstart + kend_rel + "</key>".len();
+                i = kstart + kend_rel + b"</key>".len();
             } else {
                 break;
             }
@@ -4290,7 +4302,7 @@ mod tests {
         }
     }
 
-    fn build_synthetic_dex(magic_ver: &[u8; 3], strings: &[&str]) -> Vec<u8> {
+    fn build_synthetic_dex(magic_ver: &[u8], strings: &[&str]) -> Vec<u8> {
         let mut dex = vec![0u8; 112];
         dex[0..4].copy_from_slice(b"dex\n");
         dex[4..7].copy_from_slice(magic_ver);
@@ -6107,5 +6119,69 @@ mod tests {
             &["audiobookshelf", "audiobookshelf-release.apk"],
         );
         assert_eq!(abs_base, "https://audiobookshelf.org");
+    }
+
+    #[test]
+    fn ns_exception_domains_handles_multibyte_utf8_without_panic() {
+        let plist = r#"
+        <plist version="1.0">
+        <dict>
+            <key>NSAppTransportSecurity</key>
+            <dict>
+                <key>NSExceptionDomains</key>
+                <dict>
+                    <!-- 日本語コメント 🚀 café -->
+                    <key>api.example.com</key>
+                    <dict>
+                        <key>NSIncludesSubdomains</key>
+                        <true/>
+                        <key>Note</key>
+                        <string>über-secret-🔥-value</string>
+                    </dict>
+                    <key>cdn.example.org</key>
+                    <dict/>
+                </dict>
+            </dict>
+        </dict>
+        </plist>
+        "#;
+        let domains = extract_plist_dict_keys_for_key(plist, "NSExceptionDomains");
+        assert_eq!(
+            domains,
+            vec!["api.example.com".to_string(), "cdn.example.org".to_string()]
+        );
+    }
+
+    #[test]
+    fn hermes_string_table_rejects_out_of_bounds_overflow_and_storage() {
+        // Build minimal Hermes HBC v96 header (128 bytes):
+        // magic(8) + version=96(4) + ... + func_count=0(40), string_kind=0(44),
+        // identifier=0(48), string_count=3(52), overflow_count=0(56), string_storage_size=8(60).
+        let mut hbc = vec![0u8; 128];
+        hbc[0..8].copy_from_slice(&HERMES_BYTECODE_MAGIC);
+        hbc[8..12].copy_from_slice(&96u32.to_le_bytes());
+        hbc[52..56].copy_from_slice(&3u32.to_le_bytes()); // string_count = 3
+        hbc[56..60].copy_from_slice(&0u32.to_le_bytes()); // overflow_count = 0
+        hbc[60..64].copy_from_slice(&8u32.to_le_bytes()); // string_storage_size = 8
+
+        // Small string table (3 entries * 4 bytes = 12 bytes at offset 128):
+        // Entry 0: len=0xff, off=0 (out-of-bounds overflow index because overflow_count == 0)
+        let e0: u32 = 0xffu32 << 24;
+        // Entry 1: valid ASCII string at off=0, len=8 ("/api/v1/")
+        let e1: u32 = 8u32 << 24;
+        // Entry 2: ASCII string at off=8, len=8 (past string_storage_size=8 into trailing bytes)
+        let e2: u32 = (8u32 << 24) | (8u32 << 1);
+        hbc.extend_from_slice(&e0.to_le_bytes());
+        hbc.extend_from_slice(&e1.to_le_bytes());
+        hbc.extend_from_slice(&e2.to_le_bytes());
+
+        // String storage (8 bytes) + trailing out-of-storage bytes (8 bytes)
+        hbc.extend_from_slice(b"/api/v1/");
+        hbc.extend_from_slice(b"/secret!");
+
+        let mut decoded = Vec::new();
+        let ok = for_each_hermes_string(&hbc, |s| decoded.push(s.into_owned()));
+        assert!(ok);
+        assert_eq!(decoded, vec!["/api/v1/".to_string()]);
     }
 }

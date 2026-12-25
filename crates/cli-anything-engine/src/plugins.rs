@@ -108,8 +108,7 @@ fn parse_plugin_table(
         .or_else(|| tbl.get("command"))
         .or_else(|| tbl.get("url"))
         .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
+        .map_or("", str::trim)
         .to_string();
 
     // Enforce explicit user consent by default (`consent = true`).

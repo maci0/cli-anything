@@ -237,6 +237,8 @@ impl WebFetcher for CurlWebFetcher {
         cmd.args([
             "-sS",
             "-L",
+            "--max-redirs",
+            "10",
             "-b",
             "",
             "--compressed",
@@ -252,6 +254,7 @@ impl WebFetcher for CurlWebFetcher {
         if let Some(accept_val) = accept {
             cmd.args(["-H", &format!("Accept: {accept_val}")]);
         }
+        cmd.arg("--");
         cmd.arg(url);
 
         let output = cmd.output().map_err(|e| {
@@ -262,14 +265,23 @@ impl WebFetcher for CurlWebFetcher {
             .with_hint("Ensure `curl` is installed and available on PATH")
         })?;
 
-        let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        if !output.status.success() && !raw_stdout.contains(CURL_STATUS_MARKER) {
+        if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if output.status.code() == Some(63) {
+                return Err(ToolError::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "response from '{url}' exceeded max_bundle_bytes limit ({max_bytes} bytes): {stderr}"
+                    ),
+                ));
+            }
             return Err(ToolError::new(
                 ErrorKind::Network,
                 format!("failed to fetch '{url}': {stderr}"),
             ));
         }
+
+        let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 
         let (body_part, status_and_rest) = raw_stdout
             .rsplit_once(CURL_STATUS_MARKER)
@@ -385,8 +397,11 @@ fn check_bot_challenge_with_ctype(
         }
     }
 
-    let sample_len = body.len().min(8192);
-    let prefix = body.get(..sample_len).unwrap_or(body).to_ascii_lowercase();
+    let mut sample_len = body.len().min(8192);
+    while sample_len > 0 && !body.is_char_boundary(sample_len) {
+        sample_len -= 1;
+    }
+    let prefix = body.get(..sample_len).unwrap_or("").to_ascii_lowercase();
     let challenge_markers = [
         "cf-browser-verification",
         "challenge-platform",
@@ -1077,11 +1092,17 @@ fn wp_route_to_template(route: &str) -> Option<String> {
             out.push('}');
             i = j;
         } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push(bytes[i + 1] as char);
-            i += 2;
+            if let Some(ch) = route[i + 1..].chars().next() {
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+            } else {
+                break;
+            }
+        } else if let Some(ch) = route[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            out.push(bytes[i] as char);
-            i += 1;
+            break;
         }
     }
     if out.contains('(') || out.contains('?') || out.contains('*') || out.contains('^') {
@@ -1105,10 +1126,10 @@ pub(crate) fn parse_wp_json_routes(
     let has_app_passwords = doc
         .pointer("/authentication/application-passwords")
         .is_some();
-    let prefix = url::Url::parse(wp_json_root)
-        .ok()
-        .map(|u| u.path().trim_end_matches('/').to_string())
-        .unwrap_or_else(|| "/wp-json".to_string());
+    let prefix = url::Url::parse(wp_json_root).ok().map_or_else(
+        || "/wp-json".to_string(),
+        |u| u.path().trim_end_matches('/').to_string(),
+    );
 
     let mut out = Vec::new();
     let Some(routes) = doc.get("routes").and_then(serde_json::Value::as_object) else {
@@ -1258,6 +1279,9 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     // Route-split apps load most API clients from other pages' chunks.
     let mut pages = vec![(effective_entry_url.to_string(), html_resp.body.clone())];
     for raw in &opts.extra_pages {
+        if crawl_start.elapsed().as_millis() >= u128::from(crawl_cfg.max_crawl_duration_ms) {
+            break;
+        }
         let page = parsed_entry
             .join(raw)
             .ok()
@@ -1274,8 +1298,16 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             crawl_cfg.max_bundle_bytes,
             remaining_timeout_secs(),
         )?;
+        let eff_page = if !resp.url.is_empty()
+            && let Ok(eff) = url::Url::parse(&resp.url)
+            && matches!(eff.scheme(), "http" | "https")
+        {
+            resp.url
+        } else {
+            page.to_string()
+        };
         check_bot_challenge_with_ctype(
-            page.as_str(),
+            &eff_page,
             resp.status,
             resp.content_type.as_deref(),
             &resp.body,
@@ -1286,11 +1318,6 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                 format!("page '{page}' returned HTTP {}", resp.status),
             ));
         }
-        let eff_page = if resp.url.is_empty() {
-            page.to_string()
-        } else {
-            resp.url
-        };
         pages.push((eff_page, resp.body));
     }
 
@@ -1344,7 +1371,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             }
             record_candidate(
                 &mut endpoint_map,
-                "GET".to_string(),
+                "GET",
                 clean_path,
                 "html:hydration".to_string(),
             );
@@ -1365,7 +1392,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                 {
                     api_origins.insert(origin);
                 }
-                record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
+                record_candidate(&mut endpoint_map, &cand.method, clean_path, cand.call_site);
             } else if cand.call_site == "html:form"
                 && cand.method == "POST"
                 && cand.path.starts_with('/')
@@ -1379,7 +1406,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                     .unwrap_or(&cand.path)
                     .to_string();
                 if !clean_path.is_empty() && clean_path != "/" {
-                    record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
+                    record_candidate(&mut endpoint_map, &cand.method, clean_path, cand.call_site);
                 }
             }
         }
@@ -1399,12 +1426,12 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                 {
                     api_origins.insert(origin);
                 }
-                record_candidate(&mut endpoint_map, cand.method, clean_path, cand.call_site);
+                record_candidate(&mut endpoint_map, &cand.method, clean_path, cand.call_site);
             } else if cand.path.starts_with('/')
                 && !cand.path.starts_with("//")
                 && cand.path.len() > 1
             {
-                record_candidate(&mut endpoint_map, cand.method, cand.path, cand.call_site);
+                record_candidate(&mut endpoint_map, &cand.method, cand.path, cand.call_site);
             }
         }
     }
@@ -1441,7 +1468,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             }
         }
         for cand in wp_candidates {
-            record_candidate(&mut endpoint_map, cand.method, cand.path, cand.call_site);
+            record_candidate(&mut endpoint_map, &cand.method, cand.path, cand.call_site);
         }
     }
 
@@ -1456,11 +1483,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             {
                 api_origins.insert(origin);
             }
-            let method = if is_ws_url {
-                "WS".to_string()
-            } else {
-                cand.method
-            };
+            let method = if is_ws_url { "WS" } else { cand.method.as_str() };
             record_candidate(&mut endpoint_map, method, clean_path, cand.call_site);
         }
     }
@@ -1522,11 +1545,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                         api_origins.insert(origin);
                     }
                     ast_resolved_paths.insert(clean_path.clone());
-                    let method = if is_ws_url {
-                        "WS".to_string()
-                    } else {
-                        cand.method
-                    };
+                    let method = if is_ws_url { "WS" } else { cand.method.as_str() };
                     record_candidate(
                         &mut endpoint_map,
                         method,
@@ -1559,11 +1578,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                     yielded_endpoint = true;
                     continue;
                 }
-                let method = if is_ws_url {
-                    "WS".to_string()
-                } else {
-                    cand.method
-                };
+                let method = if is_ws_url { "WS" } else { cand.method.as_str() };
                 record_candidate(
                     &mut endpoint_map,
                     method,
@@ -1655,14 +1670,13 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .max_total_bundle_bytes
             .saturating_sub(crawl_stats.total_bundle_bytes);
         let per_fetch_max_bytes = crawl_cfg.max_bundle_bytes.min(remaining_bytes);
-        let resp = match fetcher.fetch(
+        let Ok(resp) = fetcher.fetch(
             &chunk_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
             per_fetch_max_bytes,
             remaining_timeout_secs(),
-        ) {
-            Ok(r) => r,
-            Err(_) => continue,
+        ) else {
+            continue;
         };
         if !(200..300).contains(&resp.status) {
             continue;
@@ -1691,14 +1705,13 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .max_total_bundle_bytes
             .saturating_sub(crawl_stats.total_bundle_bytes);
         let per_fetch_max_bytes = crawl_cfg.max_bundle_bytes.min(remaining_bytes);
-        let resp = match fetcher.fetch(
+        let Ok(resp) = fetcher.fetch(
             &bundle_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
             per_fetch_max_bytes,
             remaining_timeout_secs(),
-        ) {
-            Ok(r) => r,
-            Err(_) => continue,
+        ) else {
+            continue;
         };
         if !(200..300).contains(&resp.status) {
             continue;
@@ -1726,7 +1739,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             shape.path = clean_path;
             record_candidate(
                 &mut endpoint_map,
-                shape.method.clone(),
+                &shape.method,
                 shape.path.clone(),
                 format!("ast:{}", shape.operation.as_deref().unwrap_or("call")),
             );
@@ -2335,12 +2348,11 @@ fn param_descriptiveness_score(path: &str) -> usize {
 
 fn record_candidate(
     map: &mut BTreeMap<(String, String), JsEndpointCandidate>,
-    method: String,
+    method: &str,
     path: String,
     call_site: String,
 ) {
     let norm_method = match method.trim().to_ascii_uppercase().as_str() {
-        "GET" => "GET",
         "POST" => "POST",
         "PUT" => "PUT",
         "PATCH" => "PATCH",
@@ -2533,7 +2545,7 @@ fn extract_minified_bundle_endpoints(
                             break;
                         }
                     }
-                    if valid && matches!(src_bytes.get(idx), Some(b'"' | b'\'')) {
+                    if valid && src_bytes.get(idx) == Some(&src_bytes[start]) {
                         let raw_path = &source[slash_pos..idx];
                         if raw_path.len() <= 220 && seen_quoted.insert(raw_path) {
                             let method = infer_default_web_method(raw_path);
@@ -3035,8 +3047,7 @@ fn semantic_param_name_for_minified(normalized_segments: &[String]) -> String {
                 && !matches!(s.to_ascii_lowercase().as_str(), "api" | "ws" | "js" | "rest")
                 && !(s.starts_with('v') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit()))
         })
-        .map(|s| singularize_parent_noun(s))
-        .unwrap_or_else(|| "item".to_string());
+        .map_or_else(|| "item".to_string(), |s| singularize_parent_noun(s));
     let base = format!("{parent}_id");
     let candidate = format!("{{{base}}}");
     if !normalized_segments.contains(&candidate) {
@@ -3497,7 +3508,7 @@ fn append_shape_params(shape: &RequestShape, params: &mut Vec<ParamSpec>) {
             // `data.exercise.id` reads as `--exercise-id`; a bare `--id` would look like the route's id.
             let flag_name = match segments.as_slice() {
                 [.., parent, id] if in_body && id == "id" => format!("{parent}_id"),
-                _ => leaf.clone(),
+                _ => leaf,
             };
             (to_kebab_flag(&flag_name), ptype, format!("{place} '{label}' ({what})"))
         };
@@ -5701,5 +5712,55 @@ const cross="https://api.acme.test/v1/status";
             vec!["https://www.apex.example/en/assets/app.js".to_string()]
         );
         assert!(report.endpoints.iter().any(|e| e.path == "/api/v1/catalog"));
+    }
+
+    #[test]
+    fn bot_challenge_utf8_boundary_wp_route_utf8_and_extra_pages_budget() {
+        // 1. Multi-byte UTF-8 straddling byte 8192 must not fall back to scanning the whole body.
+        let mut body = "a".repeat(8190);
+        body.push('🚀'); // bytes 8190..8194 straddle 8192
+        body.push_str("<div>cf-turnstile</div>");
+        assert!(
+            check_bot_challenge_with_ctype("https://example.com/", 200, Some("text/html"), &body)
+                .is_ok()
+        );
+
+        // 2. Non-ASCII UTF-8 characters in WP REST routes are preserved intact.
+        assert_eq!(
+            wp_route_to_template("/wp/v2/café/(?P<id>[\\d]+)"),
+            Some("/wp/v2/café/{id}".to_string())
+        );
+
+        // 3. extra_pages respects max_crawl_duration_ms budget.
+        struct RejectExtraFetcher;
+        impl WebFetcher for RejectExtraFetcher {
+            fn fetch(
+                &self,
+                url: &str,
+                _accept: Option<&str>,
+                _max_bytes: usize,
+                _timeout_secs: u64,
+            ) -> Result<WebResponse, ToolError> {
+                if url == "https://budget.example/" {
+                    Ok(WebResponse {
+                        url: url.to_string(),
+                        status: 200,
+                        content_type: Some("text/html".to_string()),
+                        body: "<html><body>ok</body></html>".to_string(),
+                    })
+                } else {
+                    Err(ToolError::new(
+                        ErrorKind::Network,
+                        format!("extra page should have been skipped by budget: {url}"),
+                    ))
+                }
+            }
+        }
+        let opts = WebFrontendOptions {
+            extra_pages: vec!["/second".to_string()],
+            max_crawl_duration_ms: 0,
+            ..WebFrontendOptions::default()
+        };
+        assert!(inspect_web_frontend_with("https://budget.example/", &opts, &RejectExtraFetcher).is_ok());
     }
 }

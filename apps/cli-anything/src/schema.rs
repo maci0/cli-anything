@@ -1557,7 +1557,7 @@ mod tests {
     }
 
     #[test]
-    fn own_clispec_declares_all_thirty_three_subcommands() {
+    fn own_clispec_declares_all_thirty_five_subcommands() {
         let doc = own_clispec();
         let expected = [
             "schema",

@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "cli-anything-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_STDIN_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Processes a single JSON-RPC 2.0 request/notification line and returns an optional
 /// single-line JSON-RPC 2.0 response (`None` for blank lines and notifications).
@@ -39,7 +40,7 @@ pub fn handle_jsonrpc_line(line: &str, families_filter: Option<&[String]>) -> Op
         Ok(v) => v,
         Err(e) => {
             return Some(encode_error(
-                Value::Null,
+                &Value::Null,
                 -32700,
                 &format!("Parse error: {e}"),
                 None,
@@ -47,19 +48,32 @@ pub fn handle_jsonrpc_line(line: &str, families_filter: Option<&[String]>) -> Op
         }
     };
 
-    let id = req.get("id").cloned();
-    if let Some(version) = req.get("jsonrpc").and_then(Value::as_str)
-        && version != "2.0"
-    {
-        return id.map(|req_id| {
-            encode_error(req_id, -32600, "Invalid Request: jsonrpc must be '2.0'", None)
-        });
+    if !req.is_object() {
+        return Some(encode_error(
+            &Value::Null,
+            -32600,
+            "Invalid Request: expected JSON object",
+            None,
+        ));
+    }
+
+    let id = req.get("id");
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(encode_error(
+            id.unwrap_or(&Value::Null),
+            -32600,
+            "Invalid Request: jsonrpc must be '2.0'",
+            None,
+        ));
     }
 
     let Some(method) = req.get("method").and_then(Value::as_str) else {
-        return id.map(|req_id| {
-            encode_error(req_id, -32600, "Invalid Request: missing method", None)
-        });
+        return Some(encode_error(
+            id.unwrap_or(&Value::Null),
+            -32600,
+            "Invalid Request: missing method",
+            None,
+        ));
     };
 
     // Notifications carry no response per JSON-RPC 2.0 & MCP spec.
@@ -72,10 +86,12 @@ pub fn handle_jsonrpc_line(line: &str, families_filter: Option<&[String]>) -> Op
 
     let req_id = id?;
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-    let active_families = resolve_active_families(
-        families_filter,
-        std::env::var("CLI_ANYTHING_MCP_FAMILIES").ok().as_deref(),
-    );
+    let env_families = if families_filter.is_none() {
+        std::env::var("CLI_ANYTHING_MCP_FAMILIES").ok()
+    } else {
+        None
+    };
+    let active_families = resolve_active_families(families_filter, env_families.as_deref());
 
     match method {
         "initialize" => {
@@ -86,7 +102,7 @@ pub fn handle_jsonrpc_line(line: &str, families_filter: Option<&[String]>) -> Op
                 .unwrap_or(MCP_PROTOCOL_VERSION);
             Some(encode_result(
                 req_id,
-                json!({
+                &json!({
                     "protocolVersion": negotiated,
                     "capabilities": {
                         "tools": {
@@ -100,7 +116,7 @@ pub fn handle_jsonrpc_line(line: &str, families_filter: Option<&[String]>) -> Op
                 }),
             ))
         }
-        "ping" => Some(encode_result(req_id, json!({}))),
+        "ping" => Some(encode_result(req_id, &json!({}))),
         "tools/list" => {
             let tools = tools_for_families(&active_families);
             let entries: Vec<Value> = tools
@@ -119,7 +135,7 @@ pub fn handle_jsonrpc_line(line: &str, families_filter: Option<&[String]>) -> Op
                     })
                 })
                 .collect();
-            Some(encode_result(req_id, json!({ "tools": entries })))
+            Some(encode_result(req_id, &json!({ "tools": entries })))
         }
         "tools/call" => Some(handle_tools_call(req_id, &params, &active_families)),
         _ => Some(encode_error(
@@ -131,26 +147,73 @@ pub fn handle_jsonrpc_line(line: &str, families_filter: Option<&[String]>) -> Op
     }
 }
 
+enum BoundedLine {
+    Eof,
+    Line(String),
+    ExceededLimit,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !exceeded {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if !exceeded && buf.len() + take <= max_bytes {
+                buf.extend_from_slice(&available[..take]);
+            } else {
+                exceeded = true;
+            }
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if !exceeded && buf.len() + len <= max_bytes {
+            buf.extend_from_slice(available);
+        } else {
+            exceeded = true;
+        }
+        reader.consume(len);
+    }
+    if exceeded {
+        return Ok(BoundedLine::ExceededLimit);
+    }
+    let s = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(s))
+}
+
 /// Runs the blocking line-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub fn run_stdio_server(families_filter: Option<&[String]>) -> Result<(), ToolError> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line).map_err(|e| {
-            ToolError::new(
-                ErrorKind::Internal,
-                format!("MCP stdin read error: {e}"),
-            )
-        })?;
-        if read == 0 {
-            break;
-        }
-        if let Some(response) = handle_jsonrpc_line(&line, families_filter)
+        let response = match read_bounded_line(&mut reader, MAX_STDIN_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::ExceededLimit) => Some(encode_error(
+                &Value::Null,
+                -32600,
+                "Invalid Request: line exceeds 16 MiB limit",
+                None,
+            )),
+            Ok(BoundedLine::Line(line)) => handle_jsonrpc_line(&line, families_filter),
+            Err(e) => {
+                return Err(ToolError::new(
+                    ErrorKind::Internal,
+                    format!("MCP stdin read error: {e}"),
+                ));
+            }
+        };
+        if let Some(response) = response
             && let Err(e) = writeln!(writer, "{response}").and_then(|()| writer.flush())
         {
             if e.kind() == io::ErrorKind::BrokenPipe {
@@ -166,7 +229,7 @@ pub fn run_stdio_server(families_filter: Option<&[String]>) -> Result<(), ToolEr
     Ok(())
 }
 
-fn handle_tools_call(req_id: Value, params: &Value, active_families: &[String]) -> String {
+fn handle_tools_call(req_id: &Value, params: &Value, active_families: &[String]) -> String {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return encode_error(
             req_id,
@@ -214,8 +277,8 @@ fn handle_tools_call(req_id: Value, params: &Value, active_families: &[String]) 
     };
 
     match dispatch_tool(name, &args) {
-        Ok(payload) => encode_result(req_id, format_tool_success(name, payload, detail)),
-        Err(err) => encode_result(req_id, format_tool_error(&err)),
+        Ok(payload) => encode_result(req_id, &format_tool_success(name, payload, detail)),
+        Err(err) => encode_result(req_id, &format_tool_error(&err)),
     }
 }
 
@@ -255,14 +318,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             let skill_path = required_str(args, &["path", "skill_path", "skill"])?;
             let schema_path = optional_str(args, &["schema_path", "schema", "clispec_path"])
                 .map(Path::new);
-            let max_words = args
-                .get("max_words")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok());
-            let max_tokens = args
-                .get("max_tokens")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok());
+            let max_words = optional_usize(args, "max_words")?;
+            let max_tokens = optional_usize(args, "max_tokens")?;
             serialize_result(lint_skill_file(
                 Path::new(skill_path),
                 schema_path,
@@ -388,15 +445,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             let ws_url = required_str(args, &["ws_url", "url"])?;
             let cli_name = required_str(args, &["cli_name", "name"])?;
             let out_dir = required_str(args, &["out_dir", "out", "workspace", "ws_dir"])?;
-            let max_events = args
-                .get("max_events")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(50);
-            let timeout_ms = args
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(5_000);
+            let max_events = optional_usize(args, "max_events")?.unwrap_or(50);
+            let timeout_ms = optional_u64(args, "timeout_ms")?.unwrap_or(5_000);
             serialize_result(capture_browser_cdp_session(
                 ws_url,
                 max_events,
@@ -432,11 +482,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
         "refine_agent" => {
             let ws_dir = required_str(args, &["ws_dir", "workspace", "path"])?;
             let agent_cmd = required_str(args, &["agent_cmd", "cmd", "command"])?;
-            let max_rounds = args
-                .get("max_rounds")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(3);
+            let max_rounds = optional_usize(args, "max_rounds")?.unwrap_or(3);
             serialize_result(refine_with_agent(Path::new(ws_dir), agent_cmd, max_rounds)?)
         }
         "replay_chaos" => {
@@ -557,6 +603,44 @@ fn optional_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
+fn optional_usize(args: &Value, key: &str) -> Result<Option<usize>, ToolError> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_u64() else {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("invalid argument '{key}': expected non-negative integer"),
+        ));
+    };
+    let parsed = usize::try_from(n).map_err(|_| {
+        ToolError::new(
+            ErrorKind::Usage,
+            format!("invalid argument '{key}': integer out of range"),
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
+fn optional_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_u64() else {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            format!("invalid argument '{key}': expected non-negative integer"),
+        ));
+    };
+    Ok(Some(n))
+}
+
 fn parse_policy(raw: Option<&str>) -> Result<PolicyMode, ToolError> {
     match raw.map(str::trim) {
         None | Some("") | Some("clean-room") | Some("clean_room") => Ok(PolicyMode::CleanRoom),
@@ -595,7 +679,14 @@ fn tool_input_schema(id: &str) -> Value {
     match id {
         "doctor" | "selftest" => json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "detail": {
+                    "type": "string",
+                    "enum": ["auto", "summary", "complete"],
+                    "default": "auto",
+                    "description": "Response detail budget mode"
+                }
+            },
             "additionalProperties": false
         }),
         "inspect" => json!({
@@ -769,7 +860,7 @@ fn tool_input_schema(id: &str) -> Value {
     }
 }
 
-fn encode_result(id: Value, result: Value) -> String {
+fn encode_result(id: &Value, result: &Value) -> String {
     serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -781,7 +872,7 @@ fn encode_result(id: Value, result: Value) -> String {
     })
 }
 
-fn encode_error(id: Value, code: i32, message: &str, data: Option<Value>) -> String {
+fn encode_error(id: &Value, code: i32, message: &str, data: Option<Value>) -> String {
     let mut err_obj = serde_json::Map::new();
     err_obj.insert("code".to_string(), json!(code));
     err_obj.insert("message".to_string(), json!(message));
@@ -1409,5 +1500,95 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jsonrpc_rejects_non_object_and_missing_or_wrong_version() {
+        for payload in ["[1,2,3]", "\"hello\"", "42", "null", "true"] {
+            let resp: Value =
+                serde_json::from_str(&handle_jsonrpc_line(payload, None).unwrap()).unwrap();
+            assert_eq!(resp["error"]["code"], -32600, "payload={payload}");
+            assert_eq!(resp["id"], Value::Null);
+        }
+
+        // Missing jsonrpc field
+        let missing_ver: Value = serde_json::from_str(
+            &handle_jsonrpc_line(r#"{"id":99,"method":"ping"}"#, None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(missing_ver["error"]["code"], -32600);
+        assert_eq!(missing_ver["id"], 99);
+
+        // Non-string jsonrpc field
+        let num_ver: Value = serde_json::from_str(
+            &handle_jsonrpc_line(r#"{"jsonrpc":2.0,"id":100,"method":"ping"}"#, None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(num_ver["error"]["code"], -32600);
+        assert_eq!(num_ver["id"], 100);
+    }
+
+    #[test]
+    fn doctor_and_selftest_schemas_declare_detail_enum() {
+        for tool in ["doctor", "selftest"] {
+            let schema = tool_input_schema(tool);
+            let detail = &schema["properties"]["detail"];
+            assert_eq!(detail["type"], "string", "tool={tool}");
+            assert_eq!(
+                detail["enum"],
+                json!(["auto", "summary", "complete"]),
+                "tool={tool}"
+            );
+            assert_eq!(schema["additionalProperties"], false, "tool={tool}");
+        }
+    }
+
+    #[test]
+    fn bounded_line_reader_enforces_cap_and_recovers() {
+        let mut cursor = io::Cursor::new(b"0123456789abcdef\nok\n".as_slice());
+        assert!(matches!(
+            read_bounded_line(&mut cursor, 8).unwrap(),
+            BoundedLine::ExceededLimit
+        ));
+        match read_bounded_line(&mut cursor, 8).unwrap() {
+            BoundedLine::Line(s) => assert_eq!(s, "ok\n"),
+            _ => panic!("expected recovery on next line"),
+        }
+        assert!(matches!(
+            read_bounded_line(&mut cursor, 8).unwrap(),
+            BoundedLine::Eof
+        ));
+    }
+
+    #[test]
+    fn numeric_arguments_reject_wrong_types() {
+        let bad_words = json!({
+            "jsonrpc": "2.0", "id": 60, "method": "tools/call",
+            "params": {
+                "name": "skill_lint",
+                "arguments": { "path": "SKILL.md", "max_words": "two-hundred" }
+            }
+        });
+        let resp: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&bad_words.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(resp["result"]["structuredContent"]["error"]["kind"], "usage");
+
+        let bad_rounds = json!({
+            "jsonrpc": "2.0", "id": 61, "method": "tools/call",
+            "params": {
+                "name": "refine_agent",
+                "arguments": { "ws_dir": "ws", "agent_cmd": "true", "max_rounds": -1 }
+            }
+        });
+        let resp2: Value =
+            serde_json::from_str(&handle_jsonrpc_line(&bad_rounds.to_string(), None).unwrap())
+                .unwrap();
+        assert_eq!(resp2["result"]["isError"], true);
+        assert_eq!(
+            resp2["result"]["structuredContent"]["error"]["kind"],
+            "usage"
+        );
     }
 }

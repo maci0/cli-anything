@@ -278,8 +278,22 @@ fn is_safe_yaml_plain(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "null" | "~" | "true" | "false" | "yes" | "no" | "on" | "off" | ".nan" | ".inf" | "-.inf"
+        "null"
+            | "~"
+            | "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | ".nan"
+            | ".inf"
+            | "-.inf"
+            | "+.inf"
     ) {
+        return false;
+    }
+    if lower.starts_with("0x") || lower.starts_with("0o") || lower.starts_with("0b") {
         return false;
     }
     if s.parse::<f64>().is_ok() {
@@ -755,21 +769,27 @@ fn write_text_table(
     ansi: bool,
     out: &mut String,
 ) {
-    let mut widths: Vec<usize> = cols.iter().map(String::len).collect();
+    let mut widths: Vec<usize> = cols.iter().map(|c| c.chars().count()).collect();
     let mut rows: Vec<Vec<String>> = Vec::with_capacity(items.len());
     for item in items {
         let mut row = Vec::with_capacity(cols.len());
         if let Value::Object(map) = item {
             for (idx, col) in cols.iter().enumerate() {
-                let cell = map
-                    .get(col)
-                    .map(text_scalar)
-                    .unwrap_or_else(|| "-".to_string());
+                let cell = map.get(col).map_or_else(|| "-".to_string(), text_scalar);
                 let clean = cell.replace('\n', " ");
-                if clean.len() > widths[idx] {
-                    widths[idx] = clean.len().min(60);
+                let char_count = clean.chars().count();
+                let display = if char_count > 60 {
+                    let mut truncated: String = clean.chars().take(59).collect();
+                    truncated.push('…');
+                    truncated
+                } else {
+                    clean
+                };
+                let display_width = display.chars().count();
+                if display_width > widths[idx] {
+                    widths[idx] = display_width;
                 }
-                row.push(clean);
+                row.push(display);
             }
         }
         rows.push(row);
@@ -922,5 +942,49 @@ mod tests {
         let stderr_text = format_error_for_stderr(&err, ResolvedFormat::Text);
         assert!(stderr_text.contains("Error [policy_denied]"));
         assert!(stderr_text.contains("Hint: Re-run without --read-only"));
+    }
+
+    #[test]
+    fn text_table_uses_char_width_and_truncates_long_cells() {
+        let long_cell = "é".repeat(65);
+        let sample = json!([
+            {"name": "café", "val": "ok"},
+            {"name": "abcd", "val": "ok"},
+            {"name": long_cell, "val": "tail"}
+        ]);
+        let rendered = render_text(&sample, false);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 4);
+        // Header + rows align on char count (60 chars + 2 spaces before VAL)
+        let header_val_col = lines[0].chars().position(|c| c == 'V').unwrap();
+        let row1_val_col = lines[1].chars().position(|c| c == 'o').unwrap();
+        let row2_val_col = lines[2].chars().position(|c| c == 'o').unwrap();
+        let row3_val_col = lines[3].chars().position(|c| c == 't').unwrap();
+        assert_eq!(header_val_col, 62);
+        assert_eq!(row1_val_col, 62);
+        assert_eq!(row2_val_col, 62);
+        assert_eq!(row3_val_col, 62);
+        assert!(lines[3].contains('…'));
+    }
+
+    #[test]
+    fn yaml_quotes_hex_octal_binary_and_plus_inf() {
+        let sample = json!({
+            "hex": "0x1a",
+            "hex_upper": "0XFF",
+            "oct": "0o755",
+            "bin": "0b1010",
+            "pos_inf": "+.inf",
+            "pos_inf_upper": "+.INF",
+            "plain": "hello"
+        });
+        let y = render_yaml(&sample);
+        assert!(y.contains("hex: \"0x1a\"\n"));
+        assert!(y.contains("hex_upper: \"0XFF\"\n"));
+        assert!(y.contains("oct: \"0o755\"\n"));
+        assert!(y.contains("bin: \"0b1010\"\n"));
+        assert!(y.contains("pos_inf: \"+.inf\"\n"));
+        assert!(y.contains("pos_inf_upper: \"+.INF\"\n"));
+        assert!(y.contains("plain: hello\n"));
     }
 }

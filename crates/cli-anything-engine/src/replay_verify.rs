@@ -57,8 +57,10 @@ pub(crate) fn load_workspace_cassette(
         .cases
         .get("captured")
         .or_else(|| lockfile.cases.values().next())
-        .map(|m| m.file.clone())
-        .unwrap_or_else(|| "captured.cassette.jsonl".to_string());
+        .map_or_else(
+            || "captured.cassette.jsonl".to_string(),
+            |m| m.file.clone(),
+        );
 
     let cassette_path = cassettes_dir.join(&cassette_file);
     let exchanges = load_cassette_jsonl(&cassette_path)?;
@@ -112,8 +114,7 @@ pub(crate) fn replay_exchanges_locally(
 
         let id = exchanges
             .get(idx)
-            .map(|e| e.id.clone())
-            .unwrap_or_else(|| format!("replay_{idx:04}"));
+            .map_or_else(|| format!("replay_{idx:04}"), |e| e.id.clone());
         actual_exchanges.push(WireExchange {
             id,
             evidence_id: None,

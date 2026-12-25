@@ -294,8 +294,7 @@ fn handle_proxy_connection(
     let resp_body = decode_wire_body(&resp_decoded, resp_ct);
 
     let stream_frames = if resp_ct
-        .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
-        .unwrap_or(false)
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
     {
         let text = String::from_utf8_lossy(&resp_decoded);
         parse_sse_frames(&text)

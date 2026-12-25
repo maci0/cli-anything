@@ -257,20 +257,45 @@ pub enum BudgetedResult {
     },
 }
 
+struct CountingWriter {
+    bytes: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len(value: &serde_json::Value) -> usize {
+    let mut writer = CountingWriter { bytes: 0 };
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        writer.bytes
+    } else {
+        0
+    }
+}
+
 /// Applies the agent result budget to a JSON value, retaining full data in the ledger if oversized.
 pub fn apply_result_budget(
     record: &EvidenceRecord,
     detail: DeliveryDetail,
     max_bytes: usize,
 ) -> BudgetedResult {
-    let serialized_len = serde_json::to_vec(&record.data).map(|v| v.len()).unwrap_or(0);
-    let should_summarize = match detail {
-        DeliveryDetail::Complete => false,
-        DeliveryDetail::Summary => true,
-        DeliveryDetail::Auto => serialized_len > max_bytes,
-    };
+    if matches!(detail, DeliveryDetail::Complete) {
+        return BudgetedResult::Complete {
+            evidence_id: record.id.clone(),
+            payload: record.data.clone(),
+        };
+    }
 
-    if !should_summarize {
+    let serialized_len = serialized_json_len(&record.data);
+    if matches!(detail, DeliveryDetail::Auto) && serialized_len <= max_bytes {
         return BudgetedResult::Complete {
             evidence_id: record.id.clone(),
             payload: record.data.clone(),
@@ -287,15 +312,24 @@ pub fn apply_result_budget(
         _ => None,
     };
 
+    let hint = if serialized_len > max_bytes {
+        format!(
+            "Result ({serialized_len} bytes) exceeded budget ({max_bytes} bytes). Inspect retained evidence '{}' with --detail complete or narrow with --fields/--limit.",
+            record.id
+        )
+    } else {
+        format!(
+            "Summary requested (--detail summary; {serialized_len} bytes). Inspect retained evidence '{}' with --detail complete or narrow with --fields/--limit.",
+            record.id
+        )
+    };
+
     BudgetedResult::Summarized {
         evidence_id: record.id.clone(),
         total_bytes: serialized_len,
         row_count,
         summary: record.summary.clone(),
-        hint: format!(
-            "Result ({serialized_len} bytes) exceeded budget ({max_bytes} bytes). Inspect retained evidence '{}' with --detail complete or narrow with --fields/--limit.",
-            record.id
-        ),
+        hint,
     }
 }
 
@@ -566,5 +600,32 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&env).unwrap();
         assert_eq!(parsed["error"]["kind"], "confirmation_required");
         assert_eq!(parsed["error"]["exit_code"], 6);
+    }
+
+    #[test]
+    fn budget_complete_and_within_budget_summary_hint() {
+        let rec = EvidenceRecord::new(
+            SourceKind::HarCapture,
+            "small.har#0",
+            "Small response",
+            Confidence::High,
+            json!({"ok": true}),
+        );
+        match apply_result_budget(&rec, DeliveryDetail::Complete, 1) {
+            BudgetedResult::Complete { payload, .. } => assert_eq!(payload, json!({"ok": true})),
+            BudgetedResult::Summarized { .. } => panic!("expected complete output"),
+        }
+        match apply_result_budget(&rec, DeliveryDetail::Summary, 1024) {
+            BudgetedResult::Summarized {
+                total_bytes, hint, ..
+            } => {
+                assert_eq!(total_bytes, r#"{"ok":true}"#.len());
+                assert!(
+                    !hint.contains("exceeded budget"),
+                    "within-budget summary hint should not claim exceeded budget: {hint}"
+                );
+            }
+            BudgetedResult::Complete { .. } => panic!("expected summarized output"),
+        }
     }
 }

@@ -367,8 +367,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 fn generate_ws_key(seed: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let mut hasher = Sha256::new();
     hasher.update(seed.as_bytes());
     hasher.update(nanos.to_le_bytes());
@@ -418,7 +417,7 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, ToolError> {
         if chunk_len == 0 {
             break;
         }
-        if input.len() < chunk_len + 2 {
+        if chunk_len.checked_add(2).is_none_or(|need| input.len() < need) {
             return Err(ToolError::new(
                 ErrorKind::Network,
                 "truncated chunked HTTP body from CDP /json/list",
@@ -561,5 +560,16 @@ mod tests {
             "Authorization header was not redacted: {}",
             auth.value
         );
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_overflow_chunk_size() {
+        let huge = format!("{:x}\r\nabc", usize::MAX);
+        let err = decode_chunked_body(huge.as_bytes()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+
+        let near_max = format!("{:x}\r\nabc", usize::MAX - 1);
+        let err2 = decode_chunked_body(near_max.as_bytes()).unwrap_err();
+        assert_eq!(err2.kind, ErrorKind::Network);
     }
 }

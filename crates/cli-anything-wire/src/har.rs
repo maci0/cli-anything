@@ -121,7 +121,7 @@ pub fn parse_har_1_2(
             && !opts
                 .allow_origins
                 .iter()
-                .any(|origin| entry.request.url.starts_with(origin))
+                .any(|origin| url_matches_origin(&entry.request.url, origin))
         {
             continue;
         }
@@ -228,10 +228,30 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
     false
 }
 
+#[inline]
+fn url_matches_origin(url: &str, origin: &str) -> bool {
+    let origin = origin.trim_end_matches('/');
+    let Some(rest) = url.strip_prefix(origin) else {
+        return false;
+    };
+    matches!(rest.as_bytes().first(), None | Some(b'/' | b'?' | b'#'))
+}
+
 fn is_static_asset(url: &str, resp: &HarResponse) -> bool {
-    let path_only = match memchr::memchr(b'?', url.as_bytes()) {
-        Some(q) => &url[..q],
+    let no_query_or_frag = match memchr::memchr2(b'?', b'#', url.as_bytes()) {
+        Some(cut) => &url[..cut],
         None => url,
+    };
+    let path_only = if let Some(scheme_sep) =
+        memchr::memmem::find(no_query_or_frag.as_bytes(), b"://")
+    {
+        let after_scheme = &no_query_or_frag[scheme_sep + 3..];
+        match memchr::memchr(b'/', after_scheme.as_bytes()) {
+            Some(slash) => &after_scheme[slash..],
+            None => "",
+        }
+    } else {
+        no_query_or_frag
     };
     if let Some(dot) = memchr::memrchr(b'.', path_only.as_bytes()) {
         let ext = &path_only[dot..];
@@ -289,6 +309,12 @@ fn parse_http_version(raw: Option<&str>) -> TransportProtocol {
     }
 }
 
+#[inline]
+fn has_encoding_token(val: &str, token: &str) -> bool {
+    val.split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
 fn detect_encoding(headers: &[OrderedHeader]) -> ContentEncoding {
     let Some(val) = headers
         .iter()
@@ -297,13 +323,13 @@ fn detect_encoding(headers: &[OrderedHeader]) -> ContentEncoding {
     else {
         return ContentEncoding::Identity;
     };
-    if contains_ascii_ci(val, b"zstd") {
+    if has_encoding_token(val, "zstd") {
         ContentEncoding::Zstd
-    } else if contains_ascii_ci(val, b"br") {
+    } else if has_encoding_token(val, "br") {
         ContentEncoding::Brotli
-    } else if contains_ascii_ci(val, b"gzip") {
+    } else if has_encoding_token(val, "gzip") || has_encoding_token(val, "x-gzip") {
         ContentEncoding::Gzip
-    } else if contains_ascii_ci(val, b"deflate") {
+    } else if has_encoding_token(val, "deflate") {
         ContentEncoding::Deflate
     } else {
         ContentEncoding::Identity
@@ -408,4 +434,56 @@ fn strip_xssi_prefix(text: &str) -> &str {
         }
     }
     text.trim_start()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_origins_enforces_origin_boundary() {
+        assert!(url_matches_origin("https://api.example.com", "https://api.example.com"));
+        assert!(url_matches_origin("https://api.example.com/v1", "https://api.example.com"));
+        assert!(url_matches_origin("https://api.example.com?a=1", "https://api.example.com"));
+        assert!(url_matches_origin("https://api.example.com#top", "https://api.example.com"));
+        assert!(url_matches_origin("https://api.example.com/v1", "https://api.example.com/"));
+        assert!(!url_matches_origin(
+            "https://api.example.com.evil.com/v1",
+            "https://api.example.com"
+        ));
+        assert!(!url_matches_origin(
+            "https://api.example.com:8443/v1",
+            "https://api.example.com"
+        ));
+    }
+
+    #[test]
+    fn is_static_asset_strips_fragment_and_ignores_host_tld() {
+        let empty_resp = HarResponse {
+            status: 200,
+            http_version: None,
+            headers: vec![],
+            content: None,
+        };
+        assert!(is_static_asset("https://cdn.example.com/app.css#v1", &empty_resp));
+        assert!(is_static_asset("https://cdn.example.com/app.css?x=1#v1", &empty_resp));
+        assert!(!is_static_asset("https://example.map", &empty_resp));
+        assert!(!is_static_asset("https://example.ico/", &empty_resp));
+    }
+
+    #[test]
+    fn detect_encoding_matches_exact_comma_tokens() {
+        assert_eq!(
+            detect_encoding(&[OrderedHeader::new("Content-Encoding", "br")]),
+            ContentEncoding::Brotli
+        );
+        assert_eq!(
+            detect_encoding(&[OrderedHeader::new("Content-Encoding", "gzip, br")]),
+            ContentEncoding::Brotli
+        );
+        assert_eq!(
+            detect_encoding(&[OrderedHeader::new("Content-Encoding", "x-cbr")]),
+            ContentEncoding::Identity
+        );
+    }
 }

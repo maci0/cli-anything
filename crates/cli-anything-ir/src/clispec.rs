@@ -2,7 +2,7 @@ use cli_anything_evidence::ErrorKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// `clispec` v0.3 schema document (https://clispec.dev/).
+/// `clispec` v0.3 schema document (<https://clispec.dev/>).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliSpecDocument {
     pub clispec: String,
@@ -804,6 +804,21 @@ fn validate_output_field(
             validate_output_field(cmd_name, child, findings);
         }
     }
+    if let Some(items) = &field.items {
+        if items.field_type != FieldType::Object && items.fields.is_some() {
+            findings.push(ConformanceFinding {
+                code: "SPEC038".to_string(),
+                severity: Severity::Error,
+                path: format!("$.commands[{cmd_name}].output_fields.{}.items", field.name),
+                message: "non-object array items must not declare 'fields'".to_string(),
+            });
+        }
+        if let Some(children) = &items.fields {
+            for child in children {
+                validate_output_field(cmd_name, child, findings);
+            }
+        }
+    }
 }
 
 /// Minimum IEEE-754 double-precision safe integer (`-(2^53)`).
@@ -1164,6 +1179,36 @@ mod tests {
             report.findings.iter().filter(|f| f.code == "SPEC041").count(),
             6,
             "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn validates_nested_array_item_fields() {
+        let mut doc = minimal_valid_doc();
+        doc.commands[1].output_fields.push(OutputField {
+            name: "rows".to_string(),
+            field_type: FieldType::Array,
+            nullable: false,
+            enum_values: vec![],
+            items: Some(Box::new(FieldItems {
+                field_type: FieldType::Object,
+                fields: Some(vec![OutputField {
+                    name: "bad_nested_array".to_string(),
+                    field_type: FieldType::Array,
+                    nullable: false,
+                    enum_values: vec![],
+                    items: None,
+                    fields: None,
+                }]),
+            })),
+            fields: None,
+        });
+        let report = validate_clispec(&doc);
+        assert!(!report.valid);
+        assert!(
+            report.findings.iter().any(|f| f.code == "SPEC036"),
+            "expected SPEC036 for nested array without items: {:?}",
             report.findings
         );
     }

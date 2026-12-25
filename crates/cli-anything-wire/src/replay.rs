@@ -313,7 +313,6 @@ fn write_recorded_response(stream: &mut TcpStream, ex: &WireExchange) {
         crate::stream::render_sse_frames(&ex.response.stream_frames).into_bytes()
     } else {
         match &ex.response.body {
-            WireBody::Empty => Vec::new(),
             WireBody::Json { value, raw } => raw
                 .clone()
                 .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default())
@@ -393,7 +392,6 @@ fn write_truncated_response(
         (s, fault.body.as_bytes().to_vec())
     } else if let Some(ex) = fallback_ex {
         let body_bytes = match &ex.response.body {
-            WireBody::Empty => Vec::new(),
             WireBody::Json { value, raw } => raw
                 .clone()
                 .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default())

@@ -747,26 +747,23 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
             })
         }
         "openapi-or-json" => {
-            let detected_fmt = parse_spec_document(&raw)
-                .ok()
-                .map(|v| {
-                    if is_asyncapi_spec(&v) {
-                        "asyncapi"
-                    } else if is_graphql_introspection(&v) {
-                        "graphql-introspection"
-                    } else if is_postman_collection(&v) {
-                        "postman-v2.1"
-                    } else if v
-                        .get("swagger")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|s| s.starts_with("2."))
-                    {
-                        "swagger-2"
-                    } else {
-                        "openapi-3"
-                    }
-                })
-                .unwrap_or("openapi-3");
+            let detected_fmt = parse_spec_document(&raw).ok().map_or("openapi-3", |v| {
+                if is_asyncapi_spec(&v) {
+                    "asyncapi"
+                } else if is_graphql_introspection(&v) {
+                    "graphql-introspection"
+                } else if is_postman_collection(&v) {
+                    "postman-v2.1"
+                } else if v
+                    .get("swagger")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s.starts_with("2."))
+                {
+                    "swagger-2"
+                } else {
+                    "openapi-3"
+                }
+            });
             let bundle = if detected_fmt == "asyncapi" {
                 synthesize_from_asyncapi("preview", &path_str, &raw, policy)?
             } else {
@@ -1141,7 +1138,7 @@ pub fn synthesize_from_openapi(
         return synthesize_from_graphql_introspection_value(cli_name, source_name, &val, policy);
     }
     if is_postman_collection(&val) {
-        return synthesize_from_postman_value(cli_name, source_name, &val, policy);
+        return Ok(synthesize_from_postman_value(cli_name, source_name, &val, policy));
     }
 
     let paths = val.get("paths").and_then(serde_json::Value::as_object);
@@ -1204,8 +1201,7 @@ pub fn synthesize_from_openapi(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                 })
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("{method} {path_tpl}"));
+                .map_or_else(|| format!("{method} {path_tpl}"), ToString::to_string);
             let effects = match method.as_str() {
                 "GET" => Effects::ReadOnly,
                 "PUT" | "DELETE" => Effects::Idempotent,
@@ -1468,9 +1464,10 @@ fn infer_auth_flow(exchanges: &[WireExchange], cli_name: &str) -> AuthFlow {
 }
 
 fn parameterize_url_path(raw_url: &str) -> String {
-    let path = url::Url::parse(raw_url)
-        .map(|u| u.path().to_string())
-        .unwrap_or_else(|_| raw_url.split('?').next().unwrap_or("/").to_string());
+    let path = url::Url::parse(raw_url).map_or_else(
+        |_| raw_url.split('?').next().unwrap_or("/").to_string(),
+        |u| u.path().to_string(),
+    );
 
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut out = Vec::with_capacity(segments.len());
@@ -1585,8 +1582,7 @@ pub(crate) fn derive_command_path(method: &str, path_template: &str) -> String {
 
     let resource = segs
         .last()
-        .map(|s| sanitize_command_segment(s))
-        .unwrap_or_else(|| "root".to_string());
+        .map_or_else(|| "root".to_string(), |s| sanitize_command_segment(s));
     let verb = match (method, has_trailing_param) {
         ("GET", false) => "list",
         ("GET", true) => "get",
@@ -1685,7 +1681,7 @@ fn resolve_openapi_base_url(val: &serde_json::Value) -> (String, bool) {
         let scheme = val
             .get("schemes")
             .and_then(serde_json::Value::as_array)
-            .map(|arr| {
+            .map_or("https", |arr| {
                 let strs: Vec<&str> = arr
                     .iter()
                     .filter_map(serde_json::Value::as_str)
@@ -1695,13 +1691,11 @@ fn resolve_openapi_base_url(val: &serde_json::Value) -> (String, bool) {
                 } else {
                     strs.first().copied().unwrap_or("https")
                 }
-            })
-            .unwrap_or("https");
+            });
         let base_path = val
             .get("basePath")
             .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
+            .map_or("", str::trim);
         let clean_path = base_path.trim_end_matches('/');
         if clean_path.is_empty() {
             return (format!("{scheme}://{host}"), true);
@@ -2091,8 +2085,7 @@ fn resolve_oauth_url(base_url: &str, raw_url: &str) -> String {
     }
     url::Url::parse(base_url)
         .and_then(|base| base.join(trimmed))
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| trimmed.to_string())
+        .map_or_else(|_| trimmed.to_string(), |u| u.to_string())
 }
 
 fn openapi_has_sse_response(root: &serde_json::Value, op: &serde_json::Value) -> bool {
@@ -2224,7 +2217,6 @@ fn parse_security_scheme_entry(
         }),
         "apikey" | "httpapikey" => {
             let placement = match scheme.get("in").and_then(serde_json::Value::as_str) {
-                Some("header") => ParamLocation::Header,
                 Some("query") => ParamLocation::Query,
                 Some("cookie") => ParamLocation::Cookie,
                 _ => ParamLocation::Header,
@@ -2439,12 +2431,10 @@ fn infer_openapi_auth_flows(
                 req_keys.sort_by(|a, b| {
                     let pa = schemes
                         .get(*a)
-                        .map(|s| openapi_scheme_priority(root, s))
-                        .unwrap_or(5);
+                        .map_or(5, |s| openapi_scheme_priority(root, s));
                     let pb = schemes
                         .get(*b)
-                        .map(|s| openapi_scheme_priority(root, s))
-                        .unwrap_or(5);
+                        .map_or(5, |s| openapi_scheme_priority(root, s));
                     pa.cmp(&pb).then_with(|| a.cmp(b))
                 });
                 for key in req_keys {
@@ -2463,12 +2453,10 @@ fn infer_openapi_auth_flows(
     fallback_keys.sort_by(|a, b| {
         let pa = schemes
             .get(*a)
-            .map(|s| openapi_scheme_priority(root, s))
-            .unwrap_or(5);
+            .map_or(5, |s| openapi_scheme_priority(root, s));
         let pb = schemes
             .get(*b)
-            .map(|s| openapi_scheme_priority(root, s))
-            .unwrap_or(5);
+            .map_or(5, |s| openapi_scheme_priority(root, s));
         pa.cmp(&pb).then_with(|| a.cmp(b))
     });
     ordered_keys.extend(fallback_keys);
@@ -2782,8 +2770,7 @@ fn infer_field_from_value(name: &str, v: &serde_json::Value) -> OutputField {
         serde_json::Value::Array(arr) => {
             let elem_type = arr
                 .first()
-                .map(|first| infer_field_from_value("item", first).field_type)
-                .unwrap_or(FieldType::String);
+                .map_or(FieldType::String, |first| infer_field_from_value("item", first).field_type);
             OutputField {
                 name: name.to_string(),
                 field_type: FieldType::Array,
@@ -3543,9 +3530,9 @@ impl<'a> FlowCursor<'a> {
         match self.peek() {
             Some(b'{') => self.parse_object(depth + 1),
             Some(b'[') => self.parse_array(depth + 1),
-            Some(b'"') => self.parse_double_quoted(),
-            Some(b'\'') => self.parse_single_quoted(),
-            Some(_) => self.parse_plain_flow_scalar(),
+            Some(b'"') => Ok(self.parse_double_quoted()),
+            Some(b'\'') => Ok(self.parse_single_quoted()),
+            Some(_) => Ok(self.parse_plain_flow_scalar()),
             None => Ok(serde_json::Value::Null),
         }
     }
@@ -3626,7 +3613,7 @@ impl<'a> FlowCursor<'a> {
         Ok(serde_json::Value::Object(map))
     }
 
-    fn parse_double_quoted(&mut self) -> Result<serde_json::Value, ToolError> {
+    fn parse_double_quoted(&mut self) -> serde_json::Value {
         let start = self.pos;
         self.pos += 1; // '"'
         while self.pos < self.src.len() {
@@ -3641,10 +3628,10 @@ impl<'a> FlowCursor<'a> {
             }
         }
         let slice = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("\"\"");
-        Ok(parse_yaml_scalar(slice))
+        parse_yaml_scalar(slice)
     }
 
-    fn parse_single_quoted(&mut self) -> Result<serde_json::Value, ToolError> {
+    fn parse_single_quoted(&mut self) -> serde_json::Value {
         let start = self.pos;
         self.pos += 1; // '\''
         while self.pos < self.src.len() {
@@ -3659,10 +3646,10 @@ impl<'a> FlowCursor<'a> {
             self.pos += 1;
         }
         let slice = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("''");
-        Ok(parse_yaml_scalar(slice))
+        parse_yaml_scalar(slice)
     }
 
-    fn parse_plain_flow_scalar(&mut self) -> Result<serde_json::Value, ToolError> {
+    fn parse_plain_flow_scalar(&mut self) -> serde_json::Value {
         let start = self.pos;
         while self.pos < self.src.len() {
             let b = self.src[self.pos];
@@ -3684,13 +3671,13 @@ impl<'a> FlowCursor<'a> {
             .unwrap_or("")
             .trim();
         if let Some(alias) = raw.strip_prefix('*') {
-            return Ok(self
+            return self
                 .anchors
                 .get(alias.trim())
                 .cloned()
-                .unwrap_or(serde_json::Value::Null));
+                .unwrap_or(serde_json::Value::Null);
         }
-        Ok(parse_yaml_scalar(raw))
+        parse_yaml_scalar(raw)
     }
 }
 
@@ -3723,10 +3710,10 @@ fn graphql_introspection_type(type_obj: &serde_json::Value) -> (String, bool) {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
     if kind == "NON_NULL" {
-        let (inner, _) = type_obj
-            .get("ofType")
-            .map(graphql_introspection_type)
-            .unwrap_or_else(|| ("string".to_string(), false));
+        let (inner, _) = type_obj.get("ofType").map_or_else(
+            || ("string".to_string(), false),
+            graphql_introspection_type,
+        );
         return (inner, true);
     }
     if kind == "LIST" {
@@ -3812,8 +3799,10 @@ fn synthesize_from_graphql_introspection_value(
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("GraphQL {op_prefix} '{field_name}'"));
+                .map_or_else(
+                    || format!("GraphQL {op_prefix} '{field_name}'"),
+                    ToString::to_string,
+                );
 
             let mut params = Vec::new();
             let mut seen_flags = BTreeSet::new();
@@ -3826,10 +3815,10 @@ fn synthesize_from_graphql_introspection_value(
                     if !seen_flags.insert(flag.clone()) {
                         continue;
                     }
-                    let (param_type, required) = arg
-                        .get("type")
-                        .map(graphql_introspection_type)
-                        .unwrap_or_else(|| ("string".to_string(), false));
+                    let (param_type, required) = arg.get("type").map_or_else(
+                        || ("string".to_string(), false),
+                        graphql_introspection_type,
+                    );
                     let arg_desc = arg
                         .get("description")
                         .and_then(serde_json::Value::as_str)
@@ -3942,7 +3931,7 @@ pub fn synthesize_from_postman_collection(
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
     let val = parse_spec_document(spec_json)?;
-    synthesize_from_postman_value(cli_name, source_name, &val, policy)
+    Ok(synthesize_from_postman_value(cli_name, source_name, &val, policy))
 }
 
 fn infer_postman_auth(auth_val: &serde_json::Value, cli_name: &str) -> AuthFlow {
@@ -4113,36 +4102,38 @@ fn walk_postman_items(
                         let raw = uobj
                             .get("raw")
                             .and_then(serde_json::Value::as_str)
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| {
-                                let proto = uobj
-                                    .get("protocol")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("https");
-                                let host = match uobj.get("host") {
-                                    Some(serde_json::Value::String(h)) => h.clone(),
-                                    Some(serde_json::Value::Array(arr)) => arr
-                                        .iter()
-                                        .filter_map(serde_json::Value::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join("."),
-                                    _ => String::new(),
-                                };
-                                let path = match uobj.get("path") {
-                                    Some(serde_json::Value::String(p)) => p.clone(),
-                                    Some(serde_json::Value::Array(arr)) => arr
-                                        .iter()
-                                        .filter_map(serde_json::Value::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join("/"),
-                                    _ => String::new(),
-                                };
-                                if host.is_empty() {
-                                    format!("/{path}")
-                                } else {
-                                    format!("{proto}://{host}/{path}")
-                                }
-                            });
+                            .map_or_else(
+                                || {
+                                    let proto = uobj
+                                        .get("protocol")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("https");
+                                    let host = match uobj.get("host") {
+                                        Some(serde_json::Value::String(h)) => h.clone(),
+                                        Some(serde_json::Value::Array(arr)) => arr
+                                            .iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join("."),
+                                        _ => String::new(),
+                                    };
+                                    let path = match uobj.get("path") {
+                                        Some(serde_json::Value::String(p)) => p.clone(),
+                                        Some(serde_json::Value::Array(arr)) => arr
+                                            .iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join("/"),
+                                        _ => String::new(),
+                                    };
+                                    if host.is_empty() {
+                                        format!("/{path}")
+                                    } else {
+                                        format!("{proto}://{host}/{path}")
+                                    }
+                                },
+                                ToString::to_string,
+                            );
                         (
                             raw,
                             uobj.get("query").and_then(serde_json::Value::as_array),
@@ -4188,8 +4179,7 @@ fn walk_postman_items(
             // Strip leading `{{baseUrl}}` placeholder if unresolved.
             let stripped = expanded_url
                 .find('/')
-                .map(|idx| &expanded_url[idx..])
-                .unwrap_or("/");
+                .map_or("/", |idx| &expanded_url[idx..]);
             normalize_postman_path_segments(stripped)
         };
 
@@ -4455,7 +4445,7 @@ fn synthesize_from_postman_value(
     source_name: &str,
     val: &serde_json::Value,
     policy: PolicyMode,
-) -> Result<SynthesisBundle, ToolError> {
+) -> SynthesisBundle {
     let title = val
         .get("info")
         .and_then(|i| i.get("name"))
@@ -4476,8 +4466,7 @@ fn synthesize_from_postman_value(
 
     let collection_auth = val
         .get("auth")
-        .map(|a| infer_postman_auth(a, cli_name))
-        .unwrap_or(AuthFlow::None);
+        .map_or(AuthFlow::None, |a| infer_postman_auth(a, cli_name));
 
     let mut ctx = PostmanWalkCtx {
         cli_name,
@@ -4514,7 +4503,7 @@ fn synthesize_from_postman_value(
         });
     }
 
-    Ok(SynthesisBundle {
+    SynthesisBundle {
         target: TargetSpec {
             schema_version: 1,
             cli_name: cli_name.to_string(),
@@ -4531,7 +4520,7 @@ fn synthesize_from_postman_value(
         },
         scrubbed_exchanges: Vec::new(),
         ledger: ctx.ledger,
-    })
+    }
 }
 
 fn strip_proto_comments(src: &str) -> String {
@@ -5135,12 +5124,10 @@ fn infer_asyncapi_auth_flows(
         fallback_keys.sort_by(|a, b| {
             let pa = schemes
                 .get(*a)
-                .map(|s| openapi_scheme_priority(root, s))
-                .unwrap_or(5);
+                .map_or(5, |s| openapi_scheme_priority(root, s));
             let pb = schemes
                 .get(*b)
-                .map(|s| openapi_scheme_priority(root, s))
-                .unwrap_or(5);
+                .map_or(5, |s| openapi_scheme_priority(root, s));
             pa.cmp(&pb).then_with(|| a.cmp(b))
         });
         ordered_keys.extend(fallback_keys);
@@ -5519,8 +5506,10 @@ fn synthesize_from_asyncapi_value(
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("AsyncAPI {action} on channel '{address}'"));
+                .map_or_else(
+                    || format!("AsyncAPI {action} on channel '{address}'"),
+                    ToString::to_string,
+                );
 
             let mut params = extract_asyncapi_channel_params(val, ch_obj, &path_template);
             let mut seen_flags: BTreeSet<String> =
@@ -5603,8 +5592,10 @@ fn synthesize_from_asyncapi_value(
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("AsyncAPI {action} on channel '{address}'"));
+                    .map_or_else(
+                        || format!("AsyncAPI {action} on channel '{address}'"),
+                        ToString::to_string,
+                    );
 
                 let mut params = extract_asyncapi_channel_params(val, ch, &path_template);
                 let mut seen_flags: BTreeSet<String> =
@@ -5654,8 +5645,10 @@ fn synthesize_from_asyncapi_value(
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("Subscribe to AsyncAPI channel '{address}'"));
+                    .map_or_else(
+                        || format!("Subscribe to AsyncAPI channel '{address}'"),
+                        ToString::to_string,
+                    );
                 let params = extract_asyncapi_channel_params(val, ch, &path_template);
                 let rec = EvidenceRecord::new(
                     SourceKind::OpenApi,
@@ -6019,8 +6012,7 @@ pub fn synthesize_from_wsdl(
                         .attrs
                         .get("type")
                         .or_else(|| ev.attrs.get("element"))
-                        .map(String::as_str)
-                        .unwrap_or("string");
+                        .map_or("string", String::as_str);
                     let (_, ty_local) = split_xml_qname(raw_ty);
                     let param_type = match ty_local.as_str() {
                         "int" | "integer" | "long" | "short" => "integer",

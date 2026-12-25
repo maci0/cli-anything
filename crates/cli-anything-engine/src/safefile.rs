@@ -65,9 +65,27 @@ const UNIX_OPEN_REGULAR_FLAGS: i32 = 0o0100000 | 0o0004000 | 0o2000000; // O_NOF
 
 #[cfg(all(
     target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "arm"))
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    )
 ))]
 const UNIX_OPEN_REGULAR_FLAGS: i32 = 0o0400000 | 0o0004000 | 0o2000000; // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    ))
+))]
+const UNIX_OPEN_REGULAR_FLAGS: i32 = 0;
 
 #[cfg(target_os = "macos")]
 const UNIX_OPEN_REGULAR_FLAGS: i32 = 0x0100 | 0x0004 | 0x1000000; // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
@@ -488,37 +506,12 @@ pub fn atomic_write_checked(path: &Path, bytes: &[u8], mode_600: bool) -> Result
 ///
 /// Enforces mutual exclusion both across threads within the same process (via a
 /// realpath-keyed `Mutex<BTreeSet<PathBuf>>` registry) and across processes (via an
-/// `0o600` `create_new(true)` lockfile). Releases both automatically on [`Drop`].
+/// `0o600` advisory OS file lock via [`File::try_lock`]). Releases both automatically
+/// on [`Drop`].
 #[derive(Debug)]
 pub struct WorkspaceLock {
     lock_path: PathBuf,
-}
-
-fn is_stale_lockfile(lock_path: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if !Path::new("/proc").is_dir() {
-            return false;
-        }
-        let Ok(bytes) = read_regular_bounded(lock_path, 64) else {
-            return false;
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return false;
-        };
-        let Ok(pid) = text.trim().parse::<u32>() else {
-            return false;
-        };
-        if pid == 0 || pid == std::process::id() {
-            return false;
-        }
-        !Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = lock_path;
-        false
-    }
+    _file: File,
 }
 
 fn release_registry_entry(lock_path: &Path) {
@@ -534,6 +527,8 @@ impl WorkspaceLock {
     /// Returns [`LockError::Busy`] (exit code `75` / `EX_TEMPFAIL`) when the workspace
     /// is already locked in-process or by another live process.
     pub fn acquire(ws_dir: &Path) -> Result<Self, LockError> {
+        use std::io::{Seek, SeekFrom};
+
         fs::create_dir_all(ws_dir).map_err(|source| LockError::Io {
             path: ws_dir.to_path_buf(),
             source,
@@ -552,51 +547,123 @@ impl WorkspaceLock {
         }
 
         let mut open_opts = OpenOptions::new();
-        open_opts.write(true).create_new(true);
+        open_opts.read(true).write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             open_opts.mode(0o600);
+            if UNIX_OPEN_REGULAR_FLAGS != 0 {
+                open_opts.custom_flags(UNIX_OPEN_REGULAR_FLAGS);
+            }
         }
 
-        let mut file = match open_opts.open(&lock_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if is_stale_lockfile(&lock_path) && fs::remove_file(&lock_path).is_ok() {
-                    match open_opts.open(&lock_path) {
-                        Ok(f) => f,
-                        Err(e2) if e2.kind() == io::ErrorKind::AlreadyExists => {
-                            release_registry_entry(&lock_path);
-                            return Err(LockError::Busy { path: lock_path });
-                        }
-                        Err(source) => {
-                            release_registry_entry(&lock_path);
-                            return Err(LockError::Io {
-                                path: lock_path,
-                                source,
-                            });
-                        }
+        let mut locked_file = None;
+        for _ in 0..8 {
+            #[cfg(unix)]
+            if UNIX_OPEN_REGULAR_FLAGS == 0 {
+                match fs::symlink_metadata(&lock_path) {
+                    Ok(meta) if !meta.file_type().is_file() => {
+                        release_registry_entry(&lock_path);
+                        return Err(LockError::Io {
+                            path: lock_path,
+                            source: io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "refusing to lock non-regular file or symlink",
+                            ),
+                        });
                     }
-                } else {
-                    release_registry_entry(&lock_path);
-                    return Err(LockError::Busy { path: lock_path });
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        release_registry_entry(&lock_path);
+                        return Err(LockError::Io {
+                            path: lock_path,
+                            source,
+                        });
+                    }
                 }
             }
-            Err(source) => {
+
+            let file = match open_opts.open(&lock_path) {
+                Ok(f) => f,
+                Err(source) => {
+                    release_registry_entry(&lock_path);
+                    return Err(LockError::Io {
+                        path: lock_path,
+                        source,
+                    });
+                }
+            };
+
+            let fd_meta = match file.metadata() {
+                Ok(m) => m,
+                Err(source) => {
+                    release_registry_entry(&lock_path);
+                    return Err(LockError::Io {
+                        path: lock_path,
+                        source,
+                    });
+                }
+            };
+            if !fd_meta.file_type().is_file() {
                 release_registry_entry(&lock_path);
                 return Err(LockError::Io {
                     path: lock_path,
-                    source,
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to lock non-regular file",
+                    ),
                 });
             }
+
+            match file.try_lock() {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        match fs::symlink_metadata(&lock_path) {
+                            Ok(path_meta)
+                                if path_meta.dev() == fd_meta.dev()
+                                    && path_meta.ino() == fd_meta.ino() => {}
+                            Ok(_) => continue,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(source) => {
+                                release_registry_entry(&lock_path);
+                                return Err(LockError::Io {
+                                    path: lock_path,
+                                    source,
+                                });
+                            }
+                        }
+                    }
+                    locked_file = Some(file);
+                    break;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    release_registry_entry(&lock_path);
+                    return Err(LockError::Busy { path: lock_path });
+                }
+                Err(std::fs::TryLockError::Error(source)) => {
+                    release_registry_entry(&lock_path);
+                    return Err(LockError::Io {
+                        path: lock_path,
+                        source,
+                    });
+                }
+            }
+        }
+
+        let Some(mut file) = locked_file else {
+            release_registry_entry(&lock_path);
+            return Err(LockError::Busy { path: lock_path });
         };
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if let Err(source) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-                drop(file);
                 let _ = fs::remove_file(&lock_path);
+                drop(file);
                 release_registry_entry(&lock_path);
                 return Err(LockError::Io {
                     path: lock_path,
@@ -605,12 +672,14 @@ impl WorkspaceLock {
             }
         }
 
-        // Ephemeral advisory lockfile (unlinked on Drop); page-cache write is immediately visible
-        // to concurrent processes and crash recovery cleans up dead-PID lockfiles via is_stale_lockfile.
         let pid_line = format!("{}\n", std::process::id());
-        if let Err(source) = file.write_all(pid_line.as_bytes()) {
-            drop(file);
+        if let Err(source) = file
+            .set_len(0)
+            .and_then(|()| file.seek(SeekFrom::Start(0)))
+            .and_then(|_| file.write_all(pid_line.as_bytes()))
+        {
             let _ = fs::remove_file(&lock_path);
+            drop(file);
             release_registry_entry(&lock_path);
             return Err(LockError::Io {
                 path: lock_path,
@@ -618,7 +687,10 @@ impl WorkspaceLock {
             });
         }
 
-        Ok(Self { lock_path })
+        Ok(Self {
+            lock_path,
+            _file: file,
+        })
     }
 
     /// Returns the filesystem path of the held lockfile.
@@ -902,6 +974,13 @@ mod tests {
         let lock2 = WorkspaceLock::acquire(&ws).unwrap();
         assert!(lock2.lock_path().is_file());
         drop(lock2);
+        assert!(!ws.join(".cli-anything.lock").exists());
+
+        // Simulate a crashed process that left an unlocked .cli-anything.lock behind.
+        fs::write(ws.join(".cli-anything.lock"), b"999999\n").unwrap();
+        let recovered = WorkspaceLock::acquire(&ws).unwrap();
+        assert!(recovered.lock_path().is_file());
+        drop(recovered);
         assert!(!ws.join(".cli-anything.lock").exists());
 
         let _ = fs::remove_dir_all(&dir);

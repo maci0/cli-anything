@@ -118,7 +118,7 @@ fn fit_constant(samples: &[(f64, f64)], tolerance: f64) -> Option<NumericFormula
             max_y = y;
         }
     }
-    let raw_c = 0.5 * (min_y + max_y);
+    let raw_c = min_y + 0.5 * (max_y - min_y);
     let (c, err) = snap_if_valid([raw_c], tolerance, |coeffs| {
         max_error(samples, |_| coeffs[0])
     });
@@ -402,7 +402,12 @@ fn format_number(v: f64) -> String {
         format!("{}", normalized.round() as i64)
     } else {
         let s = format!("{normalized:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" {
+            "0".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
     }
 }
 
@@ -749,12 +754,11 @@ fn recover_numeric_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Reco
         return;
     }
 
-    let mut emitted_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-
     for records in by_route.values() {
         if records.len() < 2 {
             continue;
         }
+        let mut emitted_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
         let mut all_keys: BTreeSet<&str> = BTreeSet::new();
         for rec in records {
             for k in rec.keys() {
@@ -768,7 +772,7 @@ fn recover_numeric_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Reco
                 let k_a = keys[i];
                 let k_b = keys[j];
                 let (src_key, dst_key) = choose_numeric_direction(k_a, k_b);
-                if emitted_pairs.contains(&(src_key.to_owned(), dst_key.to_owned())) {
+                if emitted_pairs.contains(&(src_key, dst_key)) {
                     continue;
                 }
 
@@ -785,7 +789,7 @@ fn recover_numeric_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Reco
                 }
 
                 if let Some(formula) = infer_numeric_formula(&samples, DEFAULT_NUMERIC_TOLERANCE) {
-                    emitted_pairs.insert((src_key.to_owned(), dst_key.to_owned()));
+                    emitted_pairs.insert((src_key, dst_key));
                     out.push(RecoveredRule {
                         tier: ResolutionTier::SymbolicRegression,
                         source: src_key.to_owned(),
@@ -1391,5 +1395,28 @@ mod tests {
             })
             .expect("should recover csrf cookie -> x-csrf-token identity rule");
         assert_eq!(csrf_rule.expression, "x");
+    }
+
+    #[test]
+    fn symbolic_regressions_constant_overflow_neg_zero_and_per_route_pairs() {
+        // 15a. fit_constant does not overflow near f64::MAX.
+        let big = 1.0e308_f64;
+        let f = fit_constant(&[(1.0, big), (2.0, big)], 1e-6).expect("constant fit should succeed");
+        assert!(f.coefficients[0].is_finite());
+
+        // 15b. format_number normalizes tiny negative numbers that round to -0.000000 -> "0".
+        assert_eq!(format_number(-1e-7), "0");
+
+        // 15c. emitted_pairs is scoped per-route so two routes with the same keys both emit rules.
+        let a1 = make_exchange("a1", "GET", "https://api.example.com/route-a?x=1&y=2", vec![], vec![], WireBody::Empty);
+        let a2 = make_exchange("a2", "GET", "https://api.example.com/route-a?x=2&y=4", vec![], vec![], WireBody::Empty);
+        let b1 = make_exchange("b1", "GET", "https://api.example.com/route-b?x=1&y=3", vec![], vec![], WireBody::Empty);
+        let b2 = make_exchange("b2", "GET", "https://api.example.com/route-b?x=2&y=6", vec![], vec![], WireBody::Empty);
+        let rules = recover_exchange_rules(&[a1, a2, b1, b2]);
+        let xy_rules: Vec<_> = rules
+            .iter()
+            .filter(|r| r.source == "query:x" && r.target == "query:y")
+            .collect();
+        assert_eq!(xy_rules.len(), 2, "expected one rule per route: {xy_rules:?}");
     }
 }

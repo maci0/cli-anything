@@ -41,39 +41,95 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreId {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Semver {
     triple: [u64; 3],
-    prerelease: bool,
+    prerelease: Vec<PreId>,
 }
 
 fn bare_version(v: &str) -> &str {
     v.strip_prefix('v').unwrap_or(v)
 }
 
-/// Strictly parses `major[.minor[.patch]]` with optional `-pre` or `+build` suffix.
-/// Digits only (refuses `_` or `+` inside numeric components).
+fn parse_u64_digits(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let mut acc = 0u64;
+    for b in part.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let d = u64::from(b - b'0');
+        acc = acc.checked_mul(10)?.checked_add(d)?;
+    }
+    Some(acc)
+}
+
+/// Strictly parses `major[.minor[.patch]]` with optional `-pre` and/or `+build` suffix
+/// per SemVer 2.0.0. Rejects empty suffixes after `-` or `+` and non-digit core components.
 fn parse_version(raw: &str) -> Option<Semver> {
     let v = bare_version(raw.trim());
     if v.is_empty() {
         return None;
     }
-    let cut = v.find(['-', '+']).unwrap_or(v.len());
-    let prerelease = cut < v.len() && v.as_bytes()[cut] == b'-';
-    let mut triple = [0u64; 3];
-    for (count, part) in v[..cut].split('.').enumerate() {
-        if count >= 3 || part.is_empty() {
+
+    let before_build = if let Some((head, build)) = v.split_once('+') {
+        if build.is_empty()
+            || build.split('.').any(|seg| {
+                seg.is_empty()
+                    || !seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
             return None;
         }
-        let mut acc = 0u64;
-        for b in part.bytes() {
-            if !b.is_ascii_digit() {
+        head
+    } else {
+        v
+    };
+
+    let (core, prerelease) = if let Some((head, pre)) = before_build.split_once('-') {
+        if pre.is_empty() {
+            return None;
+        }
+        let mut ids = Vec::new();
+        for seg in pre.split('.') {
+            if seg.is_empty()
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
                 return None;
             }
-            let d = u64::from(b - b'0');
-            acc = acc.checked_mul(10)?.checked_add(d)?;
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                ids.push(PreId::Numeric(parse_u64_digits(seg)?));
+            } else {
+                ids.push(PreId::AlphaNum(seg.to_string()));
+            }
         }
-        triple[count] = acc;
+        (head, ids)
+    } else {
+        (before_build, Vec::new())
+    };
+
+    if core.is_empty() {
+        return None;
+    }
+
+    let mut triple = [0u64; 3];
+    for (count, part) in core.split('.').enumerate() {
+        if count >= 3 {
+            return None;
+        }
+        triple[count] = parse_u64_digits(part)?;
     }
     Some(Semver { triple, prerelease })
 }
@@ -81,24 +137,38 @@ fn parse_version(raw: &str) -> Option<Semver> {
 /// Returns `true` if `latest` is strictly newer than `running`.
 pub fn is_newer_release(running: &str, latest: &str) -> bool {
     match (parse_version(running), parse_version(latest)) {
-        (Some(a), Some(b)) => compare_semver(a, b) == Ordering::Less,
+        (Some(a), Some(b)) => compare_semver(&a, &b) == Ordering::Less,
         _ => bare_version(running.trim()) != bare_version(latest.trim()),
     }
 }
 
-fn compare_semver(a: Semver, b: Semver) -> Ordering {
+fn compare_semver(a: &Semver, b: &Semver) -> Ordering {
     for (x, y) in a.triple.iter().zip(b.triple.iter()) {
         match x.cmp(y) {
             Ordering::Equal => {}
             ord => return ord,
         }
     }
-    // Pre-release sorts below its own release triple.
-    match (a.prerelease, b.prerelease) {
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        _ => Ordering::Equal,
+    // SemVer 2.0.0 §11.3: a normal version has higher precedence than a pre-release version.
+    match (a.prerelease.is_empty(), b.prerelease.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
     }
+    // SemVer 2.0.0 §11.4: compare dot-separated pre-release identifiers left to right.
+    for (x, y) in a.prerelease.iter().zip(b.prerelease.iter()) {
+        let ord = match (x, y) {
+            (PreId::Numeric(nx), PreId::Numeric(ny)) => nx.cmp(ny),
+            (PreId::Numeric(_), PreId::AlphaNum(_)) => Ordering::Less,
+            (PreId::AlphaNum(_), PreId::Numeric(_)) => Ordering::Greater,
+            (PreId::AlphaNum(sx), PreId::AlphaNum(sy)) => sx.cmp(sy),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.prerelease.len().cmp(&b.prerelease.len())
 }
 
 fn validate_repo(repo: &str) -> Result<&str, ToolError> {
@@ -111,6 +181,7 @@ fn validate_repo(repo: &str) -> Result<&str, ToolError> {
     };
     let valid_seg = |s: &str| {
         !s.is_empty()
+            && s != "."
             && !s.contains("..")
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -127,6 +198,7 @@ fn validate_repo(repo: &str) -> Result<&str, ToolError> {
 fn validate_tag(tag: &str) -> Result<String, ToolError> {
     let trimmed = tag.trim();
     if trimmed.is_empty()
+        || trimmed == "."
         || trimmed.contains("..")
         || !trimmed
             .bytes()
@@ -196,6 +268,8 @@ fn curl_get_bytes(url: &str, accept: Option<&str>, max_bytes: usize) -> Result<V
         "--proto",
         "=https",
         "--tlsv1.2",
+        "--max-redirs",
+        "5",
         "--connect-timeout",
         "15",
         "--max-time",
@@ -208,6 +282,7 @@ fn curl_get_bytes(url: &str, accept: Option<&str>, max_bytes: usize) -> Result<V
     if let Some(acc) = accept {
         cmd.args(["-H", &format!("Accept: {acc}")]);
     }
+    cmd.arg("--");
     cmd.arg(url);
 
     let output = cmd.output().map_err(|e| {
@@ -250,28 +325,61 @@ fn atomic_replace_executable(target_exe: &Path, new_bytes: &[u8]) -> Result<(), 
             format!("cannot resolve parent directory for '{}'", target_exe.display()),
         )
     })?;
-    let tmp_name = format!(
-        ".{BIN_NAME}.update.{}.tmp",
-        std::process::id()
-    );
-    let tmp_path = parent.join(tmp_name);
 
-    let write_res = (|| -> Result<(), std::io::Error> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for attempt in 0..64u32 {
+        let tmp_name = format!(".{BIN_NAME}.update.{pid}.{nanos}.{attempt}.tmp");
+        let candidate = parent.join(tmp_name);
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o755);
         }
-        let mut file = opts.open(&tmp_path)?;
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(ToolError::new(
+                    ErrorKind::Internal,
+                    format!(
+                        "failed to stage executable replacement for '{}': {e}",
+                        target_exe.display()
+                    ),
+                )
+                .with_hint("Check write permissions on the install directory or run install.sh"));
+            }
+        }
+    }
+
+    let Some((tmp_path, mut file)) = created else {
+        return Err(ToolError::new(
+            ErrorKind::Internal,
+            format!(
+                "failed to allocate unique temp file in '{}' after 64 attempts",
+                parent.display()
+            ),
+        ));
+    };
+
+    let write_res = (|| -> Result<(), std::io::Error> {
         file.write_all(new_bytes)?;
         file.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
         }
+        drop(file);
         fs::rename(&tmp_path, target_exe)?;
         Ok(())
     })();
@@ -396,7 +504,15 @@ pub fn run_update(
             format!("cannot resolve running executable path: {e}"),
         )
     })?;
-    let canonical_exe = fs::canonicalize(&exe_path).unwrap_or(exe_path);
+    let canonical_exe = fs::canonicalize(&exe_path).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!(
+                "cannot canonicalize running executable path '{}': {e}",
+                exe_path.display()
+            ),
+        )
+    })?;
     atomic_replace_executable(&canonical_exe, &binary_bytes)?;
 
     Ok(UpdateReport {
@@ -443,6 +559,31 @@ mod tests {
     }
 
     #[test]
+    fn semver_prerelease_precedence_and_empty_suffix_rejection() {
+        // SemVer 2.0.0 §11 pre-release identifier comparison
+        assert!(is_newer_release("0.5.0-rc.1", "0.5.0-rc.2"));
+        assert!(is_newer_release("0.5.0-rc.2", "0.5.0-rc.10"));
+        assert!(is_newer_release("0.5.0-rc.2", "0.5.0"));
+        assert!(!is_newer_release("0.5.0-rc.2", "0.5.0-rc.1"));
+        assert!(!is_newer_release("0.5.0", "0.5.0-rc.1"));
+        assert!(is_newer_release("1.0.0-alpha", "1.0.0-alpha.1"));
+        assert!(is_newer_release("1.0.0-alpha.1", "1.0.0-alpha.beta"));
+        assert!(is_newer_release("1.0.0-alpha.beta", "1.0.0-beta"));
+        assert!(is_newer_release("1.0.0-beta.2", "1.0.0-beta.11"));
+        assert!(is_newer_release("1.0.0-1", "1.0.0-alpha"));
+        // Build metadata does not affect precedence
+        assert!(!is_newer_release("0.5.0+build.1", "0.5.0+build.2"));
+        assert!(is_newer_release("0.5.0-rc.1+build.1", "0.5.0-rc.2+build.1"));
+
+        // Reject empty suffixes after '-' or '+'
+        assert!(parse_version("0.5.0-").is_none());
+        assert!(parse_version("0.5.0+").is_none());
+        assert!(parse_version("0.5.0-rc.1+").is_none());
+        assert!(parse_version("0.5.0-rc..1").is_none());
+        assert!(parse_version("0.5.0+build..1").is_none());
+    }
+
+    #[test]
     fn checksum_parser_matches_exact_asset_and_rejects_malformed() {
         let valid_hash = "a".repeat(64);
         let body = format!("{valid_hash}  cli-anything-linux-x86_64\nnotahash  other\n");
@@ -459,8 +600,11 @@ mod tests {
         assert!(validate_repo("maci0/cli-anything").is_ok());
         assert!(validate_repo("../evil/repo").is_err());
         assert!(validate_repo("just-one").is_err());
+        assert!(validate_repo("./repo").is_err());
+        assert!(validate_repo("owner/.").is_err());
         assert_eq!(validate_tag("0.5.0").ok().as_deref(), Some("v0.5.0"));
         assert_eq!(validate_tag("v0.5.0").ok().as_deref(), Some("v0.5.0"));
         assert!(validate_tag("../v0.5.0").is_err());
+        assert!(validate_tag(".").is_err());
     }
 }

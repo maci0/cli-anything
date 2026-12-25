@@ -99,8 +99,7 @@ pub fn parse_pcap_bytes(source_name: &str, data: &[u8]) -> Result<Vec<WireExchan
         }
         let resp_stream = streams
             .get(&flow_key.reverse())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .map_or(&[][..], Vec::as_slice);
 
         let parsed_reqs = parse_http1_requests_from_stream(req_stream);
         let parsed_resps = parse_http1_responses_from_stream(resp_stream);
@@ -127,8 +126,7 @@ pub fn parse_pcap_bytes(source_name: &str, data: &[u8]) -> Result<Vec<WireExchan
             );
             let host = req
                 .header_ci("host")
-                .map(ToString::to_string)
-                .unwrap_or(dst_host);
+                .map_or(dst_host, ToString::to_string);
             let full_url = if req.url.starts_with("http://") || req.url.starts_with("https://") {
                 req.url.clone()
             } else {
@@ -520,8 +518,7 @@ fn parse_http1_responses_from_stream(stream: &[u8]) -> Vec<WireResponse> {
             .map(|h| h.value.as_str());
         let body = decode_wire_body(&decoded, ct);
         let stream_frames = if ct
-            .map(|c| c.to_ascii_lowercase().contains("text/event-stream"))
-            .unwrap_or(false)
+            .is_some_and(|c| c.to_ascii_lowercase().contains("text/event-stream"))
         {
             parse_sse_frames(&String::from_utf8_lossy(&decoded))
         } else {

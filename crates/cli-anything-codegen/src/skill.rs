@@ -138,10 +138,7 @@ pub fn lint_skill(
     }
 
     // SKL002: Frontmatter description word cap.
-    let description_words = fm_description
-        .as_deref()
-        .map(count_words)
-        .unwrap_or(0);
+    let description_words = fm_description.as_deref().map_or(0, count_words);
     if description_words > budget.max_description_words {
         findings.push(SkillLintFinding {
             code: "SKL002".to_string(),
@@ -213,8 +210,7 @@ pub fn lint_skill(
     if !mentions_schema {
         let expected = cli_candidates
             .first()
-            .map(|c| format!("`{c} schema`"))
-            .unwrap_or_else(|| "`<cli> schema`".to_string());
+            .map_or_else(|| "`<cli> schema`".to_string(), |c| format!("`{c} schema`"));
         findings.push(SkillLintFinding {
             code: "SKL005".to_string(),
             severity: Severity::Error,
@@ -1057,8 +1053,7 @@ fn normalize_table_command_cell(cell: &str, cli_name: &str) -> Option<String> {
     let without_cli = stripped
         .strip_prefix(cli_name)
         .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        .map(str::trim_start)
-        .unwrap_or(stripped);
+        .map_or(stripped, str::trim_start);
 
     let mut parts = Vec::new();
     for tok in without_cli.split_whitespace() {
@@ -1087,14 +1082,17 @@ fn extract_recipe_unknown_commands(
     valid_cmds: &HashSet<&str>,
 ) -> Vec<String> {
     let mut unknown = Vec::new();
+    let mut in_any_fence = false;
     let mut in_shell_fence = false;
 
     for line in body.lines() {
         let trimmed = line.trim();
         if let Some(lang) = trimmed.strip_prefix("```") {
-            if in_shell_fence {
+            if in_any_fence {
+                in_any_fence = false;
                 in_shell_fence = false;
             } else {
+                in_any_fence = true;
                 let lang = lang.trim().to_ascii_lowercase();
                 in_shell_fence =
                     lang.is_empty() || matches!(lang.as_str(), "sh" | "bash" | "shell" | "zsh");
@@ -1442,13 +1440,16 @@ fn check_recipe_safety(
         })
         .unwrap_or_default();
 
+    let mut in_any_fence = false;
     let mut in_shell_fence = false;
     for line in body.lines() {
         let trimmed = line.trim();
         if let Some(lang) = trimmed.strip_prefix("```") {
-            if in_shell_fence {
+            if in_any_fence {
+                in_any_fence = false;
                 in_shell_fence = false;
             } else {
+                in_any_fence = true;
                 let lang = lang.trim().to_ascii_lowercase();
                 in_shell_fence =
                     lang.is_empty() || matches!(lang.as_str(), "sh" | "bash" | "shell" | "zsh");
@@ -1936,6 +1937,32 @@ mod tests {
                 .any(|f| f.code == "SKL013" && f.severity == Severity::Error),
             "expected SKL013 error for hallucinated backtick command: {:?}",
             bad.findings
+        );
+    }
+
+    #[test]
+    fn non_shell_fence_closing_does_not_invert_shell_fence_state() {
+        let spec = sample_clispec();
+        let md = concat!(
+            "---\n",
+            "name: acme\n",
+            "description: Use when managing Acme items via CLI.\n",
+            "---\n",
+            "# acme\n",
+            "Run `acme schema` for introspection.\n\n",
+            "```json\n",
+            "{\"ok\": true}\n",
+            "```\n\n",
+            "acme nonexistent-prose-command --token supersecret\n\n",
+            "```sh\n",
+            "acme items list\n",
+            "```\n",
+        );
+        let report = lint_skill(md, Some(&spec), &SkillBudget::default());
+        assert!(
+            !report.findings.iter().any(|f| f.code == "SKL006" || f.code == "SKL009"),
+            "prose after ```json``` closing fence must not be parsed as shell recipe: {:?}",
+            report.findings
         );
     }
 }

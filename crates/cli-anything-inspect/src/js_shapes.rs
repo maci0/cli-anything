@@ -978,31 +978,40 @@ struct Walker<'p, 'a, 's, 'c> {
 }
 
 impl<'p, 'a> Walker<'p, 'a, '_, '_> {
-    fn lookup_val(&self, name: &str, depth: usize) -> Option<Val> {
-        let binding = self.scopes.iter().rev().find_map(|s| s.vars.get(name))?;
+    fn lookup_val(&self, name: &str, depth: usize, scope_limit: usize) -> Option<Val> {
+        let limit = scope_limit.min(self.scopes.len());
+        let (idx, binding) = self.scopes[..limit]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, s)| s.vars.get(name).map(|b| (i, b)))?;
         match &binding.val {
             BindingVal::Eager(v) => Some(v.clone()),
             BindingVal::Lazy(expr) => {
                 if depth >= MAX_DEPTH {
                     Some(Val::Unknown)
                 } else {
-                    Some(self.eval(expr, depth + 1))
+                    Some(self.eval_in(expr, depth + 1, idx + 1))
                 }
             }
         }
     }
 
     fn lookup_fn(&self, name: &str) -> Option<FnId> {
-        match self.scopes.iter().rev().find_map(|s| s.vars.get(name)) {
-            Some(Binding {
-                val: BindingVal::Eager(Val::Func(f)),
-                ..
-            }) => Some(*f),
+        match self.lookup_val(name, 0, self.scopes.len()) {
+            Some(Val::Func(f)) => Some(f),
             _ => None,
         }
     }
 
     fn bind(&mut self, name: &'a str, val: Val) {
+        if self
+            .scopes
+            .last()
+            .is_some_and(|s| s.vars.contains_key(name))
+        {
+            self.force_all_lazy();
+        }
         let cond_depth = self.cond_depth;
         if let Some(scope) = self.scopes.last_mut() {
             scope.vars.insert(
@@ -1016,6 +1025,25 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     }
 
     fn bind_lazy(&mut self, name: &'a str, expr: &'p Expression<'a>) {
+        if self
+            .scopes
+            .last()
+            .is_some_and(|s| s.vars.contains_key(name))
+        {
+            self.force_all_lazy();
+            let evaluated = self.eval(expr, 0);
+            let cond_depth = self.cond_depth;
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.vars.insert(
+                    name,
+                    Binding {
+                        val: BindingVal::Eager(evaluated),
+                        cond_depth,
+                    },
+                );
+            }
+            return;
+        }
         let cond_depth = self.cond_depth;
         if let Some(scope) = self.scopes.last_mut() {
             scope.vars.insert(
@@ -1052,7 +1080,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     .collect(),
             };
             for (k, expr) in lazy_items {
-                let evaluated = self.eval(expr, 0);
+                let evaluated = self.eval_in(expr, 0, idx + 1);
                 if let Some(binding) = self.scopes[idx].vars.get_mut(k) {
                     binding.val = BindingVal::Eager(evaluated);
                 }
@@ -1069,7 +1097,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             BindingVal::Eager(_) => None,
         };
         if let Some(expr) = lazy_expr {
-            let evaluated = self.eval(expr, 0);
+            let evaluated = self.eval_in(expr, 0, idx + 1);
             if let Some(binding) = self.scopes[idx].vars.get_mut(name) {
                 binding.val = BindingVal::Eager(evaluated);
             }
@@ -1097,7 +1125,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 .unwrap_or_default();
             for (name, local) in pending {
                 if !self.out.exports.contains_key(name.as_ref())
-                    && let Some(val) = self.lookup_val(local, 0)
+                    && let Some(val) = self.lookup_val(local, 0, self.scopes.len())
                 {
                     self.out.exports.insert(name.into_owned(), val);
                 }
@@ -1213,6 +1241,10 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     }
 
     fn eval(&self, expr: &Expression<'_>, depth: usize) -> Val {
+        self.eval_in(expr, depth, self.scopes.len())
+    }
+
+    fn eval_in(&self, expr: &Expression<'_>, depth: usize, scope_limit: usize) -> Val {
         if depth > MAX_DEPTH {
             return Val::Unknown;
         }
@@ -1229,7 +1261,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 }
             }
             Expression::Identifier(id) if id.name == "undefined" => Val::Lit(Value::Null),
-            Expression::Identifier(id) => self.lookup_val(id.name.as_str(), depth).unwrap_or(Val::Unknown),
+            Expression::Identifier(id) => self
+                .lookup_val(id.name.as_str(), depth, scope_limit)
+                .unwrap_or(Val::Unknown),
             Expression::TemplateLiteral(t) => {
                 let mut parts = Vec::with_capacity(t.quasis.len() + t.expressions.len());
                 for (i, quasi) in t.quasis.iter().enumerate() {
@@ -1238,29 +1272,38 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                         parts.push(Part::Text(text.to_string()));
                     }
                     if let Some(e) = t.expressions.get(i) {
-                        parts.push(Part::Dyn(placeholder_name(e), self.eval(e, next)));
+                        parts.push(Part::Dyn(
+                            placeholder_name(e),
+                            self.eval_in(e, next, scope_limit),
+                        ));
                     }
                 }
                 simplify_template(parts)
             }
-            Expression::ParenthesizedExpression(p) => self.eval(&p.expression, next),
-            Expression::TSAsExpression(t) => self.eval(&t.expression, next),
-            Expression::TSSatisfiesExpression(t) => self.eval(&t.expression, next),
-            Expression::TSNonNullExpression(t) => self.eval(&t.expression, next),
-            Expression::AwaitExpression(a) => self.eval(&a.argument, next),
-            Expression::SequenceExpression(s) => {
-                s.expressions.last().map_or(Val::Unknown, |e| self.eval(e, next))
+            Expression::ParenthesizedExpression(p) => {
+                self.eval_in(&p.expression, next, scope_limit)
             }
-            Expression::ConditionalExpression(c) => {
-                choose(self.eval(&c.consequent, next), self.eval(&c.alternate, next))
+            Expression::TSAsExpression(t) => self.eval_in(&t.expression, next, scope_limit),
+            Expression::TSSatisfiesExpression(t) => {
+                self.eval_in(&t.expression, next, scope_limit)
             }
+            Expression::TSNonNullExpression(t) => self.eval_in(&t.expression, next, scope_limit),
+            Expression::AwaitExpression(a) => self.eval_in(&a.argument, next, scope_limit),
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .last()
+                .map_or(Val::Unknown, |e| self.eval_in(e, next, scope_limit)),
+            Expression::ConditionalExpression(c) => choose(
+                self.eval_in(&c.consequent, next, scope_limit),
+                self.eval_in(&c.alternate, next, scope_limit),
+            ),
             Expression::LogicalExpression(l) => {
-                let right = self.eval(&l.right, next);
+                let right = self.eval_in(&l.right, next, scope_limit);
                 if l.operator == oxc_syntax::operator::LogicalOperator::And {
                     // `cond && value`
                     return optional(right);
                 }
-                let left = self.eval(&l.left, next);
+                let left = self.eval_in(&l.left, next, scope_limit);
                 match (&left, &right) {
                     (Val::Unknown, _) => typed(&right),
                     (Val::Param(..) | Val::Opt(_), _) => optional(left),
@@ -1269,7 +1312,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             }
             Expression::UnaryExpression(u) => match u.operator {
                 UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation => {
-                    match self.eval(&u.argument, next) {
+                    match self.eval_in(&u.argument, next, scope_limit) {
                         Val::Lit(Value::Number(n)) if u.operator == UnaryOperator::UnaryNegation => n
                             .as_i64()
                             .map(|i| Val::Lit(json!(-i)))
@@ -1289,8 +1332,8 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             },
             Expression::BinaryExpression(b) => match b.operator {
                 BinaryOperator::Addition => {
-                    let left = self.eval(&b.left, next);
-                    let right = self.eval(&b.right, next);
+                    let left = self.eval_in(&b.left, next, scope_limit);
+                    let right = self.eval_in(&b.right, next, scope_limit);
                     if is_stringy(&left) || is_stringy(&right) {
                         concat(left, placeholder_name(&b.left), right, placeholder_name(&b.right))
                     } else if value_type(&left) != FieldType::Unknown && value_type(&right) != FieldType::Unknown {
@@ -1314,16 +1357,17 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(p) => match property_key(&p.key) {
                             Some(name) if !p.computed => {
-                                let val = self.eval(&p.value, next);
+                                let val = self.eval_in(&p.value, next, scope_limit);
                                 set_field(&mut fields, name, val, false);
                             }
                             _ => open = true,
                         },
                         ObjectPropertyKind::SpreadProperty(s) => {
-                            let (val, conditional) = match self.eval(&s.argument, next) {
-                                Val::Opt(v) => (*v, true),
-                                v => (v, false),
-                            };
+                            let (val, conditional) =
+                                match self.eval_in(&s.argument, next, scope_limit) {
+                                    Val::Opt(v) => (*v, true),
+                                    v => (v, false),
+                                };
                             match val {
                                 Val::Obj { fields: inner, open: inner_open } => {
                                     open |= inner_open;
@@ -1346,7 +1390,10 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                         ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_) => {
                             return Val::Typed(FieldType::Array);
                         }
-                        other => match other.as_expression().map(|e| self.eval(e, next)) {
+                        other => match other
+                            .as_expression()
+                            .map(|e| self.eval_in(e, next, scope_limit))
+                        {
                             Some(Val::Lit(v)) => items.push(v),
                             _ => return Val::Typed(FieldType::Array),
                         },
@@ -1355,24 +1402,29 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 Val::Lit(Value::Array(items))
             }
             Expression::StaticMemberExpression(m) => {
-                self.eval_member(&m.object, m.property.name.as_str(), next)
+                self.eval_member(&m.object, m.property.name.as_str(), next, scope_limit)
             }
-            Expression::ComputedMemberExpression(_) => Val::Unknown,
             Expression::ChainExpression(c) => match &c.expression {
                 ChainElement::StaticMemberExpression(m) => {
-                    self.eval_member(&m.object, m.property.name.as_str(), next)
+                    self.eval_member(&m.object, m.property.name.as_str(), next, scope_limit)
                 }
-                ChainElement::CallExpression(call) => self.eval_call(call, next),
+                ChainElement::CallExpression(call) => self.eval_call(call, next, scope_limit),
                 _ => Val::Unknown,
             },
-            Expression::NewExpression(n) => self.eval_new(n, next),
-            Expression::CallExpression(c) => self.eval_call(c, next),
+            Expression::NewExpression(n) => self.eval_new(n, next, scope_limit),
+            Expression::CallExpression(c) => self.eval_call(c, next, scope_limit),
             _ => Val::Unknown,
         }
     }
 
-    fn eval_member(&self, object: &Expression<'_>, name: &str, depth: usize) -> Val {
-        match self.eval(object, depth) {
+    fn eval_member(
+        &self,
+        object: &Expression<'_>,
+        name: &str,
+        depth: usize,
+        scope_limit: usize,
+    ) -> Val {
+        match self.eval_in(object, depth, scope_limit) {
             Val::Module => Val::Ext(name.to_string()),
             Val::Obj { fields, .. } => fields
                 .into_iter()
@@ -1383,7 +1435,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         }
     }
 
-    fn eval_new(&self, new: &NewExpression<'_>, depth: usize) -> Val {
+    fn eval_new(&self, new: &NewExpression<'_>, depth: usize, scope_limit: usize) -> Val {
         let Some(name) = callee_name(&new.callee) else {
             return Val::Unknown;
         };
@@ -1391,25 +1443,26 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             .arguments
             .first()
             .and_then(Argument::as_expression)
-            .map(|e| self.eval(e, depth));
+            .map(|e| self.eval_in(e, depth, scope_limit));
         match name {
             "FormData" => Val::Form { fields: Vec::new(), open: arg.is_some() },
             "URLSearchParams" => match arg {
                 None => Val::Search { fields: Vec::new(), open: false },
-                Some(Val::Obj { fields, open }) => Val::Search { fields, open },
-                Some(Val::Search { fields, open }) => Val::Search { fields, open },
+                Some(Val::Obj { fields, open } | Val::Search { fields, open }) => {
+                    Val::Search { fields, open }
+                }
                 Some(_) => Val::Search { fields: Vec::new(), open: true },
             },
             _ => Val::Unknown,
         }
     }
 
-    fn eval_call(&self, call: &CallExpression<'_>, depth: usize) -> Val {
+    fn eval_call(&self, call: &CallExpression<'_>, depth: usize, scope_limit: usize) -> Val {
         let arg = |idx: usize| {
             call.arguments
                 .get(idx)
                 .and_then(Argument::as_expression)
-                .map_or(Val::Unknown, |e| self.eval(e, depth))
+                .map_or(Val::Unknown, |e| self.eval_in(e, depth, scope_limit))
         };
         let callee = unwrap_callee(&call.callee);
         if let Expression::StaticMemberExpression(m) = callee {
@@ -1437,7 +1490,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             }
             match name {
                 "toString" => {
-                    return match self.eval(&m.object, depth) {
+                    return match self.eval_in(&m.object, depth, scope_limit) {
                         v @ (Val::Search { .. } | Val::Param(..) | Val::Opt(_)) => v,
                         _ => Val::Typed(FieldType::String),
                     };
@@ -1447,24 +1500,27 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 "getTime" | "valueOf" => return Val::Typed(FieldType::Integer),
                 "map" | "filter" | "slice" | "concat" | "flatMap" => return Val::Typed(FieldType::Array),
                 "digest" if self.slice(call.span).contains("md5") => {
-                    return Val::Md5(Box::new(self.md5_input(&m.object, depth)));
+                    return Val::Md5(Box::new(self.md5_input(&m.object, depth, scope_limit)));
                 }
                 _ => {}
             }
         }
-        match self.eval(callee, depth) {
+        match self.eval_in(callee, depth, scope_limit) {
             Val::Func(id) => {
                 let args: Vec<Val> = call
                     .arguments
                     .iter()
-                    .map(|a| a.as_expression().map_or(Val::Unknown, |e| self.eval(e, depth)))
+                    .map(|a| {
+                        a.as_expression()
+                            .map_or(Val::Unknown, |e| self.eval_in(e, depth, scope_limit))
+                    })
                     .collect();
                 let info = self.out.functions.get(id);
                 if info.is_some_and(|f| f.is_md5) {
                     return Val::Md5(Box::new(args.into_iter().next().unwrap_or(Val::Unknown)));
                 }
                 match info.and_then(|f| f.ret.as_ref()) {
-                    Some(ret) if self.is_url(ret, &args, id) => substitute(ret, id, &args, 0),
+                    Some(ret) if Self::is_url(ret, &args, id) => substitute(ret, id, &args, 0),
                     // Unknown helper around a URL (`withToken("/api/x")`): keep the URL.
                     None => args.into_iter().next().filter(is_url_literal).unwrap_or(Val::Unknown),
                     Some(_) => Val::Unknown,
@@ -1482,16 +1538,16 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         }
     }
 
-    fn is_url(&self, ret: &Val, args: &[Val], id: FnId) -> bool {
+    fn is_url(ret: &Val, args: &[Val], id: FnId) -> bool {
         is_url_literal(&substitute(ret, id, args, 0))
     }
 
     /// `createHash("md5").update(x)` -> `x`
-    fn md5_input(&self, expr: &Expression<'_>, depth: usize) -> Val {
+    fn md5_input(&self, expr: &Expression<'_>, depth: usize, scope_limit: usize) -> Val {
         if let Expression::CallExpression(update) = expr
             && let Some(input) = update.arguments.first().and_then(Argument::as_expression)
         {
-            return self.eval(input, depth);
+            return self.eval_in(input, depth, scope_limit);
         }
         Val::Unknown
     }
@@ -2643,5 +2699,54 @@ mod tests {
         assert!(item.sends_json);
         assert_eq!(field(&item.body, "/done").constant, Some(json!(false)));
         assert!(field(&item.body, "/title").required);
+    }
+
+    #[test]
+    fn lazy_binding_lexical_scope_redeclaration_and_fetch_alias() {
+        // 1. Outer lazy binding must resolve in its defining scope, not be shadowed by inner param.
+        let lexical = r#"
+            const base = "/api/v1";
+            const itemsUrl = base + "/items";
+            async function loadItems(base) {
+                return await fetch(itemsUrl);
+            }
+        "#;
+        let s1 = shapes(&[lexical]);
+        assert!(
+            s1.contains_key("GET /api/v1/items"),
+            "outer lazy binding was shadowed by inner param: {:?}",
+            s1.keys().collect::<Vec<_>>()
+        );
+
+        // 2. Same-scope redeclaration forces prior lazy bindings and avoids self-reference loops.
+        let redecl = r#"
+            var p = "/api";
+            var q = p + "/first";
+            var p = p + "/second";
+            async function run() {
+                await fetch(q);
+                await fetch(p);
+            }
+        "#;
+        let s2 = shapes(&[redecl]);
+        assert!(
+            s2.contains_key("GET /api/first") && s2.contains_key("GET /api/second"),
+            "redeclaration broke lazy bindings: {:?}",
+            s2.keys().collect::<Vec<_>>()
+        );
+
+        // 3. Lazy alias `const fetch = customFetch;` must be seen by lookup_fn in walk_return_statement.
+        let aliased = r#"
+            function customFetch(u) { return u; }
+            const fetch = customFetch;
+            function buildUrl() { return fetch("/api/v1/aliased"); }
+            async function callIt() { return await globalThis.fetch(buildUrl()); }
+        "#;
+        let s3 = shapes(&[aliased]);
+        assert!(
+            s3.contains_key("GET /api/v1/aliased"),
+            "lazy fetch alias was ignored by lookup_fn: {:?}",
+            s3.keys().collect::<Vec<_>>()
+        );
     }
 }

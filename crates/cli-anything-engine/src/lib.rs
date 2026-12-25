@@ -1105,7 +1105,7 @@ mod tests {
         assert!(!ws_a.join("dist/registry-entry.json").exists());
 
         let out_path = dir.join("registry.json");
-        let rep = build_registry_index(&[ws_z.clone(), ws_a.clone()], &out_path).unwrap();
+        let rep = build_registry_index(&[ws_z, ws_a], &out_path).unwrap();
         assert_eq!(rep.entries_count, 2);
         assert_eq!(rep.cli_names, vec!["alpha-cli".to_string(), "zeta-cli".to_string()]);
         assert_eq!(rep.output_path, out_path);
