@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-25
+
+### Changed
+- Multi-core `std::thread::scope` parallelism, L2 cache-tiling, SIMD Teddy prefiltering, string interning, and zero-copy serialization across all hot paths (full measurements and Callgrind floor proofs in `docs/PERFORMANCE.md`):
+  - `wire_redact_scan`: **30.3× faster** vs `v0.5.0` (`4.998 ms → 0.165–0.168 ms`, **`595–606 MB/s`**, `25.84M Ir` = **-96.2% Ir**) via 12-literal `SlimAVX2<2>` Teddy prefilter replacing high-hit `w/W`/`r/R` scans, fused `scrub_privacy_text` home-prefix redaction, 256-byte `BYTE_CLASS` bitmask LUT, and 64-byte signed-`i8` `needs_control_strip`.
+  - `inspect_native_elf` & Android APKs: **93.8× faster** vs `v0.5.0` (`71.798 ms → 0.766 ms` / **`1.31 GB/s`** at 1 MB, `92.38M Ir` = **-89.9% Ir**) via fused 64 KiB L2-hot tiled scanning, borrow-free `lzcnt` backward SWAR expansion, `memchr3` + Teddy marker fusion, multi-core `std::thread::scope` for binaries `>= 2 MiB`, plus parallel multi-DEX/multi-`.so` scanning and parallel DEFLATE decompression in `mobile.rs`.
+  - `inspect_js_bundle`: **5.17× faster** vs `v0.5.0` (`30.287 ms → 5.85–6.00 ms`, **`33.3–34.2 MB/s`**, `582.4M Ir` = **-65.8% Ir**; raw `oxc_parser::Parser::parse` is now **62.2%** of all instructions) via thread-local warm `oxc_allocator::Allocator` reuse, `StrPool` string interning, `FxHashMap`/`FxHashSet`, zero-copy `TempField` finishing, and multi-core `std::thread::scope` bundle analysis with deterministic `FnId`/`StrId` rebasing.
+  - `codegen_and_lint`: **-80.9% Callgrind instructions** vs `v0.5.0` (`402.76M Ir → 76.98M Ir`, `7.651 ms → 2.61–2.77 ms`) via single-pass `render_enriched_specs_from_target`, arena `String` buffers, and zero-copy `.rodata` `GENERATED_RUNTIME_RS` writes.
+  - `cli-anything schema`: **-72.7% Callgrind instructions** (`4.25M Ir → 1.16M Ir`, user-space `main` `0.60M Ir` vs `0.44M Ir` `ld-linux` floor; `p50` `4.45 ms → 2.89 ms`) via zero-clap direct `render_clispec_json_pretty` fast path.
+
 ## [0.7.1] - 2026-12-25
 
 ### Security

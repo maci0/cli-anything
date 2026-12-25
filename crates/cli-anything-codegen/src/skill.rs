@@ -329,6 +329,14 @@ pub fn lint_skill_against_clispec(skill_md: &str, spec: &CliSpecDocument) -> Ski
 /// Compiles a [`TargetSpec`] and its [`CliSpecDocument`] into an ultra-terse,
 /// budget-verified `SKILL.md` (`<= 175` words, zero errors/warnings under [`lint_skill`]).
 pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> String {
+    render_minimal_skill_inner(target, Some(spec))
+}
+
+pub(crate) fn render_minimal_skill_for_target(target: &TargetSpec) -> String {
+    render_minimal_skill_inner(target, None)
+}
+
+fn render_minimal_skill_inner(target: &TargetSpec, spec: Option<&CliSpecDocument>) -> String {
     let skill_name = sanitize_kebab_name(&target.cli_name);
     let cli = &target.cli_name;
     let env_prefix = env_var_prefix(cli);
@@ -378,14 +386,21 @@ pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> Stri
         table_rows.push_str("| `doctor` | read | check readiness |\n");
         table_rows.push_str("| `schema` | read | print clispec v0.3 |\n");
     } else {
-        let spec_cmd_names: std::collections::HashSet<&str> =
-            spec.commands.iter().map(|c| c.name.as_str()).collect();
-        let mut seen = BTreeSet::new();
+        let spec_cmd_names: Option<HashSet<&str>> = spec.map(|s| {
+            let mut set = HashSet::with_capacity(s.commands.len());
+            for c in &s.commands {
+                set.insert(c.name.as_str());
+            }
+            set
+        });
+        let mut seen = HashSet::with_capacity(target.endpoints.len());
         for ep in &target.endpoints {
             if !seen.insert(ep.command_path.as_str()) {
                 continue;
             }
-            if !spec_cmd_names.contains(ep.command_path.as_str()) {
+            if let Some(names) = spec_cmd_names.as_ref()
+                && !names.contains(ep.command_path.as_str())
+            {
                 continue;
             }
             if seen.len() > 10
@@ -414,7 +429,14 @@ pub fn render_minimal_skill(target: &TargetSpec, spec: &CliSpecDocument) -> Stri
         }
     }
 
-    let mut body = String::new();
+    let mut body = String::with_capacity(
+        header.len()
+            + base_table_header.len()
+            + table_rows.len()
+            + recipes.len()
+            + gotchas.len()
+            + 64,
+    );
     body.push_str(&header);
     body.push_str(base_table_header);
     body.push_str(&table_rows);
@@ -659,9 +681,10 @@ fn has_required_secret_flag(ep: &EndpointSpec) -> bool {
     })
 }
 
-fn build_recipes(target: &TargetSpec, spec: &CliSpecDocument) -> String {
+fn build_recipes(target: &TargetSpec, spec: Option<&CliSpecDocument>) -> String {
     let cli = &target.cli_name;
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = Vec::with_capacity(3);
+    let has_cmd = |path: &str| spec.is_none_or(|s| s.commands.iter().any(|c| c.name == path));
 
     // Pick a read/list endpoint if available (preferring endpoints without secret-named required flags).
     if let Some(ep) = target
@@ -684,7 +707,7 @@ fn build_recipes(target: &TargetSpec, spec: &CliSpecDocument) -> String {
                 .iter()
                 .find(|e| e.effects == Effects::ReadOnly)
         })
-        && spec.commands.iter().any(|c| c.name == ep.command_path)
+        && has_cmd(&ep.command_path)
     {
         let mut cmd = format!("{cli} {}", ep.command_path);
         append_required_example_flags(&mut cmd, ep, 2);
@@ -717,7 +740,7 @@ fn build_recipes(target: &TargetSpec, spec: &CliSpecDocument) -> String {
                 .iter()
                 .find(|e| e.effects != Effects::ReadOnly)
         })
-        && spec.commands.iter().any(|c| c.name == ep.command_path)
+        && has_cmd(&ep.command_path)
     {
         let mut cmd = format!("{cli} {}", ep.command_path);
         append_required_example_flags(&mut cmd, ep, 2);
@@ -734,7 +757,7 @@ fn build_recipes(target: &TargetSpec, spec: &CliSpecDocument) -> String {
         .iter()
         .find(|e| e.destructive && !has_required_secret_flag(e))
         .or_else(|| target.endpoints.iter().find(|e| e.destructive))
-        && spec.commands.iter().any(|c| c.name == ep.command_path)
+        && has_cmd(&ep.command_path)
         && !lines
             .iter()
             .any(|l| l.starts_with(&format!("{cli} {}", ep.command_path)))

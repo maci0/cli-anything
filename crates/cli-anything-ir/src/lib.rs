@@ -17,8 +17,9 @@ pub use clispec::{
     PaginationSpec, PaginationStyle, Severity, validate_clispec,
 };
 pub use export::{
-    compile_target_to_clispec, render_clispec_json_pretty, render_opencli_json,
-    render_opencli_json_pretty, render_usage_kdl,
+    EnrichedSpecStrings, compile_target_to_clispec, render_clispec_json_pretty,
+    render_enriched_specs_from_target, render_opencli_json, render_opencli_json_pretty,
+    render_usage_kdl,
 };
 pub use target::{AuthFlow, EndpointSpec, ParamLocation, ParamSpec, PolicyMode, TargetKind, TargetSpec};
 pub use wire::{

@@ -135,7 +135,7 @@ pub fn compile_target_to_clispec(target: &TargetSpec) -> CliSpecDocument {
     }
 
     for ep in &target.endpoints {
-        let mut args: Vec<ArgSpec> = Vec::with_capacity(ep.params.len() + 4);
+        let mut args: Vec<ArgSpec> = Vec::with_capacity(ep.params.len() + 6);
         for p in ep.params.iter().filter(|p| p.param_type != "const") {
             // Several body fields may share one secret flag.
             if p.param_type.starts_with("secret") && args.iter().any(|a| a.name == p.cli_flag) {
@@ -162,7 +162,7 @@ pub fn compile_target_to_clispec(target: &TargetSpec) -> CliSpecDocument {
                 &mut args,
                 "--limit",
                 "integer",
-                Some(serde_json::json!(20)),
+                Some(serde_json::Value::Number(20u64.into())),
                 "Maximum items per page",
             );
             if let Some(pag) = &ep.pagination {
@@ -178,7 +178,7 @@ pub fn compile_target_to_clispec(target: &TargetSpec) -> CliSpecDocument {
                                 &mut args,
                                 oarg,
                                 "integer",
-                                Some(serde_json::json!(0)),
+                                Some(serde_json::Value::Number(0u64.into())),
                                 "Offset into collection",
                             );
                         }
@@ -210,7 +210,7 @@ pub fn compile_target_to_clispec(target: &TargetSpec) -> CliSpecDocument {
                 &mut args,
                 "--dry-run",
                 "boolean",
-                Some(serde_json::json!(false)),
+                Some(serde_json::Value::Bool(false)),
                 "Preview redacted wire request without executing",
             );
         }
@@ -220,7 +220,7 @@ pub fn compile_target_to_clispec(target: &TargetSpec) -> CliSpecDocument {
                 &mut args,
                 "--yes",
                 "boolean",
-                Some(serde_json::json!(false)),
+                Some(serde_json::Value::Bool(false)),
                 "Confirm destructive operation without a TTY",
             );
             Some("--yes".to_string())
@@ -397,6 +397,11 @@ pub fn render_usage_kdl(doc: &CliSpecDocument) -> String {
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         let esc = match b {
@@ -994,6 +999,10 @@ pub fn render_opencli_json(doc: &CliSpecDocument) -> serde_json::Value {
 fn push_escaped_kdl(out: &mut String, s: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        return;
+    }
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         let esc = match b {
@@ -1030,6 +1039,982 @@ fn push_escaped_kdl(out: &mut String, s: &str) {
     }
     if start < bytes.len() {
         out.push_str(&s[start..]);
+    }
+}
+
+/// Pre-rendered enriched companion spec strings produced directly from a [`TargetSpec`]
+/// without materializing an intermediate [`CliSpecDocument`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrichedSpecStrings {
+    pub clispec_json: String,
+    pub usage_kdl: String,
+    pub opencli_json: String,
+}
+
+#[derive(Clone, Copy)]
+enum ArgDefaultView<'a> {
+    Borrowed(&'a serde_json::Value),
+    Int(i64),
+    Bool(bool),
+}
+
+struct ArgView<'a> {
+    name: &'a str,
+    arg_type: &'a str,
+    required: bool,
+    default: Option<ArgDefaultView<'a>>,
+    description: Option<&'a str>,
+}
+
+fn ensure_arg_view<'a>(
+    args: &mut Vec<ArgView<'a>>,
+    name: &'a str,
+    arg_type: &'a str,
+    default: Option<ArgDefaultView<'a>>,
+    desc: &'a str,
+) {
+    if args.iter().any(|a| a.name == name) {
+        return;
+    }
+    args.push(ArgView {
+        name,
+        arg_type,
+        required: false,
+        default,
+        description: Some(desc),
+    });
+}
+
+const ENRICHED_GLOBAL_ARGS_JSON: &str = r#",
+  "output": {
+    "tty": "text",
+    "piped": "json"
+  },
+  "global_args": [
+    {
+      "name": "--output",
+      "short": "-o",
+      "type": "string",
+      "enum": [
+        "auto",
+        "text",
+        "json",
+        "ndjson",
+        "yaml",
+        "toon"
+      ],
+      "default": "auto",
+      "description": "Output format; auto emits text on TTY and JSON when piped"
+    },
+    {
+      "name": "--quiet",
+      "short": "-q",
+      "type": "boolean",
+      "default": false,
+      "description": "Suppress non-error diagnostics on stderr"
+    },
+    {
+      "name": "--no-input",
+      "type": "boolean",
+      "default": false,
+      "description": "Force non-interactive mode even on a TTY"
+    },
+    {
+      "name": "--read-only",
+      "type": "boolean",
+      "default": false,
+      "description": "Block any mutating command before execution"
+    },
+    {
+      "name": "--max-bytes",
+      "type": "integer",
+      "default": 65536,
+      "description": "Maximum bytes for structured JSON output before spilling to a temp file"
+    },
+    {
+      "name": "--record-har",
+      "type": "string",
+      "description": "Record redacted HTTP request/response exchanges to a HAR 1.2 file"
+    }
+  ],
+  "commands": [
+"#;
+
+const BUILTIN_BASE_COMMANDS_JSON: &str = r#"    {
+      "name": "schema",
+      "description": "Print clispec v0.3 schema (offline, zero auth)",
+      "effects": "read_only",
+      "output_kind": "data",
+      "cardinality": "single",
+      "args": [
+        {
+          "name": "subpath",
+          "type": "string[]",
+          "required": false,
+          "description": "Optional command prefix to narrow schema output"
+        }
+      ],
+      "stdout_schema": {},
+      "errors": [
+        "usage"
+      ]
+    },
+    {
+      "name": "doctor",
+      "description": "Check installation, config, and auth readiness",
+      "effects": "read_only",
+      "output_kind": "data",
+      "cardinality": "single",
+      "output_fields": [
+        {
+          "name": "ok",
+          "type": "boolean"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        }
+      ],
+      "errors": [
+        "internal"
+      ]
+    },
+    {
+      "name": "completions",
+      "description": "Generate shell completion script",
+      "effects": "read_only",
+      "output_kind": "opaque",
+      "media_type": "text/plain",
+      "args": [
+        {
+          "name": "shell",
+          "type": "string",
+          "required": true,
+          "description": "Target shell (bash, zsh, fish, powershell)"
+        }
+      ],
+      "errors": [
+        "usage"
+      ]
+    }"#;
+
+const AUTH_STATUS_CMD_JSON: &str = r#",
+    {
+      "name": "auth status",
+      "description": "Check active profile authentication state",
+      "effects": "read_only",
+      "output_kind": "data",
+      "cardinality": "single",
+      "output_fields": [
+        {
+          "name": "authenticated",
+          "type": "boolean"
+        },
+        {
+          "name": "profile",
+          "type": "string"
+        }
+      ],
+      "errors": [
+        "auth"
+      ]
+    }"#;
+
+const MCP_SERVE_CMD_JSON: &str = r#",
+    {
+      "name": "mcp-serve",
+      "description": "Run embedded MCP JSON-RPC 2.0 server over stdio",
+      "effects": "read_only",
+      "output_kind": "stream",
+      "stream_format": "jsonrpc",
+      "args": [
+        {
+          "name": "--families",
+          "type": "string",
+          "required": false,
+          "description": "Optional comma-separated command families to expose via MCP"
+        }
+      ],
+      "errors": [
+        "usage",
+        "internal"
+      ]
+    }"#;
+
+const AUTH_LOGIN_TOKEN_CMD_JSON: &str = r#",
+    {
+      "name": "auth login",
+      "description": "Store credentials securely via --token-stdin or env var",
+      "effects": "idempotent",
+      "output_kind": "data",
+      "cardinality": "single",
+      "args": [
+        {
+          "name": "--token-stdin",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "Read credential token from stdin (never pass secrets in argv)"
+        },
+        {
+          "name": "--profile",
+          "type": "string",
+          "required": false,
+          "default": "default",
+          "description": "Profile name to save credentials under"
+        }
+      ],
+      "output_fields": [
+        {
+          "name": "authenticated",
+          "type": "boolean"
+        },
+        {
+          "name": "profile",
+          "type": "string"
+        },
+        {
+          "name": "auth_kind",
+          "type": "string"
+        }
+      ],
+      "errors": [
+        "usage",
+        "internal"
+      ]
+    }"#;
+
+const AUTH_LOGIN_PASSWORD_CMD_JSON: &str = r#",
+    {
+      "name": "auth login",
+      "description": "Log in with username and password and store the session",
+      "effects": "idempotent",
+      "output_kind": "data",
+      "cardinality": "single",
+      "args": [
+        {
+          "name": "--username",
+          "type": "string",
+          "required": false,
+          "description": "Account username or email"
+        },
+        {
+          "name": "--password-stdin",
+          "type": "boolean",
+          "required": false,
+          "default": false,
+          "description": "Read the password from the first line of stdin (never pass secrets in argv)"
+        },
+        {
+          "name": "--profile",
+          "type": "string",
+          "required": false,
+          "default": "default",
+          "description": "Profile name to save credentials under"
+        }
+      ],
+      "output_fields": [
+        {
+          "name": "authenticated",
+          "type": "boolean"
+        },
+        {
+          "name": "profile",
+          "type": "string"
+        },
+        {
+          "name": "auth_kind",
+          "type": "string"
+        }
+      ],
+      "errors": [
+        "usage",
+        "internal"
+      ]
+    }"#;
+
+const AUTH_LOGOUT_CMD_JSON: &str = r#",
+    {
+      "name": "auth logout",
+      "description": "Remove stored credentials for a profile",
+      "effects": "idempotent",
+      "output_kind": "data",
+      "cardinality": "single",
+      "args": [
+        {
+          "name": "--profile",
+          "type": "string",
+          "required": false,
+          "default": "default",
+          "description": "Profile name to remove"
+        }
+      ],
+      "output_fields": [
+        {
+          "name": "logged_out",
+          "type": "boolean"
+        },
+        {
+          "name": "profile",
+          "type": "string"
+        }
+      ],
+      "errors": [
+        "internal"
+      ]
+    }"#;
+
+const AUTH_PROFILES_CMD_JSON: &str = r#",
+    {
+      "name": "auth profiles",
+      "description": "List stored authentication profiles",
+      "effects": "read_only",
+      "output_kind": "data",
+      "cardinality": "single",
+      "output_fields": [
+        {
+          "name": "active_profile",
+          "type": "string"
+        },
+        {
+          "name": "profiles",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ],
+      "errors": [
+        "internal"
+      ]
+    }"#;
+
+const ENRICHED_GLOBAL_FLAGS_KDL: &str = "\nflag \"-o --output\" help=\"Output format; auto emits text on TTY and JSON when piped\" global=#true\nflag \"-q --quiet\" help=\"Suppress non-error diagnostics on stderr\" global=#true\nflag \"--no-input\" help=\"Force non-interactive mode even on a TTY\" global=#true\nflag \"--read-only\" help=\"Block any mutating command before execution\" global=#true\nflag \"--max-bytes\" help=\"Maximum bytes for structured JSON output before spilling to a temp file\" global=#true\nflag \"--record-har\" help=\"Record redacted HTTP request/response exchanges to a HAR 1.2 file\" global=#true\n\ncmd \"schema\" help=\"Print clispec v0.3 schema (offline, zero auth)\" {\n  arg \"<subpath>\" help=\"Optional command prefix to narrow schema output\"\n}\ncmd \"doctor\" help=\"Check installation, config, and auth readiness\" {\n}\ncmd \"completions\" help=\"Generate shell completion script\" {\n  arg \"<shell>\" help=\"Target shell (bash, zsh, fish, powershell)\"\n}\n";
+
+const AUTH_STATUS_CMD_KDL: &str =
+    "cmd \"auth status\" help=\"Check active profile authentication state\" {\n}\n";
+
+const MCP_SERVE_CMD_KDL: &str = "cmd \"mcp-serve\" help=\"Run embedded MCP JSON-RPC 2.0 server over stdio\" {\n  flag \"--families\" help=\"Optional comma-separated command families to expose via MCP\"\n}\n";
+
+const AUTH_LOGIN_TOKEN_CMD_KDL: &str = "cmd \"auth login\" help=\"Store credentials securely via --token-stdin or env var\" {\n  flag \"--token-stdin\" help=\"Read credential token from stdin (never pass secrets in argv)\"\n  flag \"--profile\" help=\"Profile name to save credentials under\"\n}\n";
+
+const AUTH_LOGIN_PASSWORD_CMD_KDL: &str = "cmd \"auth login\" help=\"Log in with username and password and store the session\" {\n  flag \"--username\" help=\"Account username or email\"\n  flag \"--password-stdin\" help=\"Read the password from the first line of stdin (never pass secrets in argv)\"\n  flag \"--profile\" help=\"Profile name to save credentials under\"\n}\n";
+
+const AUTH_LOGOUT_CMD_KDL: &str = "cmd \"auth logout\" help=\"Remove stored credentials for a profile\" {\n  flag \"--profile\" help=\"Profile name to remove\"\n}\n";
+
+const AUTH_PROFILES_CMD_KDL: &str =
+    "cmd \"auth profiles\" help=\"List stored authentication profiles\" {\n}\n";
+
+const BUILTIN_BASE_COMMANDS_OPENCLI: &str = r#"    {
+      "name": "schema",
+      "description": "Print clispec v0.3 schema (offline, zero auth)",
+      "arguments": [
+        {
+          "name": "subpath",
+          "required": false,
+          "description": "Optional command prefix to narrow schema output"
+        }
+      ],
+      "options": []
+    },
+    {
+      "name": "doctor",
+      "description": "Check installation, config, and auth readiness",
+      "arguments": [],
+      "options": []
+    },
+    {
+      "name": "completions",
+      "description": "Generate shell completion script",
+      "arguments": [
+        {
+          "name": "shell",
+          "required": true,
+          "description": "Target shell (bash, zsh, fish, powershell)"
+        }
+      ],
+      "options": []
+    }"#;
+
+const AUTH_STATUS_CMD_OPENCLI: &str = r#",
+    {
+      "name": "auth status",
+      "description": "Check active profile authentication state",
+      "arguments": [],
+      "options": []
+    }"#;
+
+const MCP_SERVE_CMD_OPENCLI: &str = r#",
+    {
+      "name": "mcp-serve",
+      "description": "Run embedded MCP JSON-RPC 2.0 server over stdio",
+      "arguments": [],
+      "options": [
+        {
+          "name": "--families",
+          "type": "string",
+          "required": false,
+          "description": "Optional comma-separated command families to expose via MCP"
+        }
+      ]
+    }"#;
+
+const AUTH_LOGIN_TOKEN_CMD_OPENCLI: &str = r#",
+    {
+      "name": "auth login",
+      "description": "Store credentials securely via --token-stdin or env var",
+      "arguments": [],
+      "options": [
+        {
+          "name": "--token-stdin",
+          "type": "boolean",
+          "required": false,
+          "description": "Read credential token from stdin (never pass secrets in argv)"
+        },
+        {
+          "name": "--profile",
+          "type": "string",
+          "required": false,
+          "description": "Profile name to save credentials under"
+        }
+      ]
+    }"#;
+
+const AUTH_LOGIN_PASSWORD_CMD_OPENCLI: &str = r#",
+    {
+      "name": "auth login",
+      "description": "Log in with username and password and store the session",
+      "arguments": [],
+      "options": [
+        {
+          "name": "--username",
+          "type": "string",
+          "required": false,
+          "description": "Account username or email"
+        },
+        {
+          "name": "--password-stdin",
+          "type": "boolean",
+          "required": false,
+          "description": "Read the password from the first line of stdin (never pass secrets in argv)"
+        },
+        {
+          "name": "--profile",
+          "type": "string",
+          "required": false,
+          "description": "Profile name to save credentials under"
+        }
+      ]
+    }"#;
+
+const AUTH_LOGOUT_CMD_OPENCLI: &str = r#",
+    {
+      "name": "auth logout",
+      "description": "Remove stored credentials for a profile",
+      "arguments": [],
+      "options": [
+        {
+          "name": "--profile",
+          "type": "string",
+          "required": false,
+          "description": "Profile name to remove"
+        }
+      ]
+    }"#;
+
+const AUTH_PROFILES_CMD_OPENCLI: &str = r#",
+    {
+      "name": "auth profiles",
+      "description": "List stored authentication profiles",
+      "arguments": [],
+      "options": []
+    }"#;
+
+/// Renders enriched `clispec.v0.3.json`, `usage.kdl`, and `opencli.json` directly from a
+/// [`TargetSpec`] in a single pass without materializing an intermediate [`CliSpecDocument`].
+///
+/// Output is byte-identical to compiling via [`compile_target_to_clispec`], applying codegen
+/// enrichment (`--max-bytes`, `--record-har`, `mcp-serve`, `auth login/logout/profiles`), and
+/// calling [`render_clispec_json_pretty`], [`render_usage_kdl`], and [`render_opencli_json_pretty`].
+pub fn render_enriched_specs_from_target(target: &TargetSpec) -> EnrichedSpecStrings {
+    let ep_count = target.endpoints.len();
+    let has_primary_auth = !matches!(target.auth, AuthFlow::None);
+    let has_any_auth = has_primary_auth
+        || target
+            .auth_alternatives
+            .iter()
+            .any(|a| !matches!(a, AuthFlow::None));
+    let has_password_login = matches!(target.auth, AuthFlow::PasswordLogin { .. })
+        || target
+            .auth_alternatives
+            .iter()
+            .any(|a| matches!(a, AuthFlow::PasswordLogin { .. }));
+
+    let mut clispec = String::with_capacity(6144 + ep_count * 1280);
+    let mut kdl = String::with_capacity(1024 + ep_count * 256);
+    let mut opencli = String::with_capacity(2048 + ep_count * 512);
+
+    // 1. Headers + global args + built-in base commands
+    clispec.push_str("{\n  \"clispec\": \"0.3\",\n  \"name\": ");
+    push_json_str(&mut clispec, &target.cli_name);
+    clispec.push_str(",\n  \"version\": ");
+    push_json_str(&mut clispec, &target.version);
+    clispec.push_str(",\n  \"description\": ");
+    push_json_str(&mut clispec, &target.description);
+    clispec.push_str(ENRICHED_GLOBAL_ARGS_JSON);
+    clispec.push_str(BUILTIN_BASE_COMMANDS_JSON);
+
+    kdl.push_str("name \"");
+    push_escaped_kdl(&mut kdl, &target.cli_name);
+    kdl.push_str("\"\nbin \"");
+    push_escaped_kdl(&mut kdl, &target.cli_name);
+    kdl.push_str("\"\nversion \"");
+    push_escaped_kdl(&mut kdl, &target.version);
+    kdl.push_str("\"\nabout \"");
+    push_escaped_kdl(&mut kdl, &target.description);
+    kdl.push_str("\"\n");
+    kdl.push_str(ENRICHED_GLOBAL_FLAGS_KDL);
+
+    opencli.push_str("{\n  \"opencli\": \"0.1\",\n  \"info\": {\n    \"title\": ");
+    push_json_str(&mut opencli, &target.cli_name);
+    opencli.push_str(",\n    \"version\": ");
+    push_json_str(&mut opencli, &target.version);
+    opencli.push_str(",\n    \"summary\": ");
+    push_json_str(&mut opencli, &target.description);
+    opencli.push_str("\n  },\n  \"commands\": [\n");
+    opencli.push_str(BUILTIN_BASE_COMMANDS_OPENCLI);
+
+    if has_primary_auth {
+        clispec.push_str(AUTH_STATUS_CMD_JSON);
+        kdl.push_str(AUTH_STATUS_CMD_KDL);
+        opencli.push_str(AUTH_STATUS_CMD_OPENCLI);
+    }
+
+    // 2. Endpoint commands (single pass with one reusable ArgView buffer)
+    let mut has_mcp_serve = false;
+    let mut has_auth_status = has_primary_auth;
+    let mut has_auth_login = false;
+    let mut has_auth_logout = false;
+    let mut has_auth_profiles = false;
+    let mut injected_login_username = false;
+
+    let mut args: Vec<ArgView<'_>> = Vec::with_capacity(16);
+    for ep in &target.endpoints {
+        match ep.command_path.as_str() {
+            "mcp-serve" => has_mcp_serve = true,
+            "auth status" => has_auth_status = true,
+            "auth login" => has_auth_login = true,
+            "auth logout" => has_auth_logout = true,
+            "auth profiles" => has_auth_profiles = true,
+            _ => {}
+        }
+
+        args.clear();
+        for p in ep.params.iter().filter(|p| p.param_type != "const") {
+            if p.param_type.starts_with("secret") && args.iter().any(|a| a.name == p.cli_flag) {
+                continue;
+            }
+            args.push(ArgView {
+                name: p.cli_flag.as_str(),
+                arg_type: match p.param_type.as_str() {
+                    "json" | "query_string" | "file" => "string",
+                    "json_body" => "object",
+                    "secret" | "secret_md5" => "boolean",
+                    other => other,
+                },
+                required: p.required && !p.param_type.starts_with("secret"),
+                default: p.default.as_ref().map(ArgDefaultView::Borrowed),
+                description: p.description.as_deref(),
+            });
+        }
+
+        let mut fields_arg: Option<&str> = None;
+        if ep.output_kind == OutputKind::Data && ep.cardinality == Some(Cardinality::Unbounded) {
+            ensure_arg_view(
+                &mut args,
+                "--limit",
+                "integer",
+                Some(ArgDefaultView::Int(20)),
+                "Maximum items per page",
+            );
+            if let Some(pag) = &ep.pagination {
+                match pag.style {
+                    PaginationStyle::Cursor => {
+                        if let Some(carg) = &pag.cursor_arg {
+                            ensure_arg_view(
+                                &mut args,
+                                carg.as_str(),
+                                "string",
+                                None,
+                                "Cursor for next page",
+                            );
+                        }
+                    }
+                    PaginationStyle::Offset => {
+                        if let Some(oarg) = &pag.offset_arg {
+                            ensure_arg_view(
+                                &mut args,
+                                oarg.as_str(),
+                                "integer",
+                                Some(ArgDefaultView::Int(0)),
+                                "Offset into collection",
+                            );
+                        }
+                    }
+                    PaginationStyle::None => {}
+                }
+            }
+            ensure_arg_view(
+                &mut args,
+                "--fields",
+                "string[]",
+                None,
+                "Comma-separated output fields to project",
+            );
+            fields_arg = Some("--fields");
+        } else if ep.output_fields.len() > 10 {
+            ensure_arg_view(
+                &mut args,
+                "--fields",
+                "string[]",
+                None,
+                "Comma-separated output fields to project",
+            );
+            fields_arg = Some("--fields");
+        }
+
+        if ep.effects != Effects::ReadOnly {
+            ensure_arg_view(
+                &mut args,
+                "--dry-run",
+                "boolean",
+                Some(ArgDefaultView::Bool(false)),
+                "Preview redacted wire request without executing",
+            );
+        }
+
+        let confirmation_bypass_arg = if ep.destructive {
+            ensure_arg_view(
+                &mut args,
+                "--yes",
+                "boolean",
+                Some(ArgDefaultView::Bool(false)),
+                "Confirm destructive operation without a TTY",
+            );
+            Some("--yes")
+        } else {
+            None
+        };
+
+        let idempotency_key_arg = if ep.effects == Effects::NonIdempotent {
+            ensure_arg_view(
+                &mut args,
+                "--idempotency-key",
+                "string",
+                None,
+                "Caller-supplied key making retries safe",
+            );
+            Some("--idempotency-key")
+        } else {
+            None
+        };
+
+        if has_password_login
+            && !injected_login_username
+            && ep.command_path == "auth login"
+        {
+            injected_login_username = true;
+            if !args.iter().any(|a| a.name == "--username") {
+                args.insert(
+                    0,
+                    ArgView {
+                        name: "--username",
+                        arg_type: "string",
+                        required: false,
+                        default: None,
+                        description: Some("Account username or email"),
+                    },
+                );
+            }
+        }
+
+        // --- Emit clispec JSON for this endpoint ---
+        clispec.push_str(",\n    {\n      \"name\": ");
+        push_json_str(&mut clispec, &ep.command_path);
+        clispec.push_str(",\n      \"description\": ");
+        push_json_str(&mut clispec, &ep.description);
+        clispec.push_str(",\n      \"effects\": \"");
+        clispec.push_str(match ep.effects {
+            Effects::ReadOnly => "read_only",
+            Effects::Idempotent => "idempotent",
+            Effects::NonIdempotent => "non_idempotent",
+        });
+        clispec.push_str("\",\n      \"output_kind\": \"");
+        clispec.push_str(match ep.output_kind {
+            OutputKind::Data => "data",
+            OutputKind::Stream => "stream",
+            OutputKind::Opaque => "opaque",
+        });
+        clispec.push('"');
+        if ep.output_kind == OutputKind::Data {
+            let card = ep.cardinality.unwrap_or(Cardinality::Single);
+            clispec.push_str(",\n      \"cardinality\": \"");
+            clispec.push_str(match card {
+                Cardinality::Single => "single",
+                Cardinality::Bounded => "bounded",
+                Cardinality::Unbounded => "unbounded",
+            });
+            clispec.push('"');
+        }
+        if let Some(pag) = &ep.pagination {
+            clispec.push_str(",\n      \"pagination\": {\n        \"style\": \"");
+            clispec.push_str(match pag.style {
+                PaginationStyle::Cursor => "cursor",
+                PaginationStyle::Offset => "offset",
+                PaginationStyle::None => "none",
+            });
+            clispec.push('"');
+            if let Some(cf) = &pag.cursor_field {
+                clispec.push_str(",\n        \"cursor_field\": ");
+                push_json_str(&mut clispec, cf);
+            }
+            if let Some(ca) = &pag.cursor_arg {
+                clispec.push_str(",\n        \"cursor_arg\": ");
+                push_json_str(&mut clispec, ca);
+            }
+            if let Some(oa) = &pag.offset_arg {
+                clispec.push_str(",\n        \"offset_arg\": ");
+                push_json_str(&mut clispec, oa);
+            }
+            if let Some(la) = &pag.limit_arg {
+                clispec.push_str(",\n        \"limit_arg\": ");
+                push_json_str(&mut clispec, la);
+            }
+            clispec.push_str("\n      }");
+        }
+        if let Some(fa) = fields_arg {
+            clispec.push_str(",\n      \"fields_arg\": ");
+            push_json_str(&mut clispec, fa);
+        }
+        if ep.output_kind == OutputKind::Stream {
+            clispec.push_str(",\n      \"stream_format\": \"ndjson\"");
+        }
+        if ep.output_kind == OutputKind::Opaque {
+            let mt = ep
+                .media_type
+                .as_deref()
+                .unwrap_or("application/octet-stream");
+            clispec.push_str(",\n      \"media_type\": ");
+            push_json_str(&mut clispec, mt);
+        }
+        if let Some(cb) = confirmation_bypass_arg {
+            clispec.push_str(",\n      \"confirmation_bypass_arg\": ");
+            push_json_str(&mut clispec, cb);
+        }
+        if let Some(ik) = idempotency_key_arg {
+            clispec.push_str(",\n      \"idempotency_key_arg\": ");
+            push_json_str(&mut clispec, ik);
+        }
+        if !args.is_empty() {
+            clispec.push_str(",\n      \"args\": [\n");
+            for (j, a) in args.iter().enumerate() {
+                if j > 0 {
+                    clispec.push_str(",\n");
+                }
+                clispec.push_str("        {\n          \"name\": ");
+                push_json_str(&mut clispec, a.name);
+                clispec.push_str(",\n          \"type\": ");
+                push_json_str(&mut clispec, a.arg_type);
+                clispec.push_str(",\n          \"required\": ");
+                clispec.push_str(if a.required { "true" } else { "false" });
+                if let Some(def) = a.default {
+                    clispec.push_str(",\n          \"default\": ");
+                    match def {
+                        ArgDefaultView::Borrowed(v) => push_json_value_pretty(&mut clispec, v, 10),
+                        ArgDefaultView::Int(n) => push_i64(&mut clispec, n),
+                        ArgDefaultView::Bool(b) => {
+                            clispec.push_str(if b { "true" } else { "false" });
+                        }
+                    }
+                }
+                if let Some(desc) = a.description {
+                    clispec.push_str(",\n          \"description\": ");
+                    push_json_str(&mut clispec, desc);
+                }
+                clispec.push_str("\n        }");
+            }
+            clispec.push_str("\n      ]");
+        }
+        if ep.output_kind == OutputKind::Data {
+            if ep.output_fields.is_empty() {
+                clispec.push_str(",\n      \"stdout_schema\": {}");
+            } else {
+                clispec.push_str(",\n      \"output_fields\": ");
+                push_output_fields_pretty(&mut clispec, &ep.output_fields, 6);
+            }
+        }
+        clispec.push_str(
+            ",\n      \"errors\": [\n        \"usage\",\n        \"network\",\n        \"rate_limit\",\n        \"internal\"",
+        );
+        if has_primary_auth {
+            clispec.push_str(",\n        \"auth\"");
+        }
+        if ep.destructive {
+            clispec.push_str(",\n        \"confirmation_required\"");
+        }
+        if ep.effects != Effects::ReadOnly {
+            clispec.push_str(",\n        \"policy_denied\",\n        \"conflict\"");
+        } else {
+            clispec.push_str(",\n        \"not_found\"");
+        }
+        clispec.push_str("\n      ]\n    }");
+
+        // --- Emit usage.kdl for this endpoint ---
+        kdl.push_str("cmd \"");
+        push_escaped_kdl(&mut kdl, &ep.command_path);
+        kdl.push_str("\" help=\"");
+        push_escaped_kdl(&mut kdl, &ep.description);
+        kdl.push_str("\" {\n");
+        for a in &args {
+            let help = a.description.unwrap_or("");
+            if a.name.starts_with('-') {
+                kdl.push_str("  flag \"");
+                push_escaped_kdl(&mut kdl, a.name);
+                kdl.push_str("\" help=\"");
+                push_escaped_kdl(&mut kdl, help);
+                kdl.push_str("\"\n");
+            } else {
+                kdl.push_str("  arg \"<");
+                push_escaped_kdl(&mut kdl, a.name);
+                kdl.push_str(">\" help=\"");
+                push_escaped_kdl(&mut kdl, help);
+                kdl.push_str("\"\n");
+            }
+        }
+        kdl.push_str("}\n");
+
+        // --- Emit opencli.json for this endpoint ---
+        opencli.push_str(",\n    {\n      \"name\": ");
+        push_json_str(&mut opencli, &ep.command_path);
+        opencli.push_str(",\n      \"description\": ");
+        push_json_str(&mut opencli, &ep.description);
+        opencli.push_str(",\n      \"arguments\": ");
+        let mut arg_count = 0usize;
+        for a in &args {
+            if !a.name.starts_with('-') {
+                if arg_count == 0 {
+                    opencli.push_str("[\n");
+                } else {
+                    opencli.push_str(",\n");
+                }
+                arg_count += 1;
+                opencli.push_str("        {\n          \"name\": ");
+                push_json_str(&mut opencli, a.name);
+                opencli.push_str(",\n          \"required\": ");
+                opencli.push_str(if a.required { "true" } else { "false" });
+                opencli.push_str(",\n          \"description\": ");
+                match a.description {
+                    Some(d) => push_json_str(&mut opencli, d),
+                    None => opencli.push_str("null"),
+                }
+                opencli.push_str("\n        }");
+            }
+        }
+        if arg_count == 0 {
+            opencli.push_str("[]");
+        } else {
+            opencli.push_str("\n      ]");
+        }
+        opencli.push_str(",\n      \"options\": ");
+        let mut opt_count = 0usize;
+        for a in &args {
+            if a.name.starts_with('-') {
+                if opt_count == 0 {
+                    opencli.push_str("[\n");
+                } else {
+                    opencli.push_str(",\n");
+                }
+                opt_count += 1;
+                opencli.push_str("        {\n          \"name\": ");
+                push_json_str(&mut opencli, a.name);
+                opencli.push_str(",\n          \"type\": ");
+                push_json_str(&mut opencli, a.arg_type);
+                opencli.push_str(",\n          \"required\": ");
+                opencli.push_str(if a.required { "true" } else { "false" });
+                opencli.push_str(",\n          \"description\": ");
+                match a.description {
+                    Some(d) => push_json_str(&mut opencli, d),
+                    None => opencli.push_str("null"),
+                }
+                opencli.push_str("\n        }");
+            }
+        }
+        if opt_count == 0 {
+            opencli.push_str("[]");
+        } else {
+            opencli.push_str("\n      ]");
+        }
+        opencli.push_str("\n    }");
+    }
+
+    // 3. Enriched trailing commands (matching enrich_clispec_in_place exact order)
+    if !has_mcp_serve {
+        clispec.push_str(MCP_SERVE_CMD_JSON);
+        kdl.push_str(MCP_SERVE_CMD_KDL);
+        opencli.push_str(MCP_SERVE_CMD_OPENCLI);
+    }
+    if has_any_auth {
+        if !has_auth_status {
+            clispec.push_str(AUTH_STATUS_CMD_JSON);
+            kdl.push_str(AUTH_STATUS_CMD_KDL);
+            opencli.push_str(AUTH_STATUS_CMD_OPENCLI);
+        }
+        if !has_auth_login {
+            if has_password_login {
+                clispec.push_str(AUTH_LOGIN_PASSWORD_CMD_JSON);
+                kdl.push_str(AUTH_LOGIN_PASSWORD_CMD_KDL);
+                opencli.push_str(AUTH_LOGIN_PASSWORD_CMD_OPENCLI);
+            } else {
+                clispec.push_str(AUTH_LOGIN_TOKEN_CMD_JSON);
+                kdl.push_str(AUTH_LOGIN_TOKEN_CMD_KDL);
+                opencli.push_str(AUTH_LOGIN_TOKEN_CMD_OPENCLI);
+            }
+        }
+        if !has_auth_logout {
+            clispec.push_str(AUTH_LOGOUT_CMD_JSON);
+            kdl.push_str(AUTH_LOGOUT_CMD_KDL);
+            opencli.push_str(AUTH_LOGOUT_CMD_OPENCLI);
+        }
+        if !has_auth_profiles {
+            clispec.push_str(AUTH_PROFILES_CMD_JSON);
+            kdl.push_str(AUTH_PROFILES_CMD_KDL);
+            opencli.push_str(AUTH_PROFILES_CMD_OPENCLI);
+        }
+    }
+
+    // 4. Top-level errors in clispec JSON + closing braces
+    clispec.push_str("\n  ],\n  \"errors\": [\n");
+    for (i, &k) in cli_anything_evidence::ErrorKind::ALL.iter().enumerate() {
+        if i > 0 {
+            clispec.push_str(",\n");
+        }
+        clispec.push_str("    {\n      \"kind\": ");
+        push_json_str(&mut clispec, k.as_str());
+        clispec.push_str(",\n      \"exit_code\": ");
+        push_i64(&mut clispec, i64::from(k.exit_code()));
+        clispec.push_str(",\n      \"retryable\": ");
+        clispec.push_str(if k.retryable() { "true" } else { "false" });
+        clispec.push_str(",\n      \"description\": ");
+        push_json_str(&mut clispec, k.description());
+        clispec.push_str("\n    }");
+    }
+    clispec.push_str("\n  ]\n}");
+    opencli.push_str("\n  ]\n}");
+
+    EnrichedSpecStrings {
+        clispec_json: clispec,
+        usage_kdl: kdl,
+        opencli_json: opencli,
     }
 }
 

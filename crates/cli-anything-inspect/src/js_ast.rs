@@ -9,12 +9,89 @@ use oxc_ast::ast::{
     NewExpression, ObjectPropertyKind, PropertyKey, Statement, TemplateLiteral,
     VariableDeclaration,
 };
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
+
+/// Fast non-cryptographic hasher for internal AST/shape tables (zero unsafe, deterministic).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add_word(u64::from_ne_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut word = 0u64;
+            for &b in rem {
+                word = (word << 8) | u64::from(b);
+            }
+            self.add_word(word);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher::default()
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub(crate) type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
+thread_local! {
+    static PARSER_ALLOCATOR: RefCell<Allocator> =
+        RefCell::new(Allocator::with_capacity(2 * 1024 * 1024));
+}
+
+struct AllocatorResetGuard<'a>(&'a mut Allocator);
+
+impl Drop for AllocatorResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
 
 /// A statically extracted HTTP/tRPC endpoint call site from a JS/TS/JSX/TSX AST.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,31 +115,60 @@ pub(crate) fn with_parsed_js_program<R>(
     filename: &str,
     f: impl FnOnce(&oxc_ast::ast::Program<'_>) -> R,
 ) -> Result<R, ToolError> {
-    let allocator = Allocator::default();
     let base_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::tsx());
-    let primary_type = base_type.with_module(true);
-    let parsed = Parser::new(&allocator, source, primary_type).parse();
+    let parse_opts = ParseOptions {
+        parse_regular_expression: false,
+        preserve_parens: false,
+        ..ParseOptions::default()
+    };
 
-    if !parsed.panicked {
-        return Ok(f(&parsed.program));
-    }
+    let run_with_alloc = |allocator: &mut Allocator| -> Result<R, ToolError> {
+        let primary_type = base_type.with_module(true);
+        let first_err = {
+            let guard = AllocatorResetGuard(allocator);
+            let parsed = Parser::new(guard.0, source, primary_type)
+                .with_options(parse_opts)
+                .parse();
+            if !parsed.panicked {
+                return Ok(f(&parsed.program));
+            }
+            parsed.errors.first().map_or_else(
+                || "unrecoverable syntax error".to_string(),
+                ToString::to_string,
+            )
+        };
 
-    // Retry as non-module classic script (handles legacy IIFE bundles with `with` statements, etc.).
-    let fallback_allocator = Allocator::default();
-    let fallback_type = base_type.with_module(false);
-    let fallback_parsed = Parser::new(&fallback_allocator, source, fallback_type).parse();
-    if fallback_parsed.panicked {
-        let first_err = parsed.errors.first().map_or_else(
-            || "unrecoverable syntax error".to_string(),
-            ToString::to_string,
-        );
-        return Err(ToolError::new(
-            ErrorKind::Usage,
-            format!("failed to parse JS/TS source '{filename}': {first_err}"),
-        ));
-    }
+        // Retry as non-module classic script (handles legacy IIFE bundles with `with` statements, etc.).
+        let guard = AllocatorResetGuard(allocator);
+        let fallback_type = base_type.with_module(false);
+        let fallback_parsed = Parser::new(guard.0, source, fallback_type)
+            .with_options(parse_opts)
+            .parse();
+        if fallback_parsed.panicked {
+            return Err(ToolError::new(
+                ErrorKind::Usage,
+                format!("failed to parse JS/TS source '{filename}': {first_err}"),
+            ));
+        }
 
-    Ok(f(&fallback_parsed.program))
+        Ok(f(&fallback_parsed.program))
+    };
+
+    PARSER_ALLOCATOR.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            let res = run_with_alloc(&mut borrowed);
+            // Keep thread-local arena RSS bounded after unusually huge bundles.
+            if borrowed.capacity() > 16 * 1024 * 1024 {
+                *borrowed = Allocator::with_capacity(2 * 1024 * 1024);
+            }
+            res
+        } else {
+            let mut local = Allocator::with_capacity(
+                source.len().saturating_mul(4).clamp(64 * 1024, 4 * 1024 * 1024),
+            );
+            run_with_alloc(&mut local)
+        }
+    })
 }
 
 pub(crate) fn extract_js_ast_endpoints_from_program<'a>(
@@ -85,11 +191,13 @@ pub fn extract_js_ast_endpoints(
 #[derive(Default)]
 pub(crate) struct AstEndpointExtractor<'a> {
     candidates: Vec<JsEndpointCandidate>,
-    seen: HashMap<String, Vec<(String, String)>>,
+    seen: FxHashMap<String, Vec<(String, String)>>,
     /// Map of statically known URL/path string constants (`const API_BASE = "/api/v2"`).
-    string_consts: HashMap<&'a str, String>,
+    string_consts: FxHashMap<&'a str, String>,
     /// Map of HTTP client instances created with a `baseURL` or `prefixUrl`.
-    client_base_urls: HashMap<&'a str, String>,
+    client_base_urls: FxHashMap<&'a str, String>,
+    /// Reusable scratch buffer for zero-allocation template literal URL formatting.
+    url_buf: String,
 }
 
 /// Stack-allocated member chain avoiding heap `Vec` allocation for typical JS call sites.
@@ -605,11 +713,18 @@ impl<'a> AstEndpointExtractor<'a> {
             || chain == ["globalThis", "fetch"];
         let is_member_fetch = !is_global_fetch && chain.last() == Some(&"fetch");
         if is_global_fetch || is_member_fetch {
-            if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression)
-                && let Some(path) = extract_url_or_path_expr(first_arg, &self.string_consts)
-            {
-                let trimmed = path.trim();
-                if is_global_fetch || looks_like_url_or_path(trimmed) {
+            if let Some(first_arg) = call.arguments.first().and_then(Argument::as_expression) {
+                let mut used_buf = false;
+                let path_cow: Option<Cow<'a, str>> = match first_arg {
+                    Expression::TemplateLiteral(t) => {
+                        self.url_buf.clear();
+                        render_template_literal_into(t, &self.string_consts, &mut self.url_buf);
+                        used_buf = true;
+                        None
+                    }
+                    _ => extract_url_or_path_expr(first_arg, &self.string_consts),
+                };
+                if used_buf || path_cow.is_some() {
                     let method_opt = call
                         .arguments
                         .get(1)
@@ -617,7 +732,19 @@ impl<'a> AstEndpointExtractor<'a> {
                         .and_then(|e| extract_object_string_prop(e, "method", &self.string_consts));
                     let method = method_opt.as_deref().unwrap_or("GET");
                     let cs = chain_buf.join_dot();
-                    self.record(method, &path, &cs);
+                    if used_buf {
+                        let buf = std::mem::take(&mut self.url_buf);
+                        let trimmed = buf.trim();
+                        if is_global_fetch || looks_like_url_or_path(trimmed) {
+                            self.record(method, &buf, &cs);
+                        }
+                        self.url_buf = buf;
+                    } else if let Some(path) = path_cow {
+                        let trimmed = path.trim();
+                        if is_global_fetch || looks_like_url_or_path(trimmed) {
+                            self.record(method, &path, &cs);
+                        }
+                    }
                 }
             }
             return;
@@ -789,7 +916,7 @@ impl<'a> AstEndpointExtractor<'a> {
 
 fn extract_nuxt_url_arg<'a>(
     expr: &Expression<'a>,
-    consts: &HashMap<&str, String>,
+    consts: &FxHashMap<&str, String>,
 ) -> Option<Cow<'a, str>> {
     if let Some(direct) = extract_url_or_path_expr(expr, consts) {
         return Some(direct);
@@ -871,7 +998,7 @@ fn join_base_and_path(base: &str, path: &str) -> String {
 
 fn extract_client_create_base_url(
     expr: &Expression<'_>,
-    consts: &HashMap<&str, String>,
+    consts: &FxHashMap<&str, String>,
 ) -> Option<String> {
     match expr {
         Expression::CallExpression(call) => {
@@ -922,7 +1049,7 @@ fn flatten_member_chain<'a>(expr: &Expression<'a>) -> Option<MemberChain<'a>> {
 
 fn extract_url_or_path_expr<'a>(
     expr: &Expression<'a>,
-    consts: &HashMap<&str, String>,
+    consts: &FxHashMap<&str, String>,
 ) -> Option<Cow<'a, str>> {
     match expr {
         Expression::StringLiteral(s) => Some(Cow::Borrowed(s.value.as_str())),
@@ -941,7 +1068,7 @@ fn extract_url_or_path_expr<'a>(
 
 fn render_concat_url_expr(
     expr: &Expression<'_>,
-    consts: &HashMap<&str, String>,
+    consts: &FxHashMap<&str, String>,
 ) -> Option<String> {
     let mut parts = Vec::new();
     let mut has_literal = false;
@@ -959,7 +1086,7 @@ fn render_concat_url_expr(
 
 fn collect_concat_parts(
     expr: &Expression<'_>,
-    consts: &HashMap<&str, String>,
+    consts: &FxHashMap<&str, String>,
     out: &mut Vec<String>,
     has_literal: &mut bool,
 ) {
@@ -991,14 +1118,17 @@ fn collect_concat_parts(
             collect_concat_parts(&p.expression, consts, out, has_literal);
         }
         other => {
-            let name = extract_placeholder_name(other);
+            let name = extract_placeholder_name_str(other);
             out.push(format!("{{{name}}}"));
         }
     }
 }
 
-fn render_template_literal(tpl: &TemplateLiteral<'_>, consts: &HashMap<&str, String>) -> String {
-    let mut out = String::with_capacity(64);
+fn render_template_literal_into(
+    tpl: &TemplateLiteral<'_>,
+    consts: &FxHashMap<&str, String>,
+    out: &mut String,
+) {
     for (idx, quasi) in tpl.quasis.iter().enumerate() {
         let segment = quasi
             .value
@@ -1012,41 +1142,46 @@ fn render_template_literal(tpl: &TemplateLiteral<'_>, consts: &HashMap<&str, Str
             {
                 out.push_str(val);
             } else {
-                let param_name = extract_placeholder_name(expr);
+                let param_name = extract_placeholder_name_str(expr);
                 out.push('{');
-                out.push_str(&param_name);
+                out.push_str(param_name);
                 out.push('}');
             }
         }
     }
+}
+
+fn render_template_literal(tpl: &TemplateLiteral<'_>, consts: &FxHashMap<&str, String>) -> String {
+    let mut out = String::with_capacity(64);
+    render_template_literal_into(tpl, consts, &mut out);
     out
 }
 
-pub(crate) fn extract_placeholder_name(expr: &Expression<'_>) -> String {
+pub(crate) fn extract_placeholder_name_str<'a>(expr: &Expression<'a>) -> &'a str {
     match expr {
-        Expression::Identifier(id) => id.name.as_str().to_string(),
-        Expression::StaticMemberExpression(m) => m.property.name.as_str().to_string(),
+        Expression::Identifier(id) => id.name.as_str(),
+        Expression::StaticMemberExpression(m) => m.property.name.as_str(),
         Expression::CallExpression(c) => c
             .arguments
             .first()
             .and_then(Argument::as_expression)
-            .map_or_else(|| "param".to_string(), extract_placeholder_name),
-        Expression::ParenthesizedExpression(p) => extract_placeholder_name(&p.expression),
-        Expression::TSAsExpression(t) => extract_placeholder_name(&t.expression),
-        Expression::TSNonNullExpression(t) => extract_placeholder_name(&t.expression),
+            .map_or("param", extract_placeholder_name_str),
+        Expression::ParenthesizedExpression(p) => extract_placeholder_name_str(&p.expression),
+        Expression::TSAsExpression(t) => extract_placeholder_name_str(&t.expression),
+        Expression::TSNonNullExpression(t) => extract_placeholder_name_str(&t.expression),
         // `v?.id` is named like `v.id`.
         Expression::ChainExpression(c) => match &c.expression {
-            ChainElement::StaticMemberExpression(m) => m.property.name.as_str().to_string(),
-            _ => "param".to_string(),
+            ChainElement::StaticMemberExpression(m) => m.property.name.as_str(),
+            _ => "param",
         },
-        _ => "param".to_string(),
+        _ => "param",
     }
 }
 
 fn extract_object_string_prop<'a>(
     expr: &Expression<'a>,
     key_name: &str,
-    consts: &HashMap<&str, String>,
+    consts: &FxHashMap<&str, String>,
 ) -> Option<Cow<'a, str>> {
     match expr {
         Expression::ObjectExpression(obj) => {

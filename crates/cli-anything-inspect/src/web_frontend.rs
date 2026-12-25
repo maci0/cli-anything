@@ -32,7 +32,7 @@ use cli_anything_wire::Redactor;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -1503,64 +1503,59 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     let mut hop1_chunk_urls: BTreeSet<String> = BTreeSet::new();
     let mut deferred_hop0: Vec<String> = Vec::new();
 
-    // Helper closure: process one fetched JS bundle and return whether it yielded >=1 endpoint.
-    let mut process_bundle = |bundle_url: &str, body: &str| -> bool {
+    // Helper closure: merge one analyzed bundle in deterministic original order and return
+    // whether it yielded >=1 endpoint.
+    let mut merge_analysis = |analysis: BundleAnalysis,
+                              mut hop1_out: Option<&mut BTreeSet<String>>|
+     -> bool {
         let mut yielded_endpoint = false;
-        auth_signals.scan_source(body);
-        for origin in extract_declared_api_origins(body, &entry_host) {
+        auth_signals.merge(analysis.auth_signals);
+        for origin in analysis.api_origins {
             if is_valid_api_origin(&origin) {
                 api_origins.insert(origin);
             }
         }
-        for op in extract_js_graphql_operations(body) {
+        for op in analysis.graphql_ops {
             graphql_ops.insert(op);
         }
-
-        let filename = url::Url::parse(bundle_url)
-            .ok()
-            .and_then(|u| {
-                u.path_segments()
-                    .and_then(|mut s| s.next_back())
-                    .map(ToString::to_string)
-            })
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "bundle.js".to_string());
-
-        // (a) Parse each JS bundle once and run a single fused AST pass for both shape recovery and endpoint extraction.
-        if let Ok(ast_cands) =
-            crate::js_ast::with_parsed_js_program(body, &filename, |program| {
-                let mut ast = crate::js_ast::AstEndpointExtractor::default();
-                shapes.add_program_with_ast(body, program, &mut ast);
-                ast.into_candidates()
-            })
-        {
-            for cand in ast_cands {
-                let is_ws_url = cand.path.starts_with("ws://") || cand.path.starts_with("wss://");
-                if let Some((origin_opt, clean_path)) =
-                    normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
-                {
-                    if let Some(origin) = origin_opt
-                        && is_valid_api_origin(&origin)
-                    {
-                        api_origins.insert(origin);
-                    }
-                    ast_resolved_paths.insert(clean_path.clone());
-                    let method = if is_ws_url { "WS" } else { cand.method.as_str() };
-                    record_candidate(
-                        &mut endpoint_map,
-                        method,
-                        clean_path,
-                        format!("ast:{}:{}", filename, cand.call_site),
-                    );
-                    yielded_endpoint = true;
+        if let Some(hop1_urls) = hop1_out.as_deref_mut() {
+            for raw_chunk_url in analysis.dynamic_chunk_urls {
+                let canon = canonicalize_bundle_url(&raw_chunk_url);
+                if seen_urls.insert(canon.clone()) {
+                    crawl_stats.bundles_discovered += 1;
+                    hop1_urls.insert(canon);
+                } else {
+                    crawl_stats.bundles_deduped += 1;
                 }
             }
         }
 
-        // (b) Minified-bundle fallback string/route extraction.
-        // Skip low-confidence `string_literal` GET guesses for paths whose HTTP verb(s)
-        // were already resolved accurately from AST call sites.
-        for cand in extract_minified_bundle_endpoints(body, &entry_origin, &entry_host) {
+        shapes.merge(analysis.shapes);
+        let filename = analysis.filename;
+
+        for cand in analysis.ast_cands {
+            let is_ws_url = cand.path.starts_with("ws://") || cand.path.starts_with("wss://");
+            if let Some((origin_opt, clean_path)) =
+                normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
+            {
+                if let Some(origin) = origin_opt
+                    && is_valid_api_origin(&origin)
+                {
+                    api_origins.insert(origin);
+                }
+                ast_resolved_paths.insert(clean_path.clone());
+                let method = if is_ws_url { "WS" } else { cand.method.as_str() };
+                record_candidate(
+                    &mut endpoint_map,
+                    method,
+                    clean_path,
+                    format!("ast:{}:{}", filename, cand.call_site),
+                );
+                yielded_endpoint = true;
+            }
+        }
+
+        for cand in analysis.minified_cands {
             let is_ws_url = cand.path.starts_with("ws://") || cand.path.starts_with("wss://");
             if let Some((origin_opt, clean_path)) =
                 normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
@@ -1597,7 +1592,9 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             || crawl_start.elapsed().as_millis() >= u128::from(crawl_cfg.max_crawl_duration_ms)
     };
 
-    // Pass 1: Fetch hop-0 scripts up to `hop0_initial_cap` within total byte/time budgets.
+    // Pass 1: Fetch hop-0 scripts up to `hop0_initial_cap` within total byte/time budgets,
+    // then analyze fetched bundles in parallel across available CPU cores.
+    let mut hop0_fetched_batch: Vec<(String, String)> = Vec::new();
     for bundle_url in ordered_hop0 {
         if is_budget_exhausted(
             bundles_fetched.len(),
@@ -1642,21 +1639,17 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .saturating_add(resp.body.len());
         bundles_fetched.push(bundle_url.clone());
         crawl_stats.bundles_fetched = bundles_fetched.len();
-        for raw_chunk_url in extract_dynamic_chunk_urls_raw(&bundle_url, &resp.body, &entry_host) {
-            let canon = canonicalize_bundle_url(&raw_chunk_url);
-            if seen_urls.insert(canon.clone()) {
-                crawl_stats.bundles_discovered += 1;
-                hop1_chunk_urls.insert(canon);
-            } else {
-                crawl_stats.bundles_deduped += 1;
-            }
-        }
-        if process_bundle(&bundle_url, &resp.body) {
+        hop0_fetched_batch.push((bundle_url, resp.body));
+    }
+    for analysis in analyze_bundle_batch(&hop0_fetched_batch, &entry_origin, &entry_host, true) {
+        if merge_analysis(analysis, Some(&mut hop1_chunk_urls)) {
             crawl_stats.useful_bundles += 1;
         }
     }
+    drop(hop0_fetched_batch);
 
     // Pass 2: Follow 1-hop dynamic/static JS chunks discovered in hop-0 bundles within budgets.
+    let mut hop1_fetched_batch: Vec<(String, String)> = Vec::new();
     for chunk_url in hop1_chunk_urls {
         if is_budget_exhausted(
             bundles_fetched.len(),
@@ -1686,12 +1679,17 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .saturating_add(resp.body.len());
         bundles_fetched.push(chunk_url.clone());
         crawl_stats.bundles_fetched = bundles_fetched.len();
-        if process_bundle(&chunk_url, &resp.body) {
+        hop1_fetched_batch.push((chunk_url, resp.body));
+    }
+    for analysis in analyze_bundle_batch(&hop1_fetched_batch, &entry_origin, &entry_host, false) {
+        if merge_analysis(analysis, None) {
             crawl_stats.useful_bundles += 1;
         }
     }
+    drop(hop1_fetched_batch);
 
     // Pass 3: If hop-1 chunks did not consume the remaining budget, fetch deferred hop-0 scripts.
+    let mut deferred_fetched_batch: Vec<(String, String)> = Vec::new();
     for bundle_url in deferred_hop0 {
         if is_budget_exhausted(
             bundles_fetched.len(),
@@ -1721,10 +1719,15 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .saturating_add(resp.body.len());
         bundles_fetched.push(bundle_url.clone());
         crawl_stats.bundles_fetched = bundles_fetched.len();
-        if process_bundle(&bundle_url, &resp.body) {
+        deferred_fetched_batch.push((bundle_url, resp.body));
+    }
+    for analysis in analyze_bundle_batch(&deferred_fetched_batch, &entry_origin, &entry_host, false)
+    {
+        if merge_analysis(analysis, None) {
             crawl_stats.useful_bundles += 1;
         }
     }
+    drop(deferred_fetched_batch);
 
     let mut request_shapes: Vec<RequestShape> = Vec::new();
     for mut shape in shapes.finish() {
@@ -1937,6 +1940,165 @@ fn extract_dynamic_chunk_urls_raw(
     out
 }
 
+struct BundleAnalysis {
+    filename: String,
+    auth_signals: SpaAuthSignals,
+    api_origins: BTreeSet<String>,
+    graphql_ops: BTreeSet<JsGraphqlOperation>,
+    dynamic_chunk_urls: Vec<String>,
+    ast_cands: Vec<JsEndpointCandidate>,
+    minified_cands: Vec<JsEndpointCandidate>,
+    shapes: ShapeCollector,
+}
+
+fn analyze_single_bundle(
+    bundle_url: &str,
+    body: &str,
+    entry_origin: &str,
+    entry_host: &str,
+    discover_chunks: bool,
+    allow_intra_parallel: bool,
+) -> BundleAnalysis {
+    let filename = url::Url::parse(bundle_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.next_back())
+                .map(ToString::to_string)
+        })
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "bundle.js".to_string());
+
+    let run_scans = || {
+        let mut auth_signals = SpaAuthSignals::default();
+        auth_signals.scan_source(body);
+        let api_origins = extract_declared_api_origins(body, entry_host);
+        let graphql_ops: BTreeSet<JsGraphqlOperation> =
+            extract_js_graphql_operations(body).into_iter().collect();
+        let dynamic_chunk_urls = if discover_chunks {
+            extract_dynamic_chunk_urls_raw(bundle_url, body, entry_host)
+        } else {
+            Vec::new()
+        };
+        let minified_cands = extract_minified_bundle_endpoints(body, entry_origin, entry_host);
+        (
+            auth_signals,
+            api_origins,
+            graphql_ops,
+            dynamic_chunk_urls,
+            minified_cands,
+        )
+    };
+
+    let run_ast = || {
+        let mut shapes = ShapeCollector::default();
+        let ast_cands = crate::js_ast::with_parsed_js_program(body, &filename, |program| {
+            let mut ast = crate::js_ast::AstEndpointExtractor::default();
+            shapes.add_program_with_ast(body, program, &mut ast);
+            ast.into_candidates()
+        })
+        .unwrap_or_default();
+        (shapes, ast_cands)
+    };
+
+    let (
+        (auth_signals, api_origins, graphql_ops, dynamic_chunk_urls, minified_cands),
+        (shapes, ast_cands),
+    ) = if allow_intra_parallel && body.len() >= 512 * 1024 {
+        std::thread::scope(|s| {
+            let scan_handle = s.spawn(run_scans);
+            let ast_res = run_ast();
+            let scan_res = scan_handle.join().unwrap_or_else(|_| run_scans());
+            (scan_res, ast_res)
+        })
+    } else {
+        (run_scans(), run_ast())
+    };
+
+    BundleAnalysis {
+        filename,
+        auth_signals,
+        api_origins,
+        graphql_ops,
+        dynamic_chunk_urls,
+        ast_cands,
+        minified_cands,
+        shapes,
+    }
+}
+
+fn analyze_bundle_batch(
+    batch: &[(String, String)],
+    entry_origin: &str,
+    entry_host: &str,
+    discover_chunks: bool,
+) -> Vec<BundleAnalysis> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if batch.len() == 1 || threads <= 1 {
+        let allow_intra = threads > 1;
+        return batch
+            .iter()
+            .map(|(url, body)| {
+                analyze_single_bundle(
+                    url,
+                    body,
+                    entry_origin,
+                    entry_host,
+                    discover_chunks,
+                    allow_intra,
+                )
+            })
+            .collect();
+    }
+
+    let workers = threads.min(batch.len());
+    let chunk_size = batch.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for slice in batch.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                slice
+                    .iter()
+                    .map(|(url, body)| {
+                        analyze_single_bundle(
+                            url,
+                            body,
+                            entry_origin,
+                            entry_host,
+                            discover_chunks,
+                            false,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut results = Vec::with_capacity(batch.len());
+        for (idx, handle) in handles.into_iter().enumerate() {
+            match handle.join() {
+                Ok(part) => results.extend(part),
+                Err(_) => {
+                    let start = idx * chunk_size;
+                    let end = (start + chunk_size).min(batch.len());
+                    for (url, body) in &batch[start..end] {
+                        results.push(analyze_single_bundle(
+                            url,
+                            body,
+                            entry_origin,
+                            entry_host,
+                            discover_chunks,
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+        results
+    })
+}
+
 #[derive(Debug, Default)]
 struct SpaAuthSignals {
     has_bearer_header: bool,
@@ -1955,6 +2117,26 @@ struct SpaAuthSignals {
 }
 
 impl SpaAuthSignals {
+    fn merge(&mut self, other: Self) {
+        self.has_bearer_header |= other.has_bearer_header;
+        self.has_explicit_oauth_flow |= other.has_explicit_oauth_flow;
+        self.has_oauth_endpoint |= other.has_oauth_endpoint;
+        self.has_google_oauth |= other.has_google_oauth;
+        self.google_oauth_scopes.extend(other.google_oauth_scopes);
+        self.has_github_oauth |= other.has_github_oauth;
+        self.has_microsoft_oauth |= other.has_microsoft_oauth;
+        self.has_apple_oauth |= other.has_apple_oauth;
+        self.has_discord_oauth |= other.has_discord_oauth;
+        self.has_credentials_include |= other.has_credentials_include;
+        if self.csrf_header.is_none() {
+            self.csrf_header = other.csrf_header;
+        }
+        if self.login_url.is_none() {
+            self.login_url = other.login_url;
+        }
+        self.has_session_endpoint |= other.has_session_endpoint;
+    }
+
     fn scan_source(&mut self, source: &str) {
         static BEARER_RE: OnceLock<Option<Regex>> = OnceLock::new();
         static CREDS_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -2039,7 +2221,7 @@ impl SpaAuthSignals {
             }
         }
 
-        if self.csrf_header.is_none() {
+        if self.csrf_header.is_none() && memchr::memchr(b'-', bytes).is_some() {
             for pos in memchr::memchr2_iter(b'x', b'X', bytes) {
                 if bytes.get(pos + 1) != Some(&b'-') {
                     continue;
@@ -2487,8 +2669,8 @@ fn extract_minified_bundle_endpoints(
     //        and template literal API paths (`/api/v1/crates/${name}/versions`), deduplicating
     //        repeated raw literals before any normalization or String allocation.
     {
-        let mut seen_quoted: HashSet<&str> = HashSet::new();
-        let mut seen_template: HashSet<&str> = HashSet::new();
+        let mut seen_quoted: crate::js_ast::FxHashSet<&str> = crate::js_ast::FxHashSet::default();
+        let mut seen_template: crate::js_ast::FxHashSet<&str> = crate::js_ast::FxHashSet::default();
         let mut cursor = 0usize;
         while let Some(rel) = memchr::memchr3(b'"', b'\'', b'`', &src_bytes[cursor..]) {
             let start = cursor + rel;

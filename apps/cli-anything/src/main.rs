@@ -498,6 +498,25 @@ fn main() -> ExitCode {
         let _ = writeln!(io::stdout(), "cli-anything {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if raw_argv.len() == 1 && raw_argv[0] == "schema" {
+        let mut rendered = cli_anything_ir::render_clispec_json_pretty(&schema::own_clispec());
+        rendered.push('\n');
+        let mut stdout = io::stdout().lock();
+        if let Err(err) = stdout.write_all(rendered.as_bytes()) {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                let _ = mark_broken_pipe_once();
+                return ExitCode::SUCCESS;
+            }
+            let tool_err = scrub_tool_error_privacy(ToolError::new(
+                ErrorKind::Internal,
+                format!("failed to write stdout: {err}"),
+            ));
+            let formatted = format_error_for_stderr(&tool_err, ResolvedFormat::Json);
+            let _ = writeln!(io::stderr(), "{formatted}");
+            return ExitCode::from(exit_code_for_error(&tool_err));
+        }
+        return ExitCode::SUCCESS;
+    }
     let is_tty = io::stdout().is_terminal();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -653,20 +672,35 @@ fn dispatch(cli: Cli, resolved: ResolvedFormat, ansi: bool) -> Result<ExitCode, 
         Commands::Schema { subpath } => {
             let doc = schema::own_clispec();
             let prefix = subpath.join(" ");
-            let filtered = doc.filter_subtree(&prefix);
-            if !prefix.trim().is_empty() && filtered.commands.is_empty() {
-                return Err(ToolError::new(
-                    ErrorKind::NotFound,
-                    format!("no command matched schema subpath '{}'", prefix.trim()),
-                )
-                .with_hint("Run `cli-anything schema` with no arguments to list all commands"));
-            }
+            let trimmed = prefix.trim();
+            let filtered_owned;
+            let target_doc: &CliSpecDocument = if trimmed.is_empty() {
+                &doc
+            } else {
+                filtered_owned = doc.filter_subtree(trimmed);
+                if filtered_owned.commands.is_empty() {
+                    return Err(ToolError::new(
+                        ErrorKind::NotFound,
+                        format!("no command matched schema subpath '{trimmed}'"),
+                    )
+                    .with_hint("Run `cli-anything schema` with no arguments to list all commands"));
+                }
+                &filtered_owned
+            };
             let schema_fmt = if cli.output == OutputArg::Auto && !cli.json {
                 ResolvedFormat::Json
             } else {
                 resolved
             };
-            write_rendered(&mut stdout, &filtered, schema_fmt, ansi)?;
+            if schema_fmt == ResolvedFormat::Json {
+                let mut rendered = cli_anything_ir::render_clispec_json_pretty(target_doc);
+                rendered.push('\n');
+                stdout.write_all(rendered.as_bytes()).map_err(|e| {
+                    ToolError::new(ErrorKind::Internal, format!("failed to write stdout: {e}"))
+                })?;
+            } else {
+                write_rendered(&mut stdout, target_doc, schema_fmt, ansi)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
 

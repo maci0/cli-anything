@@ -362,26 +362,37 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
         }
     }
     let mut error_kinds: HashSet<&str> = HashSet::with_capacity(doc.errors.len());
-    let mut first_error_code: BTreeMap<i32, &str> = BTreeMap::new();
+    let mut first_valid_code: [Option<&str>; 126] = [None; 126];
+    let mut first_other_code: BTreeMap<i32, &str> = BTreeMap::new();
     let mut dup_error_codes: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
 
     for err in &doc.errors {
-        if err.exit_code <= 0 || err.exit_code > 125 {
+        error_kinds.insert(err.kind.as_str());
+        if (1..=125).contains(&err.exit_code) {
+            let slot = &mut first_valid_code[err.exit_code as usize];
+            if let Some(prev) = *slot {
+                dup_error_codes
+                    .entry(err.exit_code)
+                    .or_insert_with(|| vec![prev])
+                    .push(err.kind.as_str());
+            } else {
+                *slot = Some(err.kind.as_str());
+            }
+        } else {
             findings.push(ConformanceFinding {
                 code: "SPEC004".to_string(),
                 severity: Severity::Error,
                 path: format!("$.errors[{}]", err.kind),
                 message: format!("error exit_code {} must be in 1..=125", err.exit_code),
             });
-        }
-        error_kinds.insert(err.kind.as_str());
-        if let Some(&prev) = first_error_code.get(&err.exit_code) {
-            dup_error_codes
-                .entry(err.exit_code)
-                .or_insert_with(|| vec![prev])
-                .push(err.kind.as_str());
-        } else {
-            first_error_code.insert(err.exit_code, err.kind.as_str());
+            if let Some(&prev) = first_other_code.get(&err.exit_code) {
+                dup_error_codes
+                    .entry(err.exit_code)
+                    .or_insert_with(|| vec![prev])
+                    .push(err.kind.as_str());
+            } else {
+                first_other_code.insert(err.exit_code, err.kind.as_str());
+            }
         }
     }
 
@@ -397,26 +408,33 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
         });
     }
 
-    let mut outcome_codes = BTreeSet::new();
-    for outcome in &doc.outcomes {
-        if !outcome_codes.insert(outcome.code) {
-            findings.push(ConformanceFinding {
-                code: "SPEC005".to_string(),
-                severity: Severity::Error,
-                path: format!("$.outcomes[{}]", outcome.name),
-                message: format!("duplicate outcome exit code {}", outcome.code),
-            });
-        }
-        if first_error_code.contains_key(&outcome.code) {
-            findings.push(ConformanceFinding {
-                code: "SPEC006".to_string(),
-                severity: Severity::Error,
-                path: format!("$.outcomes[{}]", outcome.name),
-                message: format!(
-                    "exit code {} is claimed by both an outcome and an error kind",
-                    outcome.code
-                ),
-            });
+    if !doc.outcomes.is_empty() {
+        let mut outcome_codes = BTreeSet::new();
+        for outcome in &doc.outcomes {
+            if !outcome_codes.insert(outcome.code) {
+                findings.push(ConformanceFinding {
+                    code: "SPEC005".to_string(),
+                    severity: Severity::Error,
+                    path: format!("$.outcomes[{}]", outcome.name),
+                    message: format!("duplicate outcome exit code {}", outcome.code),
+                });
+            }
+            let claimed_by_error = if (1..=125).contains(&outcome.code) {
+                first_valid_code[outcome.code as usize].is_some()
+            } else {
+                first_other_code.contains_key(&outcome.code)
+            };
+            if claimed_by_error {
+                findings.push(ConformanceFinding {
+                    code: "SPEC006".to_string(),
+                    severity: Severity::Error,
+                    path: format!("$.outcomes[{}]", outcome.name),
+                    message: format!(
+                        "exit code {} is claimed by both an outcome and an error kind",
+                        outcome.code
+                    ),
+                });
+            }
         }
     }
 

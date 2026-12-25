@@ -19,10 +19,11 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use crate::js_ast::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Static sentinel for zero-allocation unresolved references.
 static UNKNOWN_VAL: Val = Val::Unknown;
@@ -74,6 +75,42 @@ pub struct RequestShape {
 }
 
 type FnId = usize;
+type StrId = u32;
+
+/// Compact string interner for template literal text and placeholder names,
+/// avoiding thousands of duplicate `String` heap allocations across repeated call sites.
+#[derive(Debug, Default)]
+struct StrPool {
+    strings: Vec<String>,
+    index: FxHashMap<String, StrId>,
+}
+
+impl StrPool {
+    fn intern(&mut self, s: &str) -> StrId {
+        if let Some(&id) = self.index.get(s) {
+            return id;
+        }
+        let id = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+        let owned = s.to_string();
+        self.strings.push(owned.clone());
+        self.index.insert(owned, id);
+        id
+    }
+
+    fn get(&self, id: StrId) -> &str {
+        self.strings.get(id as usize).map_or("", String::as_str)
+    }
+
+    fn extend_from(&mut self, other: Self) -> u32 {
+        let offset = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+        for s in other.strings {
+            let id = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+            self.strings.push(s.clone());
+            self.index.entry(s).or_insert(id);
+        }
+        offset
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct Field {
@@ -104,8 +141,8 @@ enum Val {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Part {
-    Text(String),
-    Dyn(String, Val),
+    Text(StrId),
+    Dyn(StrId, Val),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -136,6 +173,7 @@ pub struct ShapeCollector {
     endpoints: Vec<RawEndpoint>,
     calls: Vec<(Callee, Vec<Val>)>,
     exports: BTreeMap<String, Val>,
+    strings: StrPool,
 }
 
 impl ShapeCollector {
@@ -145,6 +183,9 @@ impl ShapeCollector {
             out: self,
             ast: None,
             source,
+            has_md5: memchr::memmem::find(source.as_bytes(), b"md5").is_some(),
+            has_fetch_shadow: false,
+            total_lazy: 0,
             scopes: vec![Scope::default()],
             scope_pool: Vec::new(),
             cond_depth: 0,
@@ -164,12 +205,58 @@ impl ShapeCollector {
             out: self,
             ast: Some(ast),
             source,
+            has_md5: memchr::memmem::find(source.as_bytes(), b"md5").is_some(),
+            has_fetch_shadow: false,
+            total_lazy: 0,
             scopes: vec![Scope::default()],
             scope_pool: Vec::new(),
             cond_depth: 0,
         };
         walker.walk_program(program);
         walker.close_scope();
+    }
+
+    /// Deterministically merges another `ShapeCollector` (from a parallel bundle worker)
+    /// into `self`, rebasing all local `FnId` and `StrId` indices.
+    pub(crate) fn merge(&mut self, other: Self) {
+        let offset = self.functions.len();
+        if offset == 0 && self.endpoints.is_empty() && self.calls.is_empty() && self.exports.is_empty() {
+            *self = other;
+            return;
+        }
+        let str_offset = self.strings.extend_from(other.strings);
+        self.functions.extend(other.functions.into_iter().map(|mut f| {
+            if let Some(ref mut ret) = f.ret {
+                rebase_val(ret, offset, str_offset);
+            }
+            f
+        }));
+        self.endpoints.extend(other.endpoints.into_iter().map(|mut ep| {
+            if let Some(ref mut owner) = ep.owner {
+                *owner += offset;
+            }
+            rebase_val(&mut ep.url, offset, str_offset);
+            if let Some(ref mut body) = ep.body {
+                rebase_val(body, offset, str_offset);
+            }
+            ep
+        }));
+        self.calls.extend(other.calls.into_iter().map(|(callee, mut args)| {
+            let callee = match callee {
+                Callee::Local(id) => Callee::Local(id + offset),
+                Callee::External(name) => Callee::External(name),
+            };
+            for a in &mut args {
+                rebase_val(a, offset, str_offset);
+            }
+            (callee, args)
+        }));
+        for (k, mut v) in other.exports {
+            self.exports.entry(k).or_insert_with(|| {
+                rebase_val(&mut v, offset, str_offset);
+                v
+            });
+        }
     }
 
     /// Parses one bundle and records its wrappers, HTTP calls, and call sites. Unparseable input is
@@ -189,17 +276,20 @@ impl ShapeCollector {
 
     /// Links callers to wrappers and returns shapes sorted by method and path.
     pub fn finish(self) -> Vec<RequestShape> {
-        let mut local_calls: HashMap<FnId, Vec<&[Val]>> = HashMap::new();
-        let mut external_calls: HashMap<&str, Vec<&[Val]>> = HashMap::new();
-        for (callee, args) in &self.calls {
-            match callee {
-                Callee::Local(id) => local_calls.entry(*id).or_default().push(args.as_slice()),
-                Callee::External(name) => {
-                    external_calls.entry(name.as_str()).or_default().push(args.as_slice());
+        let has_calls = !self.calls.is_empty();
+        let mut local_calls: FxHashMap<FnId, Vec<&[Val]>> = FxHashMap::default();
+        let mut external_calls: FxHashMap<&str, Vec<&[Val]>> = FxHashMap::default();
+        if has_calls {
+            for (callee, args) in &self.calls {
+                match callee {
+                    Callee::Local(id) => local_calls.entry(*id).or_default().push(args.as_slice()),
+                    Callee::External(name) => {
+                        external_calls.entry(name.as_str()).or_default().push(args.as_slice());
+                    }
                 }
             }
         }
-        let mut names: HashMap<FnId, &str> = HashMap::new();
+        let mut names: FxHashMap<FnId, &str> = FxHashMap::default();
         for (name, val) in &self.exports {
             if let Val::Func(id) = val
                 && name != "default"
@@ -208,19 +298,42 @@ impl ShapeCollector {
             }
         }
 
-        // Nested BTreeMap<method, BTreeMap<structural_key, RequestShape>> preserves exact
-        // lexicographical `(method, structural_key)` ordering while allowing zero-allocation `&str` lookups.
-        let mut merged: BTreeMap<Cow<'static, str>, BTreeMap<String, RequestShape>> = BTreeMap::new();
+        // Accumulate in O(1) FxHashMap<method, FxHashMap<structural_key, RequestShape>>,
+        // then sort at the end for exact lexicographical `(method, structural_key)` ordering.
+        let mut merged: FxHashMap<Cow<'static, str>, FxHashMap<String, RequestShape>> =
+            FxHashMap::default();
         let mut parts_buf: Vec<(FlatPart<'_>, bool)> = Vec::with_capacity(16);
         let mut path_buf = String::with_capacity(64);
         let mut pair_buf = String::with_capacity(32);
         let mut key_buf = String::with_capacity(64);
-        let mut query_buf: Vec<FieldShape> = Vec::with_capacity(8);
-        let mut body_buf: Vec<FieldShape> = Vec::with_capacity(8);
+        let mut query_buf: Vec<TempField<'_>> = Vec::with_capacity(8);
+        let mut body_buf: Vec<TempField<'_>> = Vec::with_capacity(8);
         let mut instances = 0usize;
+
+        // Lossless fast-path deduplication for repeated simple template endpoints when no wrapper
+        // calls exist (`!has_calls`): two `Val::Tpl`s with identical `(method, op_name, [(is_dyn, str_id)...])`
+        // where every dynamic part is `Val::Param(..)` produce byte-identical path/query/operation shapes.
+        type SimpleTplDedupMap<'a> = FxHashMap<
+            (Cow<'static, str>, Option<&'a str>),
+            crate::js_ast::FxHashSet<Vec<u32>>,
+        >;
+        let mut seen_simple: SimpleTplDedupMap<'_> = FxHashMap::default();
+        let mut simple_key_buf: Vec<u32> = Vec::with_capacity(8);
 
         for ep in &self.endpoints {
             let op_name = ep.owner.and_then(|id| names.get(&id).copied());
+            let is_simple_tpl = if !has_calls && ep.body.is_none() && !ep.multipart {
+                extract_simple_tpl_key(&ep.url, &mut simple_key_buf)
+            } else {
+                false
+            };
+            if is_simple_tpl
+                && seen_simple
+                    .get(&(ep.method.clone(), op_name))
+                    .is_some_and(|set| set.contains(simple_key_buf.as_slice()))
+            {
+                continue;
+            }
             parts_buf.clear();
             let shaped = self.merge_endpoint_into(
                 ep,
@@ -236,7 +349,18 @@ impl ShapeCollector {
                 &mut body_buf,
                 &mut merged,
             );
+            if is_simple_tpl {
+                let set = seen_simple
+                    .entry((ep.method.clone(), op_name))
+                    .or_default();
+                if !set.contains(simple_key_buf.as_slice()) {
+                    set.insert(simple_key_buf.clone());
+                }
+            }
 
+            if !has_calls {
+                continue;
+            }
             let Some(owner) = ep.owner else { continue };
             let has_local = local_calls.contains_key(&owner);
             let has_ext = op_name.is_some_and(|n| external_calls.contains_key(n));
@@ -266,8 +390,8 @@ impl ShapeCollector {
                         let next_owner = args.iter().find_map(param_owner);
                         frontier.push((
                             next_owner,
-                            substitute(url, target_owner, args, 0),
-                            body.map(|b| substitute(b, target_owner, args, 0)),
+                            substitute(url, target_owner, args, 0, &self.strings),
+                            body.map(|b| substitute(b, target_owner, args, 0, &self.strings)),
                             depth + 1,
                             refines,
                         ));
@@ -284,8 +408,8 @@ impl ShapeCollector {
                         let next_owner = args.iter().find_map(param_owner);
                         frontier.push((
                             next_owner,
-                            substitute(url, target_owner, args, 0),
-                            body.map(|b| substitute(b, target_owner, args, 0)),
+                            substitute(url, target_owner, args, 0, &self.strings),
+                            body.map(|b| substitute(b, target_owner, args, 0, &self.strings)),
                             depth + 1,
                             refines,
                         ));
@@ -305,6 +429,8 @@ impl ShapeCollector {
 
             while let Some((cur_owner, url, body, depth, refines)) = frontier.pop() {
                 let mut local_parts: Vec<(FlatPart<'_>, bool)> = Vec::with_capacity(16);
+                let mut local_query: Vec<TempField<'_>> = Vec::with_capacity(8);
+                let mut local_body: Vec<TempField<'_>> = Vec::with_capacity(8);
                 let produced = self.merge_endpoint_into(
                     ep,
                     &url,
@@ -315,8 +441,8 @@ impl ShapeCollector {
                     &mut path_buf,
                     &mut pair_buf,
                     &mut key_buf,
-                    &mut query_buf,
-                    &mut body_buf,
+                    &mut local_query,
+                    &mut local_body,
                     &mut merged,
                 );
                 let cur_shaped = refines || produced;
@@ -338,7 +464,16 @@ impl ShapeCollector {
                 );
             }
         }
-        merged.into_values().flat_map(BTreeMap::into_values).collect()
+        let mut method_buckets: Vec<(Cow<'static, str>, FxHashMap<String, RequestShape>)> =
+            merged.into_iter().collect();
+        method_buckets.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut out = Vec::new();
+        for (_, by_path) in method_buckets {
+            let mut entries: Vec<(String, RequestShape)> = by_path.into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            out.extend(entries.into_iter().map(|(_, s)| s));
+        }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -353,9 +488,9 @@ impl ShapeCollector {
         path_buf: &mut String,
         pair_buf: &mut String,
         key_buf: &mut String,
-        query_buf: &mut Vec<FieldShape>,
-        body_buf: &mut Vec<FieldShape>,
-        merged: &mut BTreeMap<Cow<'static, str>, BTreeMap<String, RequestShape>>,
+        query_buf: &mut Vec<TempField<'a>>,
+        body_buf: &mut Vec<TempField<'a>>,
+        merged: &mut FxHashMap<Cow<'static, str>, FxHashMap<String, RequestShape>>,
     ) -> bool {
         self.flatten_url(url, parts, 0);
         query_buf.clear();
@@ -370,17 +505,21 @@ impl ShapeCollector {
                 Val::Form { fields, open } => {
                     multipart = true;
                     for f in fields {
-                        push_field(
+                        push_temp_field(
                             body_buf,
-                            self.field(&format!("/{}", escape_pointer(&f.name)), &f.val, !f.optional),
+                            self.temp_field(
+                                Cow::Owned(format!("/{}", escape_pointer(&f.name))),
+                                &f.val,
+                                !f.optional,
+                            ),
                         );
                     }
                     if *open && body_buf.is_empty() {
-                        push_field(body_buf, unknown_field("/file", false));
+                        push_temp_field(body_buf, unknown_temp_field(Cow::Borrowed("/file"), false));
                     }
                 }
                 _ if multipart => {
-                    push_field(body_buf, unknown_field("/file", false));
+                    push_temp_field(body_buf, unknown_temp_field(Cow::Borrowed("/file"), false));
                 }
                 other => {
                     sends_json = true;
@@ -413,8 +552,12 @@ impl ShapeCollector {
                 existing.path.clear();
                 existing.path.push_str(path_buf);
             }
-            merge_fields_drain(&mut existing.query, query_buf, is_base);
-            merge_fields_drain(&mut existing.body, body_buf, is_base);
+            if !existing.query.is_empty() || !query_buf.is_empty() {
+                merge_temp_fields_drain(&mut existing.query, query_buf, is_base);
+            }
+            if !existing.body.is_empty() || !body_buf.is_empty() {
+                merge_temp_fields_drain(&mut existing.body, body_buf, is_base);
+            }
             return true;
         }
 
@@ -422,8 +565,8 @@ impl ShapeCollector {
             method: ep.method.as_ref().to_string(),
             path: path_buf.clone(),
             operation: operation.map(str::to_string),
-            query: std::mem::take(query_buf),
-            body: std::mem::take(body_buf),
+            query: query_buf.drain(..).map(TempField::into_field_shape).collect(),
+            body: body_buf.drain(..).map(TempField::into_field_shape).collect(),
             sends_json,
             multipart,
         };
@@ -434,7 +577,14 @@ impl ShapeCollector {
         true
     }
 
-    fn body_fields(&self, prefix: &str, val: &Val, required: bool, out: &mut Vec<FieldShape>, depth: usize) {
+    fn body_fields<'a>(
+        &'a self,
+        prefix: &str,
+        val: &'a Val,
+        required: bool,
+        out: &mut Vec<TempField<'a>>,
+        depth: usize,
+    ) {
         match val {
             Val::Opt(inner) => {
                 let inner = self.resolve_ref(inner, depth);
@@ -442,10 +592,10 @@ impl ShapeCollector {
             }
             Val::Obj { fields, open } if depth < MAX_DEPTH && !(fields.is_empty() && !open && !prefix.is_empty()) => {
                 if *open {
-                    push_field(
+                    push_temp_field(
                         out,
-                        FieldShape {
-                            name: prefix.to_string(),
+                        TempField {
+                            name: Cow::Owned(prefix.to_string()),
                             ty: FieldType::Object,
                             required: required && fields.is_empty(),
                             constant: None,
@@ -459,26 +609,26 @@ impl ShapeCollector {
                 }
             }
             Val::Lit(Value::Null) if prefix.is_empty() => {}
-            _ if prefix.is_empty() => push_field(
+            _ if prefix.is_empty() => push_temp_field(
                 out,
-                FieldShape {
-                    name: String::new(),
+                TempField {
+                    name: Cow::Borrowed(""),
                     ty: FieldType::Object,
                     required,
                     constant: None,
                 },
             ),
-            _ => push_field(out, self.field(prefix, val, required)),
+            _ => push_temp_field(out, self.temp_field(Cow::Owned(prefix.to_string()), val, required)),
         }
     }
 
-    fn field(&self, name: &str, val: &Val, required: bool) -> FieldShape {
+    fn temp_field<'a>(&self, name: Cow<'a, str>, val: &Val, required: bool) -> TempField<'a> {
         let (val, required) = match val {
             Val::Opt(inner) => (self.resolve_ref(inner, 0), false),
             other => (self.resolve_ref(other, 0), required),
         };
-        FieldShape {
-            name: name.to_string(),
+        TempField {
+            name,
             ty: value_type(val),
             required,
             constant: match val {
@@ -524,9 +674,9 @@ impl ShapeCollector {
             Val::Tpl(parts) => {
                 for part in parts {
                     match part {
-                        Part::Text(t) => out.push((FlatPart::Text(t.as_str()), optional)),
+                        Part::Text(t) => out.push((FlatPart::Text(self.strings.get(*t)), optional)),
                         Part::Dyn(n, v) => {
-                            self.flatten_url_opt(v, n.as_str(), optional, out, depth + 1);
+                            self.flatten_url_opt(v, self.strings.get(*n), optional, out, depth + 1);
                         }
                     }
                 }
@@ -536,12 +686,12 @@ impl ShapeCollector {
     }
 
     /// Splits flattened URL parts into a reusable path template buffer and query fields buffer.
-    fn split_url_into(
+    fn split_url_into<'a>(
         &self,
-        parts: &[(FlatPart<'_>, bool)],
+        parts: &[(FlatPart<'a>, bool)],
         path: &mut String,
         pair: &mut String,
-        query: &mut Vec<FieldShape>,
+        query: &mut Vec<TempField<'a>>,
     ) -> bool {
         path.clear();
         pair.clear();
@@ -549,26 +699,36 @@ impl ShapeCollector {
         let mut done = false;
         // Pending `key=` awaiting its value, and literal text accumulated for the current pair.
         let mut pair_optional = false;
+        // Zero-copy slice when the current `key=` came directly from a single `FlatPart::Text` slice.
+        let mut borrowed_key: Option<&'a str> = None;
         for (part, optional) in parts {
             if done {
                 break;
             }
             match part {
                 FlatPart::Text(_) | FlatPart::OwnedText(_) => {
+                    let borrowed_src: Option<&'a str> = match part {
+                        FlatPart::Text(t) => Some(*t),
+                        FlatPart::OwnedText(_) | FlatPart::Dyn(..) => None,
+                    };
                     let mut rest = match part {
                         FlatPart::Text(t) => *t,
                         FlatPart::OwnedText(s) => s.as_str(),
                         FlatPart::Dyn(..) => "",
                     };
+                    let mut borrowed_rest = borrowed_src;
                     if let Some((before, _)) = rest.split_once('#') {
                         rest = before;
+                        borrowed_rest = borrowed_rest.map(|s| s.split_once('#').map_or(s, |(b, _)| b));
                         done = true;
                     }
                     if in_query {
                         // `url.includes("?") ? "&" : "?"` evaluates to `?` even after a query.
                         if let Some(more) = rest.strip_prefix('?') {
                             flush_pair(query, pair, pair_optional);
+                            borrowed_key = None;
                             rest = more;
+                            borrowed_rest = borrowed_rest.and_then(|s| s.strip_prefix('?'));
                         }
                     } else {
                         match rest.split_once('?') {
@@ -576,6 +736,7 @@ impl ShapeCollector {
                                 path.push_str(p);
                                 in_query = true;
                                 rest = q;
+                                borrowed_rest = borrowed_rest.and_then(|s| s.split_once('?').map(|(_, qb)| qb));
                             }
                             None => {
                                 path.push_str(rest);
@@ -583,6 +744,23 @@ impl ShapeCollector {
                             }
                         }
                     }
+                    // Fast zero-alloc path when a borrowed text chunk is a simple `key=` with no `&`
+                    // and no pending pair accumulated.
+                    if let Some(brest) = borrowed_rest
+                        && pair.is_empty()
+                        && borrowed_key.is_none()
+                        && !brest.as_bytes().contains(&b'&')
+                        && let Some(key) = brest.strip_suffix('=')
+                        && !key.is_empty()
+                        && !key.as_bytes().contains(&b'=')
+                        && !key.as_bytes().iter().any(|&b| b == b'%' || b == b'+')
+                    {
+                        pair_optional = *optional;
+                        borrowed_key = Some(key);
+                        pair.push_str(brest);
+                        continue;
+                    }
+                    borrowed_key = None;
                     let mut pieces = rest.split('&').peekable();
                     while let Some(piece) = pieces.next() {
                         if pair.is_empty() {
@@ -602,41 +780,63 @@ impl ShapeCollector {
                     path.push_str(name);
                     path.push('}');
                 }
-                FlatPart::Dyn(_, val) => match (pair.strip_suffix('='), *val) {
-                    (Some(key), _) if !key.is_empty() && !key.contains('=') => {
+                FlatPart::Dyn(_, val) => {
+                    if let Some(bkey) = borrowed_key.take() {
                         let field =
-                            self.field(&percent_decode(key), val, !pair_optional && !*optional);
-                        push_field(query, field);
+                            self.temp_field(Cow::Borrowed(bkey), val, !pair_optional && !*optional);
+                        push_temp_field(query, field);
                         pair.clear();
+                        continue;
                     }
-                    (_, Val::Search { fields, open }) => {
-                        for f in fields {
-                            let mut field = self.field(&f.name, &f.val, !f.optional && !*optional);
-                            // An array handed to URLSearchParams is joined with commas.
-                            if let Val::Lit(Value::Array(items)) = &f.val {
-                                field.ty = FieldType::String;
-                                field.constant = Some(Value::String(join_literals(items)));
-                            }
-                            push_field(query, field);
-                        }
-                        if *open {
-                            push_field(query, unknown_field("", false));
-                        }
-                        pair.clear();
-                    }
-                    (None, _) if pair.is_empty() => push_field(query, unknown_field("", false)),
-                    // Dynamic text inside a value (`ids=a,${b}`): keep the key, drop the literal.
-                    _ => {
-                        let key = pair.split('=').next().unwrap_or_default().to_string();
-                        if !key.is_empty() {
-                            push_field(
-                                query,
-                                unknown_field(&percent_decode(&key), !pair_optional),
+                    match (pair.strip_suffix('='), *val) {
+                        (Some(key), _) if !key.is_empty() && !key.contains('=') => {
+                            let decoded = percent_decode(key).into_owned();
+                            let field = self.temp_field(
+                                Cow::Owned(decoded),
+                                val,
+                                !pair_optional && !*optional,
                             );
+                            push_temp_field(query, field);
+                            pair.clear();
                         }
-                        pair.clear();
+                        (_, Val::Search { fields, open }) => {
+                            for f in fields {
+                                let mut field = self.temp_field(
+                                    Cow::Borrowed(f.name.as_str()),
+                                    &f.val,
+                                    !f.optional && !*optional,
+                                );
+                                // An array handed to URLSearchParams is joined with commas.
+                                if let Val::Lit(Value::Array(items)) = &f.val {
+                                    field.ty = FieldType::String;
+                                    field.constant = Some(Value::String(join_literals(items)));
+                                }
+                                push_temp_field(query, field);
+                            }
+                            if *open {
+                                push_temp_field(query, unknown_temp_field(Cow::Borrowed(""), false));
+                            }
+                            pair.clear();
+                        }
+                        (None, _) if pair.is_empty() => {
+                            push_temp_field(query, unknown_temp_field(Cow::Borrowed(""), false));
+                        }
+                        // Dynamic text inside a value (`ids=a,${b}`): keep the key, drop the literal.
+                        _ => {
+                            let key = pair.split('=').next().unwrap_or_default().to_string();
+                            if !key.is_empty() {
+                                push_temp_field(
+                                    query,
+                                    unknown_temp_field(
+                                        Cow::Owned(percent_decode(&key).into_owned()),
+                                        !pair_optional,
+                                    ),
+                                );
+                            }
+                            pair.clear();
+                        }
                     }
-                },
+                }
             }
         }
         flush_pair(query, pair, pair_optional);
@@ -647,40 +847,97 @@ impl ShapeCollector {
     }
 }
 
+fn rebase_val(val: &mut Val, offset: usize, str_offset: u32) {
+    match val {
+        Val::Param(id, _) | Val::Func(id) => *id += offset,
+        Val::Md5(v) | Val::Opt(v) => rebase_val(v, offset, str_offset),
+        Val::Obj { fields, .. } | Val::Search { fields, .. } | Val::Form { fields, .. } => {
+            for f in fields {
+                rebase_val(&mut f.val, offset, str_offset);
+            }
+        }
+        Val::Tpl(parts) => {
+            for p in parts {
+                match p {
+                    Part::Text(id) => *id = id.saturating_add(str_offset),
+                    Part::Dyn(id, v) => {
+                        *id = id.saturating_add(str_offset);
+                        rebase_val(v, offset, str_offset);
+                    }
+                }
+            }
+        }
+        Val::Unknown | Val::Lit(_) | Val::Typed(_) | Val::Module | Val::Ext(_) => {}
+    }
+}
+
+fn extract_simple_tpl_key(url: &Val, out: &mut Vec<u32>) -> bool {
+    out.clear();
+    let Val::Tpl(parts) = url else {
+        return false;
+    };
+    for p in parts {
+        match p {
+            Part::Text(id) if *id < (1u32 << 31) => out.push(*id),
+            Part::Dyn(id, Val::Param(_, _)) if *id < (1u32 << 31) => out.push(*id | (1u32 << 31)),
+            _ => return false,
+        }
+    }
+    !out.is_empty()
+}
+
 enum FlatPart<'a> {
     Text(&'a str),
     OwnedText(String),
     Dyn(&'a str, &'a Val),
 }
 
-fn flush_pair(query: &mut Vec<FieldShape>, pair: &mut String, optional: bool) {
+struct TempField<'a> {
+    name: Cow<'a, str>,
+    ty: FieldType,
+    required: bool,
+    constant: Option<Value>,
+}
+
+impl TempField<'_> {
+    fn into_field_shape(self) -> FieldShape {
+        FieldShape {
+            name: self.name.into_owned(),
+            ty: self.ty,
+            required: self.required,
+            constant: self.constant,
+        }
+    }
+}
+
+fn flush_pair(query: &mut Vec<TempField<'_>>, pair: &mut String, optional: bool) {
     if let Some((key, value)) = pair.split_once('=')
         && !key.is_empty()
     {
-        push_field(
+        push_temp_field(
             query,
-            FieldShape {
-                name: percent_decode(key),
+            TempField {
+                name: Cow::Owned(percent_decode(key).into_owned()),
                 ty: FieldType::String,
                 required: !optional,
-                constant: Some(Value::String(percent_decode(value))),
+                constant: Some(Value::String(percent_decode(value).into_owned())),
             },
         );
     }
     pair.clear();
 }
 
-fn unknown_field(name: &str, required: bool) -> FieldShape {
-    FieldShape {
-        name: name.to_string(),
+fn unknown_temp_field(name: Cow<'_, str>, required: bool) -> TempField<'_> {
+    TempField {
+        name,
         ty: FieldType::Unknown,
         required,
         constant: None,
     }
 }
 
-fn push_field(out: &mut Vec<FieldShape>, field: FieldShape) {
-    match out.iter_mut().find(|f| f.name == field.name) {
+fn push_temp_field<'a>(out: &mut Vec<TempField<'a>>, field: TempField<'a>) {
+    match out.iter_mut().find(|f| f.name.as_ref() == field.name.as_ref()) {
         Some(existing) => {
             existing.required |= field.required;
             existing.ty = join_types(existing.ty, field.ty);
@@ -692,16 +949,20 @@ fn push_field(out: &mut Vec<FieldShape>, field: FieldShape) {
     }
 }
 
-fn merge_fields_drain(into: &mut Vec<FieldShape>, next: &mut Vec<FieldShape>, is_base: bool) {
+fn merge_temp_fields_drain(
+    into: &mut Vec<FieldShape>,
+    next: &mut Vec<TempField<'_>>,
+    is_base: bool,
+) {
     if is_base {
         for f in into.iter_mut() {
-            if !next.iter().any(|n| n.name == f.name) {
+            if !next.iter().any(|n| n.name.as_ref() == f.name.as_str()) {
                 f.required = false;
             }
         }
     }
     for mut field in next.drain(..) {
-        match into.iter_mut().find(|f| f.name == field.name) {
+        match into.iter_mut().find(|f| f.name.as_str() == field.name.as_ref()) {
             Some(existing) => {
                 existing.ty = join_types(existing.ty, field.ty);
                 if is_base {
@@ -717,7 +978,7 @@ fn merge_fields_drain(into: &mut Vec<FieldShape>, next: &mut Vec<FieldShape>, is
                     // Sent by one wrapper only: a default would leak into the other's requests.
                     field.constant = None;
                 }
-                into.push(field);
+                into.push(field.into_field_shape());
             }
         }
     }
@@ -766,21 +1027,23 @@ pub fn structural_key(path: &str) -> String {
     out
 }
 
-fn escape_pointer(name: &str) -> String {
+fn escape_pointer(name: &str) -> Cow<'_, str> {
     if !name.as_bytes().iter().any(|&b| b == b'~' || b == b'/') {
-        return name.to_string();
+        return Cow::Borrowed(name);
     }
-    name.replace('~', "~0").replace('/', "~1")
+    Cow::Owned(name.replace('~', "~0").replace('/', "~1"))
 }
 
-fn percent_decode(raw: &str) -> String {
+fn percent_decode(raw: &str) -> Cow<'_, str> {
     if !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
-        return raw.to_string();
+        return Cow::Borrowed(raw);
     }
-    url::form_urlencoded::parse(format!("k={raw}").as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_default()
+    Cow::Owned(
+        url::form_urlencoded::parse(format!("k={raw}").as_bytes())
+            .next()
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default(),
+    )
 }
 
 fn join_literals(items: &[Value]) -> String {
@@ -833,7 +1096,7 @@ fn mentions(val: &Val, id: FnId) -> bool {
     }
 }
 
-fn substitute(val: &Val, id: FnId, args: &[Val], depth: usize) -> Val {
+fn substitute(val: &Val, id: FnId, args: &[Val], depth: usize, strings: &StrPool) -> Val {
     if depth > MAX_DEPTH {
         return Val::Unknown;
     }
@@ -842,15 +1105,15 @@ fn substitute(val: &Val, id: FnId, args: &[Val], depth: usize) -> Val {
             .iter()
             .map(|f| Field {
                 name: f.name.clone(),
-                val: substitute(&f.val, id, args, depth + 1),
+                val: substitute(&f.val, id, args, depth + 1, strings),
                 optional: f.optional,
             })
             .collect()
     };
     match val {
         Val::Param(owner, idx) if *owner == id => args.get(*idx).cloned().unwrap_or(Val::Lit(Value::Null)),
-        Val::Md5(v) => Val::Md5(Box::new(substitute(v, id, args, depth + 1))),
-        Val::Opt(v) => Val::Opt(Box::new(substitute(v, id, args, depth + 1))),
+        Val::Md5(v) => Val::Md5(Box::new(substitute(v, id, args, depth + 1, strings))),
+        Val::Opt(v) => Val::Opt(Box::new(substitute(v, id, args, depth + 1, strings))),
         Val::Obj { fields, open } => Val::Obj { fields: subst_fields(fields), open: *open },
         Val::Search { fields, open } => Val::Search { fields: subst_fields(fields), open: *open },
         Val::Form { fields, open } => Val::Form { fields: subst_fields(fields), open: *open },
@@ -861,10 +1124,12 @@ fn substitute(val: &Val, id: FnId, args: &[Val], depth: usize) -> Val {
                 .map(|(i, p)| match p {
                     // A literal argument in the path is one caller's value, not a fixed segment,
                     // unless it is the URL a wrapper extends.
-                    Part::Dyn(n, v) => match substitute(v, id, args, depth + 1) {
-                        url @ Val::Lit(_) if i == 0 && is_url_literal(&url) => Part::Dyn(n.clone(), url),
-                        lit @ Val::Lit(_) => Part::Dyn(n.clone(), typed(&lit)),
-                        other => Part::Dyn(n.clone(), other),
+                    Part::Dyn(n, v) => match substitute(v, id, args, depth + 1, strings) {
+                        url @ Val::Lit(_) if i == 0 && is_url_literal(&url, strings) => {
+                            Part::Dyn(*n, url)
+                        }
+                        lit @ Val::Lit(_) => Part::Dyn(*n, typed(&lit)),
+                        other => Part::Dyn(*n, other),
                     },
                     text => text.clone(),
                 })
@@ -889,7 +1154,7 @@ struct Binding<'p, 'a> {
 #[derive(Debug)]
 enum VarMap<'p, 'a> {
     Small(Vec<(&'a str, Binding<'p, 'a>)>),
-    Large(HashMap<&'a str, Binding<'p, 'a>>),
+    Large(FxHashMap<&'a str, Binding<'p, 'a>>),
 }
 
 impl Default for VarMap<'_, '_> {
@@ -927,22 +1192,15 @@ impl<'p, 'a> VarMap<'p, 'a> {
         }
     }
 
-    fn has_lazy(&self) -> bool {
-        match self {
-            Self::Small(v) => v.iter().any(|(_, b)| matches!(b.val, BindingVal::Lazy(_))),
-            Self::Large(m) => m.values().any(|b| matches!(b.val, BindingVal::Lazy(_))),
-        }
-    }
-
-    fn insert(&mut self, name: &'a str, binding: Binding<'p, 'a>) {
+    fn insert(&mut self, name: &'a str, binding: Binding<'p, 'a>) -> Option<Binding<'p, 'a>> {
         match self {
             Self::Small(v) => {
                 if let Some((_, existing)) = v.iter_mut().find(|(k, _)| *k == name) {
-                    *existing = binding;
-                    return;
+                    return Some(std::mem::replace(existing, binding));
                 }
                 if v.len() >= 16 {
-                    let mut map = HashMap::with_capacity(v.len() + 8);
+                    let mut map =
+                        FxHashMap::with_capacity_and_hasher(v.len() + 8, crate::js_ast::FxBuildHasher);
                     for (k, b) in v.drain(..) {
                         map.insert(k, b);
                     }
@@ -951,10 +1209,9 @@ impl<'p, 'a> VarMap<'p, 'a> {
                 } else {
                     v.push((name, binding));
                 }
+                None
             }
-            Self::Large(m) => {
-                m.insert(name, binding);
-            }
+            Self::Large(m) => m.insert(name, binding),
         }
     }
 }
@@ -962,6 +1219,7 @@ impl<'p, 'a> VarMap<'p, 'a> {
 #[derive(Debug, Default)]
 struct Scope<'p, 'a> {
     vars: VarMap<'p, 'a>,
+    lazy_count: usize,
     function: Option<FnId>,
     /// `(exported name, local name)` pairs resolved when the scope closes.
     pending_exports: Vec<(Cow<'a, str>, &'a str)>,
@@ -971,6 +1229,9 @@ struct Walker<'p, 'a, 's, 'c> {
     out: &'c mut ShapeCollector,
     ast: Option<&'c mut crate::js_ast::AstEndpointExtractor<'a>>,
     source: &'s str,
+    has_md5: bool,
+    has_fetch_shadow: bool,
+    total_lazy: usize,
     scopes: Vec<Scope<'p, 'a>>,
     scope_pool: Vec<Scope<'p, 'a>>,
     /// Enclosing conditionals within the current function.
@@ -978,16 +1239,17 @@ struct Walker<'p, 'a, 's, 'c> {
 }
 
 impl<'p, 'a> Walker<'p, 'a, '_, '_> {
-    fn lookup_val(&self, name: &str, depth: usize, scope_limit: usize) -> Option<Val> {
+    fn lookup_val(&mut self, name: &str, depth: usize, scope_limit: usize) -> Option<Val> {
         let limit = scope_limit.min(self.scopes.len());
-        let (idx, binding) = self.scopes[..limit]
+        let (idx, binding_val) = self.scopes[..limit]
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(i, s)| s.vars.get(name).map(|b| (i, b)))?;
-        match &binding.val {
+            .find_map(|(i, s)| s.vars.get(name).map(|b| (i, &b.val)))?;
+        match binding_val {
             BindingVal::Eager(v) => Some(v.clone()),
             BindingVal::Lazy(expr) => {
+                let expr = *expr;
                 if depth >= MAX_DEPTH {
                     Some(Val::Unknown)
                 } else {
@@ -997,34 +1259,58 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         }
     }
 
-    fn lookup_fn(&self, name: &str) -> Option<FnId> {
-        match self.lookup_val(name, 0, self.scopes.len()) {
-            Some(Val::Func(f)) => Some(f),
-            _ => None,
+    fn lookup_fn(&mut self, name: &str) -> Option<FnId> {
+        let (idx, binding_val) = self
+            .scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, s)| s.vars.get(name).map(|b| (i, &b.val)))?;
+        match binding_val {
+            BindingVal::Eager(Val::Func(f)) => Some(*f),
+            BindingVal::Eager(_) => None,
+            BindingVal::Lazy(expr) => {
+                let expr = *expr;
+                match self.eval_in(expr, 1, idx + 1) {
+                    Val::Func(f) => Some(f),
+                    _ => None,
+                }
+            }
         }
     }
 
     fn bind(&mut self, name: &'a str, val: Val) {
-        if self
-            .scopes
-            .last()
-            .is_some_and(|s| s.vars.contains_key(name))
+        if name == "fetch" {
+            self.has_fetch_shadow = true;
+        }
+        if self.total_lazy > 0
+            && self
+                .scopes
+                .last()
+                .is_some_and(|s| s.vars.contains_key(name))
         {
             self.force_all_lazy();
         }
         let cond_depth = self.cond_depth;
         if let Some(scope) = self.scopes.last_mut() {
-            scope.vars.insert(
+            let prev = scope.vars.insert(
                 name,
                 Binding {
                     val: BindingVal::Eager(val),
                     cond_depth,
                 },
             );
+            if matches!(prev, Some(Binding { val: BindingVal::Lazy(_), .. })) {
+                scope.lazy_count = scope.lazy_count.saturating_sub(1);
+                self.total_lazy = self.total_lazy.saturating_sub(1);
+            }
         }
     }
 
     fn bind_lazy(&mut self, name: &'a str, expr: &'p Expression<'a>) {
+        if name == "fetch" {
+            self.has_fetch_shadow = true;
+        }
         if self
             .scopes
             .last()
@@ -1034,13 +1320,17 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             let evaluated = self.eval(expr, 0);
             let cond_depth = self.cond_depth;
             if let Some(scope) = self.scopes.last_mut() {
-                scope.vars.insert(
+                let prev = scope.vars.insert(
                     name,
                     Binding {
                         val: BindingVal::Eager(evaluated),
                         cond_depth,
                     },
                 );
+                if matches!(prev, Some(Binding { val: BindingVal::Lazy(_), .. })) {
+                    scope.lazy_count = scope.lazy_count.saturating_sub(1);
+                    self.total_lazy = self.total_lazy.saturating_sub(1);
+                }
             }
             return;
         }
@@ -1053,16 +1343,21 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     cond_depth,
                 },
             );
+            scope.lazy_count += 1;
+            self.total_lazy += 1;
         }
     }
 
     /// Forces any lazy bindings in all active scopes before a variable reassignment so
     /// sequential evaluation semantics are preserved (`let a = 1; const b = { x: a }; a = 2;`).
     fn force_all_lazy(&mut self) {
-        if !self.scopes.iter().any(|s| s.vars.has_lazy()) {
+        if self.total_lazy == 0 {
             return;
         }
         for idx in 0..self.scopes.len() {
+            if self.scopes[idx].lazy_count == 0 {
+                continue;
+            }
             let lazy_items: Vec<(&'a str, &'p Expression<'a>)> = match &self.scopes[idx].vars {
                 VarMap::Small(v) => v
                     .iter()
@@ -1085,6 +1380,8 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     binding.val = BindingVal::Eager(evaluated);
                 }
             }
+            self.total_lazy = self.total_lazy.saturating_sub(self.scopes[idx].lazy_count);
+            self.scopes[idx].lazy_count = 0;
         }
     }
 
@@ -1101,6 +1398,8 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             if let Some(binding) = self.scopes[idx].vars.get_mut(name) {
                 binding.val = BindingVal::Eager(evaluated);
             }
+            self.scopes[idx].lazy_count = self.scopes[idx].lazy_count.saturating_sub(1);
+            self.total_lazy = self.total_lazy.saturating_sub(1);
         }
         let cond_depth = self.cond_depth;
         let binding = self.scopes.get_mut(idx)?.vars.get_mut(name)?;
@@ -1132,6 +1431,8 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             }
         }
         if let Some(mut popped) = self.scopes.pop() {
+            self.total_lazy = self.total_lazy.saturating_sub(popped.lazy_count);
+            popped.lazy_count = 0;
             popped.vars.clear();
             popped.function = None;
             popped.pending_exports.clear();
@@ -1142,8 +1443,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     }
 
     fn new_function(&mut self, span: oxc_span::Span) -> FnId {
-        let len = span.end.saturating_sub(span.start) as usize;
-        let is_md5 = if len < 400 {
+        let is_md5 = if self.has_md5 && (span.end.saturating_sub(span.start) as usize) < 400 {
             let body_source = self.slice(span);
             memchr::memmem::find(body_source.as_bytes(), b"md5").is_some()
                 && (body_source.contains("\"md5\"") || body_source.contains("'md5'"))
@@ -1230,21 +1530,23 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     }
 
     fn record_return(&mut self, val: Val) {
-        if let Some(id) = self.current_function()
-            && let Some(info) = self.out.functions.get_mut(id)
-        {
-            info.ret = Some(match info.ret.take() {
-                Some(prev) => choose(prev, val),
+        if let Some(id) = self.current_function() {
+            let prev = self.out.functions.get_mut(id).and_then(|info| info.ret.take());
+            let merged = match prev {
+                Some(prev) => choose(prev, val, &mut self.out.strings),
                 None => val,
-            });
+            };
+            if let Some(info) = self.out.functions.get_mut(id) {
+                info.ret = Some(merged);
+            }
         }
     }
 
-    fn eval(&self, expr: &Expression<'_>, depth: usize) -> Val {
+    fn eval(&mut self, expr: &Expression<'_>, depth: usize) -> Val {
         self.eval_in(expr, depth, self.scopes.len())
     }
 
-    fn eval_in(&self, expr: &Expression<'_>, depth: usize, scope_limit: usize) -> Val {
+    fn eval_in(&mut self, expr: &Expression<'_>, depth: usize, scope_limit: usize) -> Val {
         if depth > MAX_DEPTH {
             return Val::Unknown;
         }
@@ -1265,20 +1567,45 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 .lookup_val(id.name.as_str(), depth, scope_limit)
                 .unwrap_or(Val::Unknown),
             Expression::TemplateLiteral(t) => {
-                let mut parts = Vec::with_capacity(t.quasis.len() + t.expressions.len());
+                let mut parts: Vec<Part> = Vec::with_capacity(t.quasis.len() + t.expressions.len());
                 for (i, quasi) in t.quasis.iter().enumerate() {
                     let text = quasi.value.cooked.as_ref().unwrap_or(&quasi.value.raw).as_str();
                     if !text.is_empty() {
-                        parts.push(Part::Text(text.to_string()));
+                        if let Some(Part::Text(prev_id)) = parts.last_mut() {
+                            let mut combined = self.out.strings.get(*prev_id).to_string();
+                            combined.push_str(text);
+                            *prev_id = self.out.strings.intern(&combined);
+                        } else {
+                            parts.push(Part::Text(self.out.strings.intern(text)));
+                        }
                     }
                     if let Some(e) = t.expressions.get(i) {
-                        parts.push(Part::Dyn(
-                            placeholder_name(e),
-                            self.eval_in(e, next, scope_limit),
-                        ));
+                        let val = self.eval_in(e, next, scope_limit);
+                        match val {
+                            Val::Lit(Value::String(s)) => {
+                                if let Some(Part::Text(prev_id)) = parts.last_mut() {
+                                    let mut combined = self.out.strings.get(*prev_id).to_string();
+                                    combined.push_str(&s);
+                                    *prev_id = self.out.strings.intern(&combined);
+                                } else {
+                                    parts.push(Part::Text(self.out.strings.intern(&s)));
+                                }
+                            }
+                            other => {
+                                let name_id = self
+                                    .out
+                                    .strings
+                                    .intern(crate::js_ast::extract_placeholder_name_str(e));
+                                parts.push(Part::Dyn(name_id, other));
+                            }
+                        }
                     }
                 }
-                simplify_template(parts)
+                match parts.as_slice() {
+                    [] => Val::Lit(json!("")),
+                    [Part::Text(id)] => Val::Lit(Value::String(self.out.strings.get(*id).to_string())),
+                    _ => Val::Tpl(parts),
+                }
             }
             Expression::ParenthesizedExpression(p) => {
                 self.eval_in(&p.expression, next, scope_limit)
@@ -1293,10 +1620,11 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 .expressions
                 .last()
                 .map_or(Val::Unknown, |e| self.eval_in(e, next, scope_limit)),
-            Expression::ConditionalExpression(c) => choose(
-                self.eval_in(&c.consequent, next, scope_limit),
-                self.eval_in(&c.alternate, next, scope_limit),
-            ),
+            Expression::ConditionalExpression(c) => {
+                let cons = self.eval_in(&c.consequent, next, scope_limit);
+                let alt = self.eval_in(&c.alternate, next, scope_limit);
+                choose(cons, alt, &mut self.out.strings)
+            }
             Expression::LogicalExpression(l) => {
                 let right = self.eval_in(&l.right, next, scope_limit);
                 if l.operator == oxc_syntax::operator::LogicalOperator::And {
@@ -1335,7 +1663,15 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     let left = self.eval_in(&b.left, next, scope_limit);
                     let right = self.eval_in(&b.right, next, scope_limit);
                     if is_stringy(&left) || is_stringy(&right) {
-                        concat(left, placeholder_name(&b.left), right, placeholder_name(&b.right))
+                        let ln = self
+                            .out
+                            .strings
+                            .intern(crate::js_ast::extract_placeholder_name_str(&b.left));
+                        let rn = self
+                            .out
+                            .strings
+                            .intern(crate::js_ast::extract_placeholder_name_str(&b.right));
+                        concat(left, ln, right, rn, &mut self.out.strings)
                     } else if value_type(&left) != FieldType::Unknown && value_type(&right) != FieldType::Unknown {
                         Val::Typed(FieldType::Number)
                     } else {
@@ -1358,7 +1694,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                         ObjectPropertyKind::ObjectProperty(p) => match property_key(&p.key) {
                             Some(name) if !p.computed => {
                                 let val = self.eval_in(&p.value, next, scope_limit);
-                                set_field(&mut fields, name, val, false);
+                                set_field(&mut fields, name, val, false, &mut self.out.strings);
                             }
                             _ => open = true,
                         },
@@ -1372,7 +1708,13 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                                 Val::Obj { fields: inner, open: inner_open } => {
                                     open |= inner_open;
                                     for f in inner {
-                                        set_field(&mut fields, f.name, f.val, f.optional || conditional);
+                                        set_field(
+                                            &mut fields,
+                                            f.name,
+                                            f.val,
+                                            f.optional || conditional,
+                                            &mut self.out.strings,
+                                        );
                                     }
                                 }
                                 Val::Lit(Value::Null) => {}
@@ -1418,7 +1760,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     }
 
     fn eval_member(
-        &self,
+        &mut self,
         object: &Expression<'_>,
         name: &str,
         depth: usize,
@@ -1435,7 +1777,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         }
     }
 
-    fn eval_new(&self, new: &NewExpression<'_>, depth: usize, scope_limit: usize) -> Val {
+    fn eval_new(&mut self, new: &NewExpression<'_>, depth: usize, scope_limit: usize) -> Val {
         let Some(name) = callee_name(&new.callee) else {
             return Val::Unknown;
         };
@@ -1457,19 +1799,19 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         }
     }
 
-    fn eval_call(&self, call: &CallExpression<'_>, depth: usize, scope_limit: usize) -> Val {
-        let arg = |idx: usize| {
+    fn eval_call(&mut self, call: &CallExpression<'_>, depth: usize, scope_limit: usize) -> Val {
+        let eval_arg0 = |w: &mut Self| {
             call.arguments
-                .get(idx)
+                .first()
                 .and_then(Argument::as_expression)
-                .map_or(Val::Unknown, |e| self.eval_in(e, depth, scope_limit))
+                .map_or(Val::Unknown, |e| w.eval_in(e, depth, scope_limit))
         };
         let callee = unwrap_callee(&call.callee);
         if let Expression::StaticMemberExpression(m) = callee {
             let name = m.property.name.as_str();
             let on_global = |global: &str| matches!(&m.object, Expression::Identifier(id) if id.name == global);
             if on_global("JSON") && name == "stringify" {
-                return arg(0);
+                return eval_arg0(self);
             }
             if on_global("Math") {
                 return Val::Typed(if matches!(name, "floor" | "round" | "ceil" | "trunc") {
@@ -1485,7 +1827,10 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 return Val::Obj { fields: Vec::new(), open: true };
             }
             // Turbopack/webpack module import: `t.i(995160)` / `r(995160)`.
-            if matches!(name, "i" | "r" | "n") && call.arguments.len() == 1 && matches!(arg(0), Val::Lit(Value::Number(_))) {
+            if matches!(name, "i" | "r" | "n")
+                && call.arguments.len() == 1
+                && matches!(eval_arg0(self), Val::Lit(Value::Number(_)))
+            {
                 return Val::Module;
             }
             match name {
@@ -1499,7 +1844,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 | "padStart" => return Val::Typed(FieldType::String),
                 "getTime" | "valueOf" => return Val::Typed(FieldType::Integer),
                 "map" | "filter" | "slice" | "concat" | "flatMap" => return Val::Typed(FieldType::Array),
-                "digest" if self.slice(call.span).contains("md5") => {
+                "digest" if self.has_md5 && self.slice(call.span).contains("md5") => {
                     return Val::Md5(Box::new(self.md5_input(&m.object, depth, scope_limit)));
                 }
                 _ => {}
@@ -1520,30 +1865,36 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     return Val::Md5(Box::new(args.into_iter().next().unwrap_or(Val::Unknown)));
                 }
                 match info.and_then(|f| f.ret.as_ref()) {
-                    Some(ret) if Self::is_url(ret, &args, id) => substitute(ret, id, &args, 0),
+                    Some(ret) => {
+                        let sub = substitute(ret, id, &args, 0, &self.out.strings);
+                        if is_url_literal(&sub, &self.out.strings) {
+                            sub
+                        } else {
+                            Val::Unknown
+                        }
+                    }
                     // Unknown helper around a URL (`withToken("/api/x")`): keep the URL.
-                    None => args.into_iter().next().filter(is_url_literal).unwrap_or(Val::Unknown),
-                    Some(_) => Val::Unknown,
+                    None => args
+                        .into_iter()
+                        .next()
+                        .filter(|v| is_url_literal(v, &self.out.strings))
+                        .unwrap_or(Val::Unknown),
                 }
             }
             _ => match callee_name(callee) {
-                Some("encodeURIComponent" | "encodeURI") => arg(0),
+                Some("encodeURIComponent" | "encodeURI") => eval_arg0(self),
                 Some("String") => Val::Typed(FieldType::String),
                 Some("Number" | "parseFloat") => Val::Typed(FieldType::Number),
                 Some("parseInt") => Val::Typed(FieldType::Integer),
                 Some("Boolean") => Val::Typed(FieldType::Boolean),
-                Some("md5" | "MD5") => Val::Md5(Box::new(arg(0))),
+                Some("md5" | "MD5") => Val::Md5(Box::new(eval_arg0(self))),
                 _ => Val::Unknown,
             },
         }
     }
 
-    fn is_url(ret: &Val, args: &[Val], id: FnId) -> bool {
-        is_url_literal(&substitute(ret, id, args, 0))
-    }
-
     /// `createHash("md5").update(x)` -> `x`
-    fn md5_input(&self, expr: &Expression<'_>, depth: usize, scope_limit: usize) -> Val {
+    fn md5_input(&mut self, expr: &Expression<'_>, depth: usize, scope_limit: usize) -> Val {
         if let Expression::CallExpression(update) = expr
             && let Some(input) = update.arguments.first().and_then(Argument::as_expression)
         {
@@ -1571,10 +1922,23 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             .get(1)
             .and_then(Argument::as_expression)
             .map_or(Val::Unknown, |e| self.eval(e, 0));
+        let key_owned = key.value.to_string();
         if let Some((target, conditional)) = self.lookup_mut(id.name.as_str())
             && let Val::Form { fields, .. } | Val::Search { fields, .. } = target
         {
-            set_field(fields, key.value.to_string(), val, conditional);
+            let mut fields_taken = std::mem::take(fields);
+            set_field(
+                &mut fields_taken,
+                key_owned,
+                val,
+                conditional,
+                &mut self.out.strings,
+            );
+            if let Some((Val::Form { fields, .. } | Val::Search { fields, .. }, _)) =
+                self.lookup_mut(id.name.as_str())
+            {
+                *fields = fields_taken;
+            }
             return true;
         }
         false
@@ -1648,7 +2012,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     /// Evaluates only `method` and `body` from a `fetch(url, init)` object literal when possible,
     /// skipping unused properties such as `headers`, `credentials`, `mode`, and `signal`.
     fn eval_fetch_init(
-        &self,
+        &mut self,
         expr: &Expression<'_>,
     ) -> (Option<Option<Cow<'static, str>>>, Option<Val>) {
         let mut cur = expr;
@@ -1723,7 +2087,30 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         self.track_exports(call);
         let callee = unwrap_callee(&call.callee);
 
-        let eval_args = |w: &Self| -> Vec<Val> {
+        // Fast path for unshadowed global `fetch(url, init?)`: avoids a full scope lookup on every call.
+        if !self.has_fetch_shadow
+            && let Expression::Identifier(id) = callee
+            && id.name == "fetch"
+        {
+            let Some(first) = call.arguments.first().and_then(Argument::as_expression) else {
+                return;
+            };
+            let second = call.arguments.get(1).and_then(Argument::as_expression);
+            let (method_val, body_val) = match second {
+                Some(e) => self.eval_fetch_init(e),
+                None => (None, None),
+            };
+            let method = match method_val {
+                Some(Some(m)) => m,
+                Some(None) => return,
+                None => Cow::Borrowed("GET"),
+            };
+            let url = self.eval(first, 0);
+            self.record(method, url, body_val, false);
+            return;
+        }
+
+        let eval_args = |w: &mut Self| -> Vec<Val> {
             call.arguments
                 .iter()
                 .map(|a| a.as_expression().map_or(Val::Unknown, |e| w.eval(e, 0)))
@@ -1792,7 +2179,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         multipart: bool,
     ) {
         // Keep URLs that are literal or that a caller may still supply.
-        if !is_url_literal(&url) && param_owner(&url).is_none() {
+        if !is_url_literal(&url, &self.out.strings) && param_owner(&url).is_none() {
             return;
         }
         let owner = param_owner(&url)
@@ -1808,6 +2195,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     }
 
     fn walk_program(&mut self, it: &'p Program<'a>) {
+        self.out.functions.reserve(it.body.len());
         self.hoist(&it.body);
         self.walk_statements(&it.body);
     }
@@ -1900,7 +2288,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 arg,
                 Expression::CallExpression(c)
                     if matches!(unwrap_callee(&c.callee), Expression::Identifier(id) if id.name == "fetch")
-            ) && self.lookup_fn("fetch").is_none();
+            ) && (!self.has_fetch_shadow || self.lookup_fn("fetch").is_none());
             let val = if is_global_fetch_call {
                 Val::Unknown
             } else {
@@ -1941,30 +2329,60 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             (AssignmentTarget::AssignmentTargetIdentifier(id), AssignmentOperator::Addition) => {
                 self.force_all_lazy();
                 let right = self.eval(&it.right, 0);
-                if let Some((target, conditional)) = self.lookup_mut(id.name.as_str())
-                    && is_stringy(target)
-                {
+                let param_id = self.out.strings.intern("param");
+                let left_opt = self
+                    .lookup_mut(id.name.as_str())
+                    .filter(|(target, _)| is_stringy(target))
+                    .map(|(target, conditional)| {
+                        (std::mem::replace(target, Val::Unknown), conditional)
+                    });
+                if let Some((left, conditional)) = left_opt {
                     let right = if conditional { optional(right) } else { right };
-                    let left = std::mem::replace(target, Val::Unknown);
-                    *target = concat(left, "param".to_string(), right, "param".to_string());
+                    let combined = concat(left, param_id, right, param_id, &mut self.out.strings);
+                    if let Some((target, _)) = self.lookup_mut(id.name.as_str()) {
+                        *target = combined;
+                    }
                 }
             }
             (AssignmentTarget::AssignmentTargetIdentifier(id), AssignmentOperator::Assign) => {
                 self.force_all_lazy();
                 let right = self.eval(&it.right, 0);
-                if let Some((target, conditional)) = self.lookup_mut(id.name.as_str()) {
-                    let previous = std::mem::replace(target, Val::Unknown);
-                    *target = if conditional { choose(previous, right) } else { right };
+                let prev_opt = self.lookup_mut(id.name.as_str()).map(|(target, conditional)| {
+                    (std::mem::replace(target, Val::Unknown), conditional)
+                });
+                if let Some((previous, conditional)) = prev_opt {
+                    let next_val = if conditional {
+                        choose(previous, right, &mut self.out.strings)
+                    } else {
+                        right
+                    };
+                    if let Some((target, _)) = self.lookup_mut(id.name.as_str()) {
+                        *target = next_val;
+                    }
                 }
             }
             (AssignmentTarget::StaticMemberExpression(m), AssignmentOperator::Assign) => {
                 if let Expression::Identifier(id) = &m.object {
                     self.force_all_lazy();
                     let right = self.eval(&it.right, 0);
-                    if let Some((Val::Obj { fields, .. }, conditional)) =
-                        self.lookup_mut(id.name.as_str())
-                    {
-                        set_field(fields, m.property.name.to_string(), right, conditional);
+                    let taken = self.lookup_mut(id.name.as_str()).and_then(|(val, cond)| {
+                        if let Val::Obj { fields, .. } = val {
+                            Some((std::mem::take(fields), cond))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((mut fields_taken, conditional)) = taken {
+                        set_field(
+                            &mut fields_taken,
+                            m.property.name.to_string(),
+                            right,
+                            conditional,
+                            &mut self.out.strings,
+                        );
+                        if let Some((Val::Obj { fields, .. }, _)) = self.lookup_mut(id.name.as_str()) {
+                            *fields = fields_taken;
+                        }
                     }
                 }
             }
@@ -2360,7 +2778,7 @@ fn typed(val: &Val) -> Val {
 }
 
 /// Merges the two outcomes of a branch.
-fn choose(a: Val, b: Val) -> Val {
+fn choose(a: Val, b: Val, strings: &mut StrPool) -> Val {
     let is_empty = |v: &Val| match v {
         Val::Lit(Value::Null) => true,
         Val::Lit(Value::String(s)) => s.is_empty(),
@@ -2387,7 +2805,7 @@ fn choose(a: Val, b: Val) -> Val {
                 match fa.iter_mut().find(|g| g.name == f.name) {
                     Some(existing) => {
                         let previous = std::mem::replace(&mut existing.val, Val::Unknown);
-                        existing.val = choose(previous, f.val);
+                        existing.val = choose(previous, f.val, strings);
                         existing.optional |= f.optional;
                     }
                     None => fa.push(Field { optional: true, ..f }),
@@ -2401,13 +2819,17 @@ fn choose(a: Val, b: Val) -> Val {
         (Val::Tpl(parts), other) | (other, Val::Tpl(parts))
             if matches!(parts.first(), Some(Part::Dyn(_, first)) if *first == other) =>
         {
+            let param_id = strings.intern("param");
             Val::Tpl(
                 parts
                     .into_iter()
                     .enumerate()
                     .map(|(i, part)| match part {
                         part if i == 0 => part,
-                        Part::Text(t) => Part::Dyn("param".to_string(), optional(Val::Lit(json!(t)))),
+                        Part::Text(t) => {
+                            let s = strings.get(t).to_string();
+                            Part::Dyn(param_id, optional(Val::Lit(Value::String(s))))
+                        }
                         Part::Dyn(n, v) => Part::Dyn(n, optional(v)),
                     })
                     .collect(),
@@ -2429,59 +2851,75 @@ fn is_stringy(val: &Val) -> bool {
     )
 }
 
-fn is_url_literal(val: &Val) -> bool {
+fn is_url_literal(val: &Val, strings: &StrPool) -> bool {
     let is_url = |s: &str| {
         (s.starts_with('/') && !s.starts_with("//")) || s.starts_with("https://") || s.starts_with("http://")
     };
     match val {
         Val::Lit(Value::String(s)) => is_url(s),
         Val::Tpl(parts) => match parts.first() {
-            Some(Part::Text(t)) => is_url(t),
-            Some(Part::Dyn(_, v)) => is_url_literal(v),
+            Some(Part::Text(t)) => is_url(strings.get(*t)),
+            Some(Part::Dyn(_, v)) => is_url_literal(v, strings),
             None => false,
         },
-        Val::Opt(v) => is_url_literal(v),
+        Val::Opt(v) => is_url_literal(v, strings),
         _ => false,
     }
 }
 
-fn concat(left: Val, left_name: String, right: Val, right_name: String) -> Val {
+fn concat(
+    left: Val,
+    left_name: StrId,
+    right: Val,
+    right_name: StrId,
+    strings: &mut StrPool,
+) -> Val {
     let mut parts = Vec::new();
     for (val, name) in [(left, left_name), (right, right_name)] {
         match val {
             Val::Tpl(inner) => parts.extend(inner),
-            Val::Lit(Value::String(s)) => parts.push(Part::Text(s)),
+            Val::Lit(Value::String(s)) => parts.push(Part::Text(strings.intern(&s))),
             other => parts.push(Part::Dyn(name, other)),
         }
     }
-    simplify_template(parts)
+    simplify_template(parts, strings)
 }
 
-fn simplify_template(parts: Vec<Part>) -> Val {
-    let mut out: Vec<Part> = Vec::new();
+fn simplify_template(parts: Vec<Part>, strings: &mut StrPool) -> Val {
+    let mut out: Vec<Part> = Vec::with_capacity(parts.len());
     for part in parts {
         let part = match part {
-            Part::Dyn(_, Val::Lit(Value::String(s))) => Part::Text(s),
+            Part::Dyn(_, Val::Lit(Value::String(s))) => Part::Text(strings.intern(&s)),
             other => other,
         };
         match (out.last_mut(), part) {
-            (Some(Part::Text(prev)), Part::Text(next)) => prev.push_str(&next),
+            (Some(Part::Text(prev_id)), Part::Text(next_id)) => {
+                let mut combined = strings.get(*prev_id).to_string();
+                combined.push_str(strings.get(next_id));
+                *prev_id = strings.intern(&combined);
+            }
             (_, part) => out.push(part),
         }
     }
     match out.as_slice() {
         [] => Val::Lit(json!("")),
-        [Part::Text(s)] => Val::Lit(json!(s)),
+        [Part::Text(id)] => Val::Lit(Value::String(strings.get(*id).to_string())),
         _ => Val::Tpl(out),
     }
 }
 
-fn set_field(fields: &mut Vec<Field>, name: String, val: Val, optional: bool) {
+fn set_field(
+    fields: &mut Vec<Field>,
+    name: String,
+    val: Val,
+    optional: bool,
+    strings: &mut StrPool,
+) {
     match fields.iter_mut().find(|f| f.name == name) {
         Some(existing) => {
             existing.val = if optional {
                 let previous = std::mem::replace(&mut existing.val, Val::Unknown);
-                choose(previous, val)
+                choose(previous, val, strings)
             } else {
                 existing.optional = false;
                 val
@@ -2515,10 +2953,6 @@ fn callee_name<'e>(expr: &'e Expression<'_>) -> Option<&'e str> {
         Expression::StaticMemberExpression(m) => Some(m.property.name.as_str()),
         _ => None,
     }
-}
-
-fn placeholder_name(expr: &Expression<'_>) -> String {
-    crate::js_ast::extract_placeholder_name(expr)
 }
 
 /// Recognizes a password login request, returning `(username field, password field)`.

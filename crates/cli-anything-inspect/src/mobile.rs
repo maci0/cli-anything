@@ -101,6 +101,59 @@ struct MobileAuthHints {
     google_oauth_scopes: BTreeSet<String>,
 }
 
+impl MobileAuthHints {
+    fn merge(&mut self, other: Self) {
+        self.has_api_key_header |= other.has_api_key_header;
+        self.has_basic_auth |= other.has_basic_auth;
+        self.has_bearer_auth |= other.has_bearer_auth;
+        self.has_google_oauth |= other.has_google_oauth;
+        for scope in other.google_oauth_scopes {
+            if self.google_oauth_scopes.len() >= 16 {
+                break;
+            }
+            self.google_oauth_scopes.insert(scope);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ApkBinaryEntryKind {
+    FlutterLibapp,
+    ReactNativeBundle,
+    XamarinAssembly,
+    NativeSo,
+    Dex,
+}
+
+fn scan_apk_binary_entry(
+    kind: ApkBinaryEntryKind,
+    payload: &[u8],
+    endpoints: &mut BTreeSet<String>,
+    auth_hints: &mut MobileAuthHints,
+) {
+    match kind {
+        ApkBinaryEntryKind::FlutterLibapp => {
+            extract_flutter_libapp_endpoints(payload, endpoints, auth_hints);
+        }
+        ApkBinaryEntryKind::ReactNativeBundle => {
+            extract_react_native_bundle_endpoints(payload, endpoints, auth_hints);
+        }
+        ApkBinaryEntryKind::XamarinAssembly => {
+            extract_xamarin_assembly_endpoints(payload, endpoints, auth_hints);
+        }
+        ApkBinaryEntryKind::NativeSo => {
+            extract_native_so_endpoints(payload, endpoints, auth_hints);
+        }
+        ApkBinaryEntryKind::Dex => {
+            for_each_dex_string(payload, |s| {
+                collect_endpoints_from_dex_string(&s, endpoints);
+                extract_atproto_xrpc_from_string(&s, endpoints);
+                record_auth_hints_from_string(&s, auth_hints);
+            });
+        }
+    }
+}
+
 /// Inspects raw Android APK bytes (ZIP archive) under `AuthorizedDeep` policy.
 ///
 /// Strictly refuses execution in `CleanRoom` mode and never performs SSL-pinning bypasses.
@@ -159,6 +212,7 @@ fn inspect_android_apk_with_hints(
     let mut proto_files = Vec::new();
     let mut has_network_security_config = false;
     let mut has_android_manifest = false;
+    let mut binary_tasks: Vec<(&str, ApkBinaryEntryKind, &[u8])> = Vec::new();
 
     for entry in &zip_entries {
         entries.push(entry.name.clone());
@@ -176,21 +230,17 @@ fn inspect_android_apk_with_hints(
 
         if let Some(payload) = entry.data.as_deref() {
             if selected_libapp.as_deref() == Some(entry.name.as_str()) && is_elf_magic(payload) {
-                extract_flutter_libapp_endpoints(payload, &mut endpoints, &mut auth_hints);
+                binary_tasks.push((&entry.name, ApkBinaryEntryKind::FlutterLibapp, payload));
             } else if is_react_native_bundle_entry(&lower) {
-                extract_react_native_bundle_endpoints(payload, &mut endpoints, &mut auth_hints);
+                binary_tasks.push((&entry.name, ApkBinaryEntryKind::ReactNativeBundle, payload));
             } else if is_selected_xamarin_entry(&lower, preferred_abi.as_deref()) {
-                extract_xamarin_assembly_endpoints(payload, &mut endpoints, &mut auth_hints);
+                binary_tasks.push((&entry.name, ApkBinaryEntryKind::XamarinAssembly, payload));
             } else if is_app_owned_so_entry(&lower, preferred_abi.as_deref())
                 && is_elf_magic(payload)
             {
-                extract_native_so_endpoints(payload, &mut endpoints, &mut auth_hints);
+                binary_tasks.push((&entry.name, ApkBinaryEntryKind::NativeSo, payload));
             } else if is_dex_magic(payload) {
-                for_each_dex_string(payload, |s| {
-                    collect_endpoints_from_dex_string(&s, &mut endpoints);
-                    extract_atproto_xrpc_from_string(&s, &mut endpoints);
-                    record_auth_hints_from_string(&s, &mut auth_hints);
-                });
+                binary_tasks.push((&entry.name, ApkBinaryEntryKind::Dex, payload));
             } else if is_binary_axml(payload) {
                 for s in extract_axml_strings(payload) {
                     collect_urls_from_text(&s, &mut endpoints);
@@ -213,6 +263,74 @@ fn inspect_android_apk_with_hints(
                     collect_urls_from_text(&text, &mut endpoints);
                 }
             }
+        }
+    }
+
+    // Sort binary entries by entry name so parallel execution merges in strictly deterministic order.
+    binary_tasks.sort_by(|a, b| a.0.cmp(b.0));
+
+    let avail = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get);
+    let num_threads = if binary_tasks.len() >= 2 && avail >= 2 {
+        avail.min(binary_tasks.len())
+    } else {
+        1
+    };
+
+    if num_threads <= 1 {
+        for &(_, kind, payload) in &binary_tasks {
+            scan_apk_binary_entry(kind, payload, &mut endpoints, &mut auth_hints);
+        }
+    } else {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let tasks_ref = binary_tasks.as_slice();
+        let mut results: Vec<(usize, BTreeSet<String>, MobileAuthHints)> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(num_threads - 1);
+                for _ in 1..num_threads {
+                    let next_ref = &next_idx;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(_, kind, payload)) = tasks_ref.get(idx) else {
+                                break;
+                            };
+                            let mut ep = BTreeSet::new();
+                            let mut hints = MobileAuthHints::default();
+                            scan_apk_binary_entry(kind, payload, &mut ep, &mut hints);
+                            local.push((idx, ep, hints));
+                        }
+                        local
+                    }));
+                }
+
+                // Caller thread participates in work-stealing loop.
+                let mut all = Vec::with_capacity(tasks_ref.len());
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(_, kind, payload)) = tasks_ref.get(idx) else {
+                        break;
+                    };
+                    let mut ep = BTreeSet::new();
+                    let mut hints = MobileAuthHints::default();
+                    scan_apk_binary_entry(kind, payload, &mut ep, &mut hints);
+                    all.push((idx, ep, hints));
+                }
+
+                for handle in handles {
+                    if let Ok(local) = handle.join() {
+                        all.extend(local);
+                    }
+                }
+                all
+            });
+
+        // Merge in sorted entry-name order (`task_idx` 0..binary_tasks.len()).
+        results.sort_by_key(|(idx, _, _)| *idx);
+        for (_, ep, hints) in results {
+            endpoints.extend(ep);
+            auth_hints.merge(hints);
         }
     }
 
@@ -1439,6 +1557,8 @@ fn parse_zip_entries_with_options<'a>(
         .min(max_possible_entries);
 
     let mut entries = Vec::with_capacity(safe_entry_count);
+    let mut deflate_jobs: Vec<(usize, &'a [u8], bool)> = Vec::new();
+    let mut total_deflate_bytes = 0usize;
     let mut cursor = cd_offset;
 
     for _ in 0..safe_entry_count {
@@ -1474,6 +1594,7 @@ fn parse_zip_entries_with_options<'a>(
             );
         }
 
+        let entry_idx = entries.len();
         let data = if should_extract(&name)
             && let (Ok(loc), Ok(comp), Ok(uncomp)) = (
                 usize::try_from(local_offset),
@@ -1492,15 +1613,13 @@ fn parse_zip_entries_with_options<'a>(
                         }
                     })
                 }
-                8 => extract_local_raw_slice(bytes, loc, comp)
-                    .and_then(|raw| {
-                        if prefix_cap {
-                            inflate_entry_prefix(raw, MAX_PRIMARY_BINARY_ENTRY_BYTES)
-                        } else {
-                            inflate_entry_bounded(raw)
-                        }
-                    })
-                    .map(Cow::Owned),
+                8 => {
+                    if let Some(raw) = extract_local_raw_slice(bytes, loc, comp) {
+                        total_deflate_bytes = total_deflate_bytes.saturating_add(raw.len());
+                        deflate_jobs.push((entry_idx, raw, prefix_cap));
+                    }
+                    None
+                }
                 _ => None,
             }
         } else {
@@ -1514,6 +1633,73 @@ fn parse_zip_entries_with_options<'a>(
         });
 
         cursor = extra_end.saturating_add(comment_len);
+    }
+
+    let avail = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get);
+    if deflate_jobs.len() >= 2 && total_deflate_bytes >= 32 * 1024 && avail >= 2 {
+        let num_threads = avail.min(deflate_jobs.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let jobs_ref = deflate_jobs.as_slice();
+        let inflated: Vec<(usize, Option<Vec<u8>>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(num_threads - 1);
+            for _ in 1..num_threads {
+                let next_ref = &next_idx;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(entry_idx, raw, prefix_cap)) = jobs_ref.get(i) else {
+                            break;
+                        };
+                        let out = if prefix_cap {
+                            inflate_entry_prefix(raw, MAX_PRIMARY_BINARY_ENTRY_BYTES)
+                        } else {
+                            inflate_entry_bounded(raw)
+                        };
+                        local.push((entry_idx, out));
+                    }
+                    local
+                }));
+            }
+
+            let mut all = Vec::with_capacity(jobs_ref.len());
+            loop {
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(entry_idx, raw, prefix_cap)) = jobs_ref.get(i) else {
+                    break;
+                };
+                let out = if prefix_cap {
+                    inflate_entry_prefix(raw, MAX_PRIMARY_BINARY_ENTRY_BYTES)
+                } else {
+                    inflate_entry_bounded(raw)
+                };
+                all.push((entry_idx, out));
+            }
+
+            for handle in handles {
+                if let Ok(local) = handle.join() {
+                    all.extend(local);
+                }
+            }
+            all
+        });
+        for (entry_idx, out) in inflated {
+            if let Some(entry) = entries.get_mut(entry_idx) {
+                entry.data = out.map(Cow::Owned);
+            }
+        }
+    } else {
+        for (entry_idx, raw, prefix_cap) in deflate_jobs {
+            let out = if prefix_cap {
+                inflate_entry_prefix(raw, MAX_PRIMARY_BINARY_ENTRY_BYTES)
+            } else {
+                inflate_entry_bounded(raw)
+            };
+            if let Some(entry) = entries.get_mut(entry_idx) {
+                entry.data = out.map(Cow::Owned);
+            }
+        }
     }
 
     let _has_compressed = entries.iter().any(|e| e.compression_method != 0);

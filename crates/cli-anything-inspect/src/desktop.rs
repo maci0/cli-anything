@@ -3050,11 +3050,23 @@ pub fn inspect_native_binary_bytes(
     let mut auth_hints = BTreeSet::new();
     let mut tauri_commands = BTreeSet::new();
 
-    scan_printable_ascii_bytes(scan_slice, &mut origins, &mut endpoints, &mut auth_hints);
+    let check_pyinstaller = matches!(format, "elf" | "pe");
+    let (has_tauri_marker, has_pyinstaller) = scan_native_binary_fused(
+        scan_slice,
+        true,
+        check_pyinstaller,
+        &mut origins,
+        &mut endpoints,
+        &mut auth_hints,
+    );
 
     // Detect Tauri v1/v2 markers, `__cmd__<name>` symbols, `invoke(...)` calls, and recover
     // embedded compressed frontend assets when Tauri markers are present.
-    let has_tauri = scan_tauri_bytes(scan_slice, &mut tauri_commands);
+    let has_tauri = if has_tauri_marker {
+        scan_tauri_bytes_inner(scan_slice, false, true, &mut tauri_commands)
+    } else {
+        false
+    };
     if has_tauri {
         scan_embedded_compressed_streams(
             scan_slice,
@@ -3068,7 +3080,7 @@ pub fn inspect_native_binary_bytes(
 
     // Detect PyInstaller CArchive cookie (`MEI\x0c\x0b\x0a\x0b\x0e`) near the tail of ELF/PE
     // binaries and scan zlib-compressed CArchive entries when present.
-    if matches!(format, "elf" | "pe") {
+    if has_pyinstaller {
         scan_pyinstaller_carchive(scan_slice, &mut origins, &mut endpoints, &mut auth_hints);
     }
 
@@ -3144,16 +3156,19 @@ fn is_printable_ascii(b: u8) -> bool {
 }
 
 /// Returns a bitmask with bit 7 set in each byte lane of `w` (little-endian) that is NOT
-/// printable ASCII (`0x20..=0x7e`). For the lowest failing lane `k` (all lanes `< k` in
-/// `0x20..=0x7e`), no borrow/carry enters lane `k`, so `(mask.trailing_zeros() >> 3)` is
-/// the exact byte offset of the first non-printable byte.
+/// printable ASCII (`0x20..=0x7e`). Every byte lane is computed independently with zero
+/// cross-lane borrow or carry, so:
+/// - `(mask.trailing_zeros() >> 3)` is the exact offset of the first non-printable byte (forward),
+/// - `(mask.leading_zeros() >> 3)` is the exact count of trailing printable bytes (backward).
 #[inline(always)]
 fn non_printable_mask_u64(w: u64) -> u64 {
     const HI: u64 = 0x8080_8080_8080_8080;
     const LO: u64 = 0x2020_2020_2020_2020;
     const ONE: u64 = 0x0101_0101_0101_0101;
     let low7 = w & !HI;
-    (w & HI) | (low7.wrapping_sub(LO) & HI) | (low7.wrapping_add(ONE) & HI)
+    let below_20 = ((low7 | HI).wrapping_sub(LO) ^ HI) & HI;
+    let is_7f = low7.wrapping_add(ONE) & HI;
+    (w & HI) | below_20 | is_7f
 }
 
 #[inline(always)]
@@ -3174,14 +3189,18 @@ fn expand_printable_ascii_bounds(bytes: &[u8], pivot: usize) -> (usize, usize) {
                 bytes[s + 6],
                 bytes[s + 7],
             ]);
-            if non_printable_mask_u64(w) == 0 {
+            let mask = non_printable_mask_u64(w);
+            if mask == 0 {
                 start = s;
             } else {
+                start -= (mask.leading_zeros() >> 3) as usize;
                 break;
             }
         }
-        while start > 0 && is_printable_ascii(bytes[start - 1]) {
-            start -= 1;
+        if start < 8 {
+            while start > 0 && is_printable_ascii(bytes[start - 1]) {
+                start -= 1;
+            }
         }
     }
 
@@ -3231,34 +3250,150 @@ fn slice_contains_oauth_endpoint_ci(slice: &[u8]) -> bool {
     false
 }
 
-fn scan_printable_ascii_bytes(
-    scan_slice: &[u8],
+/// AVX2 Teddy Aho-Corasick prefilter for the 3 lowercase/underscore Tauri marker prefixes
+/// (`__cmd__`, `ipc`, `tauri`). Uses `MatchKind::LeftmostFirst` so Teddy SIMD is always enabled.
+static TAURI_LOW_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
+    std::sync::LazyLock::new(|| {
+        aho_corasick::AhoCorasickBuilder::new()
+            .match_kind(aho_corasick::MatchKind::LeftmostFirst)
+            .build([b"__cmd__".as_slice(), b"ipc".as_slice(), b"tauri".as_slice()])
+            .ok()
+    });
+
+static F_BEARER_SPACE: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+    std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"Bearer "));
+
+#[derive(Default)]
+struct NativeAuthFlags {
+    has_gotify: bool,
+    has_syncthing: bool,
+    has_x_api_key: bool,
+    has_auth_token: bool,
+    has_api_key: bool,
+    has_bearer: bool,
+    has_auth_word: bool,
+    has_basic: bool,
+    has_auth_code: bool,
+    has_oauth2: bool,
+}
+
+impl NativeAuthFlags {
+    #[inline]
+    fn merge(&mut self, other: &Self) {
+        self.has_gotify |= other.has_gotify;
+        self.has_syncthing |= other.has_syncthing;
+        self.has_x_api_key |= other.has_x_api_key;
+        self.has_auth_token |= other.has_auth_token;
+        self.has_api_key |= other.has_api_key;
+        self.has_bearer |= other.has_bearer;
+        self.has_auth_word |= other.has_auth_word;
+        self.has_basic |= other.has_basic;
+        self.has_auth_code |= other.has_auth_code;
+        self.has_oauth2 |= other.has_oauth2;
+    }
+
+    fn insert_into(&self, auth_hints: &mut BTreeSet<String>) {
+        if self.has_gotify {
+            auth_hints.insert("header:X-Gotify-Key".to_string());
+        }
+        if self.has_syncthing {
+            auth_hints.insert("header:X-Syncthing-API-Key".to_string());
+        }
+        if self.has_x_api_key {
+            auth_hints.insert("header:X-API-Key".to_string());
+        }
+        if self.has_auth_token {
+            auth_hints.insert("header:X-Auth-Token".to_string());
+        }
+        if self.has_api_key {
+            auth_hints.insert("header:api-key".to_string());
+        }
+        if self.has_bearer {
+            auth_hints.insert("bearer".to_string());
+        }
+        if self.has_basic {
+            auth_hints.insert("basic".to_string());
+        }
+        if self.has_oauth2 {
+            auth_hints.insert("oauth2".to_string());
+        }
+    }
+
+    #[inline]
+    fn all_byte_hints_found(&self) -> bool {
+        self.has_gotify
+            && self.has_syncthing
+            && self.has_x_api_key
+            && self.has_auth_token
+            && self.has_api_key
+            && self.has_bearer
+            && self.has_auth_word
+            && self.has_basic
+            && self.has_auth_code
+    }
+}
+
+struct NativeRegionScanResult {
+    origins: BTreeSet<String>,
+    endpoints: BTreeSet<String>,
+    auth_flags: NativeAuthFlags,
+    has_tauri_marker: bool,
+    has_pyinstaller: bool,
+}
+
+/// Checks `bytes` for the 3 lowercase/underscore Tauri marker families (`__cmd__`, `ipc://localhost` /
+/// `ipc.localhost`, and `tauri://` / `tauri::ipc` / `tauri_plugin_` / `tauri_runtime` / `@tauri-apps/`)
+/// in a single AVX2 Teddy pass.
+#[inline]
+fn has_tauri_low_marker_bytes(bytes: &[u8]) -> bool {
+    let Some(ac) = TAURI_LOW_AC.as_ref() else {
+        return false;
+    };
+    for m in ac.find_iter(bytes) {
+        let pos = m.start();
+        let rest = &bytes[pos..];
+        match m.pattern().as_usize() {
+            0 => return true, // `__cmd__`
+            1 if rest.starts_with(b"ipc://localhost") || rest.starts_with(b"ipc.localhost") => {
+                return true;
+            }
+            2 if rest.starts_with(b"tauri://")
+                || rest.starts_with(b"tauri::ipc")
+                || rest.starts_with(b"tauri_plugin_")
+                || rest.starts_with(b"tauri_runtime")
+                || (pos >= 1 && bytes[pos - 1] == b'@' && rest.starts_with(b"tauri-apps/")) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scan_slash_tile<'a>(
+    full_bytes: &'a [u8],
+    mut pos: usize,
+    tile_end: usize,
+    seen_runs: &mut std::collections::HashSet<&'a [u8], FxBuildHasher>,
+    recent_runs: &mut [&'a [u8]; 16],
     origins: &mut BTreeSet<String>,
     endpoints: &mut BTreeSet<String>,
-    auth_hints: &mut BTreeSet<String>,
-) {
+    has_oauth2: &mut bool,
+) -> usize {
     const MAX_SEEN_RUNS: usize = 65_536;
-    let auth_state = scan_native_auth_hints_bytes(scan_slice, auth_hints);
-    let mut has_oauth2 = auth_state.has_oauth2;
-    let mut seen_runs: std::collections::HashSet<&[u8], FxBuildHasher> =
-        std::collections::HashSet::with_hasher(FxBuildHasher::default());
-    // 16-slot direct-mapped stack cache avoids HashSet hashing/probing on repeated runs.
-    let mut recent_runs: [&[u8]; 16] = [&[]; 16];
-    let len = scan_slice.len();
-
-    // Jump directly to `b'/'` via SIMD memchr (32 bytes/cycle), expand enclosing printable
-    // ASCII bounds via 8-byte SWAR, skip past `end`, and deduplicate.
-    let mut pos = 0usize;
-    while pos < len {
-        let Some(rel) = memchr::memchr(b'/', &scan_slice[pos..]) else {
+    while pos < tile_end {
+        let Some(rel) = memchr::memchr(b'/', &full_bytes[pos..tile_end]) else {
             break;
         };
-        let (start, end) = expand_printable_ascii_bounds(scan_slice, pos + rel);
+        let (start, end) = expand_printable_ascii_bounds(full_bytes, pos + rel);
         pos = end;
 
         let run_len = end - start;
         if run_len >= 4 {
-            let slice = &scan_slice[start..end];
+            let slice = &full_bytes[start..end];
             let slot = (run_len
                 .wrapping_mul(31)
                 ^ usize::from(slice[0])
@@ -3275,19 +3410,245 @@ fn scan_printable_ascii_bytes(
             if seen_runs.len() < MAX_SEEN_RUNS {
                 seen_runs.insert(slice);
             }
-            if !has_oauth2 && run_len >= 12 && slice_contains_oauth_endpoint_ci(slice) {
-                has_oauth2 = true;
-                auth_hints.insert("oauth2".to_string());
+            if !*has_oauth2 && run_len >= 12 && slice_contains_oauth_endpoint_ci(slice) {
+                *has_oauth2 = true;
             }
             if let Ok(run) = std::str::from_utf8(slice) {
                 scan_native_binary_ascii_run(run, origins, endpoints);
             }
         }
     }
+    pos
+}
+
+/// Scans `full_bytes[region_start..region_end]` in 64 KiB L2-hot tiles so all SIMD passes
+/// (`memchr(b'/')` + SWAR expansion, `memchr3(b'-', b'z', b'Z')` auth hints, fused
+/// `memchr3(b'=', 0x0e, b'U')` for `basic realm=` / PyInstaller / `__TAURI_`, and single-pass
+/// Teddy AC for `__cmd__` / `ipc` / `tauri`) hit L1/L2 cache instead of re-reading DRAM.
+///
+/// Printable ASCII runs and auth-hint boundary checks expand against `full_bytes`, so markers and
+/// URLs spanning tile or parallel chunk boundaries are never split or missed.
+#[allow(clippy::too_many_arguments)]
+fn scan_native_region_tiled(
+    full_bytes: &[u8],
+    region_start: usize,
+    region_end: usize,
+    check_tauri: bool,
+    pyinstaller_search_start: Option<usize>,
+    origins: &mut BTreeSet<String>,
+    endpoints: &mut BTreeSet<String>,
+    flags: &mut NativeAuthFlags,
+) -> (bool, bool) {
+    const TILE_BYTES: usize = 64 * 1024;
+    const TAURI_OVERLAP: usize = 24;
+
+    let mut seen_runs: std::collections::HashSet<&[u8], FxBuildHasher> =
+        std::collections::HashSet::with_hasher(FxBuildHasher::default());
+    let mut recent_runs: [&[u8]; 16] = [&[]; 16];
+    let mut has_tauri_marker = false;
+    let mut has_pyinstaller = false;
+    let mut slash_resume = region_start;
+    let mut tile_start = region_start;
+
+    while tile_start < region_end {
+        let tile_end = tile_start.saturating_add(TILE_BYTES).min(region_end);
+
+        // Pass 1 (warms L1/L2 with this 64 KiB tile): jump to `b'/'` via SIMD memchr, expand
+        // enclosing printable ASCII bounds against `full_bytes` via 8-byte SWAR, and deduplicate.
+        slash_resume = scan_slash_tile(
+            full_bytes,
+            slash_resume.max(tile_start),
+            tile_end,
+            &mut seen_runs,
+            &mut recent_runs,
+            origins,
+            endpoints,
+            &mut flags.has_oauth2,
+        );
+
+        // Pass 2 (L1/L2-hot): auth hints (`-`/`z`/`Z` and `Bearer `).
+        if !flags.all_byte_hints_found() {
+            scan_native_auth_hints_window(full_bytes, tile_start, tile_end, flags);
+        }
+
+        // Pass 3 (L1/L2-hot): fused 3-byte AVX2 `memchr3(b'=', 0x0e, b'U')` covering
+        // `basic realm=` (`=`), PyInstaller magic cookie (`0x0e` at offset +7), and
+        // `__TAURI__` / `__TAURI_INTERNALS__` (`U` at offset +4).
+        let need_basic = !flags.has_basic;
+        let need_tauri = check_tauri && !has_tauri_marker;
+        let need_py = pyinstaller_search_start
+            .is_some_and(|start| !has_pyinstaller && tile_end > start);
+        if need_basic || need_tauri || need_py {
+            let window = &full_bytes[tile_start..tile_end];
+            for rel in memchr::memchr3_iter(b'=', 0x0e, b'U', window) {
+                let idx = tile_start + rel;
+                match full_bytes[idx] {
+                    b'=' => {
+                        if !flags.has_basic
+                            && idx >= 11
+                            && full_bytes[idx - 11..idx].eq_ignore_ascii_case(b"basic realm")
+                        {
+                            flags.has_basic = true;
+                        }
+                    }
+                    0x0e => {
+                        if let Some(py_start) = pyinstaller_search_start
+                            && !has_pyinstaller
+                            && idx >= 7
+                            && idx - 7 >= py_start
+                            && &full_bytes[idx - 7..=idx] == PYINSTALLER_MAGIC
+                        {
+                            has_pyinstaller = true;
+                        }
+                    }
+                    _ => {
+                        // b'U': byte 4 of `__TAURI__` or `__TAURI_INTERNALS__`.
+                        if check_tauri && !has_tauri_marker && idx >= 4 {
+                            let rest = &full_bytes[idx - 4..];
+                            if rest.starts_with(b"__TAURI__")
+                                || rest.starts_with(b"__TAURI_INTERNALS__")
+                            {
+                                has_tauri_marker = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 4 (L1/L2-hot): single-pass AVX2 Teddy AC for `__cmd__`, `ipc`, and `tauri`.
+        if check_tauri && !has_tauri_marker {
+            let win_start = tile_start.saturating_sub(TAURI_OVERLAP);
+            if has_tauri_low_marker_bytes(&full_bytes[win_start..tile_end]) {
+                has_tauri_marker = true;
+            }
+        }
+
+        tile_start = tile_end;
+    }
+
+    (has_tauri_marker, has_pyinstaller)
+}
+
+/// Fused L2-tiled + multi-core parallel scanner for native binary bytes.
+///
+/// For buffers `>= 256 KiB` on multi-core hosts, partitions across `available_parallelism()`
+/// threads via `std::thread::scope` (running chunk 0 on the caller thread to avoid an extra
+/// spawn) and merges thread-local `BTreeSet`s and flags in deterministic chunk order.
+fn scan_native_binary_fused(
+    scan_slice: &[u8],
+    check_tauri: bool,
+    check_pyinstaller: bool,
+    origins: &mut BTreeSet<String>,
+    endpoints: &mut BTreeSet<String>,
+    auth_hints: &mut BTreeSet<String>,
+) -> (bool, bool) {
+    const PARALLEL_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+    const MIN_CHUNK_BYTES: usize = 128 * 1024;
+    const MAX_SEEN_RUNS: usize = 65_536;
+
+    let pyinstaller_search_start = if check_pyinstaller && scan_slice.len() >= 32 {
+        Some(scan_slice.len().saturating_sub(2 * 1024 * 1024))
+    } else {
+        None
+    };
+
+    let avail = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get);
+    let num_threads = if scan_slice.len() >= PARALLEL_THRESHOLD_BYTES && avail >= 2 {
+        avail.min(scan_slice.len() / MIN_CHUNK_BYTES).max(1)
+    } else {
+        1
+    };
+
+    let mut flags = NativeAuthFlags {
+        has_oauth2: auth_hints.contains("oauth2"),
+        ..NativeAuthFlags::default()
+    };
+
+    let (has_tauri_marker, has_pyinstaller) = if num_threads <= 1 {
+        scan_native_region_tiled(
+            scan_slice,
+            0,
+            scan_slice.len(),
+            check_tauri,
+            pyinstaller_search_start,
+            origins,
+            endpoints,
+            &mut flags,
+        )
+    } else {
+        let len = scan_slice.len();
+        let chunk_size = len.div_ceil(num_threads);
+        let init_oauth2 = flags.has_oauth2;
+        let (mut has_tauri, mut has_py) = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(num_threads - 1);
+            for t in 1..num_threads {
+                let start = (t * chunk_size).min(len);
+                let end = ((t + 1) * chunk_size).min(len);
+                handles.push(scope.spawn(move || {
+                    let mut local_origins = BTreeSet::new();
+                    let mut local_endpoints = BTreeSet::new();
+                    let mut local_flags = NativeAuthFlags {
+                        has_oauth2: init_oauth2,
+                        ..NativeAuthFlags::default()
+                    };
+                    let (tauri_hit, py_hit) = scan_native_region_tiled(
+                        scan_slice,
+                        start,
+                        end,
+                        check_tauri,
+                        pyinstaller_search_start,
+                        &mut local_origins,
+                        &mut local_endpoints,
+                        &mut local_flags,
+                    );
+                    NativeRegionScanResult {
+                        origins: local_origins,
+                        endpoints: local_endpoints,
+                        auth_flags: local_flags,
+                        has_tauri_marker: tauri_hit,
+                        has_pyinstaller: py_hit,
+                    }
+                }));
+            }
+
+            // Execute chunk 0 on the caller thread while worker threads scan chunks 1..num_threads.
+            let chunk0_end = chunk_size.min(len);
+            let (mut tauri_acc, mut py_acc) = scan_native_region_tiled(
+                scan_slice,
+                0,
+                chunk0_end,
+                check_tauri,
+                pyinstaller_search_start,
+                origins,
+                endpoints,
+                &mut flags,
+            );
+
+            // Merge worker results in deterministic chunk order (1..num_threads).
+            for handle in handles {
+                if let Ok(res) = handle.join() {
+                    origins.extend(res.origins);
+                    endpoints.extend(res.endpoints);
+                    flags.merge(&res.auth_flags);
+                    tauri_acc |= res.has_tauri_marker;
+                    py_acc |= res.has_pyinstaller;
+                }
+            }
+            (tauri_acc, py_acc)
+        });
+        has_tauri &= check_tauri;
+        has_py &= check_pyinstaller;
+        (has_tauri, has_py)
+    };
+
+    flags.insert_into(auth_hints);
 
     let need_per_run_auth =
-        auth_state.need_bearer_pair || (!has_oauth2 && auth_state.has_auth_code);
+        (!flags.has_bearer && flags.has_auth_word) || (!flags.has_oauth2 && flags.has_auth_code);
     if need_per_run_auth {
+        let len = scan_slice.len();
         let mut seen_auth: std::collections::HashSet<&[u8], FxBuildHasher> =
             std::collections::HashSet::with_hasher(FxBuildHasher::default());
         let mut pos = 0usize;
@@ -3312,6 +3673,17 @@ fn scan_printable_ascii_bytes(
             }
         }
     }
+
+    (has_tauri_marker, has_pyinstaller)
+}
+
+fn scan_printable_ascii_bytes(
+    scan_slice: &[u8],
+    origins: &mut BTreeSet<String>,
+    endpoints: &mut BTreeSet<String>,
+    auth_hints: &mut BTreeSet<String>,
+) {
+    let _ = scan_native_binary_fused(scan_slice, false, false, origins, endpoints, auth_hints);
 }
 
 /// Scans a PyInstaller CArchive embedded at the tail of a PE or ELF binary when the
@@ -3326,20 +3698,10 @@ fn scan_pyinstaller_carchive(
         return;
     }
     // Search within the last 2 MiB of the binary (covers Authenticode trailers on Windows PE)
-    // using 1-byte AVX2 `memchr(0x0c)` (byte 3 of `MEI\x0c\x0b\x0a\x0b\x0e`, taking last match).
+    // using SIMD reverse substring search for `MEI\x0c\x0b\x0a\x0b\x0e`.
     let search_start = bytes.len().saturating_sub(2 * 1024 * 1024);
     let tail = &bytes[search_start..];
-    let mut rel_cookie = None;
-    for pos in memchr::memrchr_iter(0x0c, tail) {
-        if pos >= 3
-            && pos + 5 <= tail.len()
-            && &tail[pos - 3..pos + 5] == PYINSTALLER_MAGIC
-        {
-            rel_cookie = Some(pos - 3);
-            break;
-        }
-    }
-    let Some(rel_cookie) = rel_cookie else {
+    let Some(rel_cookie) = memchr::memmem::rfind(tail, PYINSTALLER_MAGIC) else {
         return;
     };
     let cookie_pos = search_start + rel_cookie;
@@ -3467,30 +3829,30 @@ fn is_auth_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-struct NativeAuthScanState {
-    has_oauth2: bool,
-    need_bearer_pair: bool,
-    has_auth_code: bool,
-}
-
-/// Scans `bytes` once with SIMD `memchr3(b'-', b'z', b'Z')` for native auth hints.
-/// Avoids case-insensitive regex/NFA overhead while keeping 100% parity with all 13 patterns.
-fn scan_native_auth_hints_bytes(
+/// Scans `bytes[win_start..win_end]` with SIMD `memchr3(b'-', b'z', b'Z')`, `Bearer `, and
+/// `basic realm=` for native auth hints, verifying all surrounding context and word boundaries
+/// against `bytes` so patterns crossing tile or chunk boundaries are never missed or misclassified.
+#[inline(never)]
+fn scan_native_auth_hints_window(
     bytes: &[u8],
-    auth_hints: &mut BTreeSet<String>,
-) -> NativeAuthScanState {
+    win_start: usize,
+    win_end: usize,
+    flags: &mut NativeAuthFlags,
+) {
     let len = bytes.len();
-    let mut has_gotify = false;
-    let mut has_syncthing = false;
-    let mut has_x_api_key = false;
-    let mut has_auth_token = false;
-    let mut has_api_key = false;
-    let mut has_bearer = false;
-    let mut has_auth_word = false;
-    let mut has_basic = false;
-    let mut has_auth_code = false;
+    let window = &bytes[win_start..win_end];
+    let mut has_gotify = flags.has_gotify;
+    let mut has_syncthing = flags.has_syncthing;
+    let mut has_x_api_key = flags.has_x_api_key;
+    let mut has_auth_token = flags.has_auth_token;
+    let mut has_api_key = flags.has_api_key;
+    let mut has_bearer = flags.has_bearer;
+    let mut has_auth_word = flags.has_auth_word;
+    let mut has_basic = flags.has_basic;
+    let mut has_auth_code = flags.has_auth_code;
 
-    for idx in memchr::memchr3_iter(b'-', b'z', b'Z', bytes) {
+    for rel in memchr::memchr3_iter(b'-', b'z', b'Z', window) {
+        let idx = win_start + rel;
         if bytes[idx] == b'-' {
             if idx == 0 || idx + 1 >= len {
                 continue;
@@ -3498,7 +3860,8 @@ fn scan_native_auth_hints_bytes(
             let prev = bytes[idx - 1] | 0x20;
             let next = bytes[idx + 1] | 0x20;
             if prev == b'i' && next == b'k' {
-                if (!has_syncthing || !has_x_api_key || !has_api_key)
+                if ((!has_x_api_key || !has_api_key)
+                    || (!has_syncthing && idx >= 15 && bytes[idx - 4] == b'-'))
                     && idx >= 3
                     && idx + 4 <= len
                     && (bytes[idx - 2] | 0x20) == b'p'
@@ -3596,46 +3959,22 @@ fn scan_native_auth_hints_bytes(
         }
     }
 
-    if !has_bearer && memchr::memmem::find(bytes, b"Bearer ").is_some() {
-        has_bearer = true;
-    }
-
-    if !has_basic {
-        for eq_idx in memchr::memchr_iter(b'=', bytes) {
-            if eq_idx >= 11 && bytes[eq_idx - 11..eq_idx].eq_ignore_ascii_case(b"basic realm") {
-                has_basic = true;
-                break;
-            }
+    if !has_bearer {
+        let b_start = win_start.saturating_sub(6);
+        if F_BEARER_SPACE.find(&bytes[b_start..win_end]).is_some() {
+            has_bearer = true;
         }
     }
 
-    if has_gotify {
-        auth_hints.insert("header:X-Gotify-Key".to_string());
-    }
-    if has_syncthing {
-        auth_hints.insert("header:X-Syncthing-API-Key".to_string());
-    }
-    if has_x_api_key {
-        auth_hints.insert("header:X-API-Key".to_string());
-    }
-    if has_auth_token {
-        auth_hints.insert("header:X-Auth-Token".to_string());
-    }
-    if has_api_key {
-        auth_hints.insert("header:api-key".to_string());
-    }
-    if has_bearer {
-        auth_hints.insert("bearer".to_string());
-    }
-    if has_basic {
-        auth_hints.insert("basic".to_string());
-    }
-
-    NativeAuthScanState {
-        has_oauth2: auth_hints.contains("oauth2"),
-        need_bearer_pair: !has_bearer && has_auth_word,
-        has_auth_code,
-    }
+    flags.has_gotify = has_gotify;
+    flags.has_syncthing = has_syncthing;
+    flags.has_x_api_key = has_x_api_key;
+    flags.has_auth_token = has_auth_token;
+    flags.has_api_key = has_api_key;
+    flags.has_bearer = has_bearer;
+    flags.has_auth_word = has_auth_word;
+    flags.has_basic = has_basic;
+    flags.has_auth_code = has_auth_code;
 }
 
 /// Single-pass `RegexSet` (Aho–Corasick literal prefilter + multi-pattern DFA:
@@ -7131,43 +7470,17 @@ fn scan_tauri_text(text: &str, assume_tauri: bool, commands: &mut BTreeSet<Strin
     marker
 }
 
+#[inline]
 fn has_tauri_marker_bytes(bytes: &[u8]) -> bool {
-    static F_CMD: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
-        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"__cmd__"));
-    static F_IPC: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
-        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"ipc"));
-    static F_TAURI_LO: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
-        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"tauri"));
-
-    for pos in memchr::memchr_iter(b'T', bytes) {
-        if pos >= 2 {
-            let rest = &bytes[pos - 2..];
+    for pos in memchr::memchr_iter(b'U', bytes) {
+        if pos >= 4 {
+            let rest = &bytes[pos - 4..];
             if rest.starts_with(b"__TAURI__") || rest.starts_with(b"__TAURI_INTERNALS__") {
                 return true;
             }
         }
     }
-    if F_CMD.find(bytes).is_some() {
-        return true;
-    }
-    for pos in F_IPC.find_iter(bytes) {
-        let rest = &bytes[pos..];
-        if rest.starts_with(b"ipc://localhost") || rest.starts_with(b"ipc.localhost") {
-            return true;
-        }
-    }
-    for pos in F_TAURI_LO.find_iter(bytes) {
-        let rest = &bytes[pos..];
-        if rest.starts_with(b"tauri://")
-            || rest.starts_with(b"tauri::ipc")
-            || rest.starts_with(b"tauri_plugin_")
-            || rest.starts_with(b"tauri_runtime")
-            || (pos >= 1 && bytes[pos - 1] == b'@' && rest.starts_with(b"tauri-apps/"))
-        {
-            return true;
-        }
-    }
-    false
+    has_tauri_low_marker_bytes(bytes)
 }
 
 static TAURI_RUN_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
@@ -7195,7 +7508,7 @@ fn is_tauri_run_byte(b: u8) -> bool {
 }
 
 fn scan_tauri_bytes(bytes: &[u8], commands: &mut BTreeSet<String>) -> bool {
-    scan_tauri_bytes_with_marker(bytes, false, commands)
+    scan_tauri_bytes_inner(bytes, false, false, commands)
 }
 
 fn scan_tauri_bytes_with_marker(
@@ -7203,7 +7516,16 @@ fn scan_tauri_bytes_with_marker(
     assume_tauri: bool,
     commands: &mut BTreeSet<String>,
 ) -> bool {
-    if !assume_tauri && !has_tauri_marker_bytes(bytes) {
+    scan_tauri_bytes_inner(bytes, assume_tauri, assume_tauri, commands)
+}
+
+fn scan_tauri_bytes_inner(
+    bytes: &[u8],
+    assume_tauri: bool,
+    skip_prefilter: bool,
+    commands: &mut BTreeSet<String>,
+) -> bool {
+    if !skip_prefilter && !has_tauri_marker_bytes(bytes) {
         return false;
     }
     let mut found_marker = assume_tauri;

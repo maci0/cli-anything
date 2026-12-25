@@ -11,10 +11,7 @@ mod dist;
 mod skill;
 
 use cli_anything_evidence::{ErrorKind, ToolError};
-use cli_anything_ir::{
-    TargetSpec, compile_target_to_clispec, render_clispec_json_pretty, render_opencli_json_pretty,
-    render_usage_kdl,
-};
+use cli_anything_ir::{TargetSpec, render_enriched_specs_from_target};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -45,27 +42,19 @@ pub fn generate_workspace_artifacts(
 ) -> Result<GeneratedArtifacts, ToolError> {
     validate_cli_name(&target.cli_name)?;
 
-    let mut spec = compile_target_to_clispec(target);
-    codegen::enrich_clispec_in_place(target, &mut spec);
-
-    let mut clispec_json = render_clispec_json_pretty(&spec);
-
-    let usage_kdl = render_usage_kdl(&spec);
-    let mut opencli_json = render_opencli_json_pretty(&spec).map_err(|e| {
-        ToolError::new(
-            ErrorKind::Internal,
-            format!("failed to serialize opencli document: {e}"),
-        )
-    })?;
+    let mut specs = render_enriched_specs_from_target(target);
 
     let cargo_toml = codegen::render_generated_cargo_toml(target);
-    let main_rs = codegen::render_generated_main_rs_with_json(target, &clispec_json);
+    let main_rs_head = codegen::render_generated_main_rs_head_with_json(target, &specs.clispec_json);
     let conformance_rs = codegen::render_generated_conformance_test(target);
-    let skill_md = render_minimal_skill(target, &spec);
+    let skill_md = skill::render_minimal_skill_for_target(target);
     let workflows_md = render_workflows_reference(target);
 
-    clispec_json.push('\n');
-    opencli_json.push('\n');
+    specs.clispec_json.push('\n');
+    specs.opencli_json.push('\n');
+    let clispec_json = specs.clispec_json;
+    let usage_kdl = specs.usage_kdl;
+    let opencli_json = specs.opencli_json;
 
     let specs_dir = out_root.join("specs");
     let cli_dir = out_root.join("generated");
@@ -100,7 +89,12 @@ pub fn generate_workspace_artifacts(
     write_artifact_ready(&usage_path, &usage_kdl, out_root, &mut files_written)?;
     write_artifact_ready(&opencli_path, &opencli_json, out_root, &mut files_written)?;
     write_artifact_ready(&cargo_path, &cargo_toml, out_root, &mut files_written)?;
-    write_artifact_ready(&main_path, &main_rs, out_root, &mut files_written)?;
+    write_artifact_parts_ready(
+        &main_path,
+        &[main_rs_head.as_bytes(), codegen::GENERATED_RUNTIME_RS.as_bytes()],
+        out_root,
+        &mut files_written,
+    )?;
     write_artifact_ready(&conformance_path, &conformance_rs, out_root, &mut files_written)?;
     write_artifact_ready(&skill_path, &skill_md, out_root, &mut files_written)?;
     write_artifact_ready(&workflows_path, &workflows_md, out_root, &mut files_written)?;
@@ -152,6 +146,15 @@ pub(crate) fn write_artifact(
 fn write_artifact_ready(
     path: &Path,
     content: &str,
+    out_root: &Path,
+    files_written: &mut Vec<String>,
+) -> Result<(), ToolError> {
+    write_artifact_parts_ready(path, &[content.as_bytes()], out_root, files_written)
+}
+
+fn write_artifact_parts_ready(
+    path: &Path,
+    parts: &[&[u8]],
     out_root: &Path,
     files_written: &mut Vec<String>,
 ) -> Result<(), ToolError> {
@@ -207,7 +210,13 @@ fn write_artifact_ready(
         )
     })?;
 
-    if let Err(e) = file.write_all(content.as_bytes()).and_then(|()| file.flush()) {
+    let write_res = (|| -> std::io::Result<()> {
+        for part in parts {
+            file.write_all(part)?;
+        }
+        file.flush()
+    })();
+    if let Err(e) = write_res {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(ToolError::new(
@@ -241,7 +250,8 @@ mod tests {
     use cli_anything_ir::{
         AuthFlow, Cardinality, CliSpecDocument, Effects, EndpointSpec, FieldType, OutputField,
         OutputKind, PaginationSpec, PaginationStyle, ParamLocation, ParamSpec, PolicyMode,
-        Severity, TargetKind, TargetSpec, validate_clispec,
+        Severity, TargetKind, TargetSpec, compile_target_to_clispec, render_clispec_json_pretty,
+        render_opencli_json_pretty, render_usage_kdl, validate_clispec,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1489,5 +1499,44 @@ mod tests {
         assert!(err.message.contains("symlink"), "unexpected error: {err:?}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_target_spec_renderers_match_materialized_clispec_byte_for_byte() {
+        let mut variants = vec![sample_todo_target()];
+
+        let mut no_auth = sample_todo_target();
+        no_auth.auth = AuthFlow::None;
+        no_auth.auth_alternatives.clear();
+        variants.push(no_auth);
+
+        let mut alt_password = sample_todo_target();
+        alt_password.auth = AuthFlow::None;
+        alt_password.auth_alternatives = vec![AuthFlow::PasswordLogin {
+            login_path: "/login".to_string(),
+            username_field: "/email".to_string(),
+            password_field: "/password".to_string(),
+            password_md5: false,
+            static_fields: Vec::new(),
+            bearer: false,
+        }];
+        variants.push(alt_password);
+
+        for target in &variants {
+            let mut spec = compile_target_to_clispec(target);
+            codegen::enrich_clispec_in_place(target, &mut spec);
+            let expected_clispec = render_clispec_json_pretty(&spec);
+            let expected_kdl = render_usage_kdl(&spec);
+            let expected_opencli = render_opencli_json_pretty(&spec).unwrap();
+            let expected_skill = render_minimal_skill(target, &spec);
+
+            let direct = render_enriched_specs_from_target(target);
+            let direct_skill = skill::render_minimal_skill_for_target(target);
+
+            assert_eq!(direct.clispec_json, expected_clispec);
+            assert_eq!(direct.usage_kdl, expected_kdl);
+            assert_eq!(direct.opencli_json, expected_opencli);
+            assert_eq!(direct_skill, expected_skill);
+        }
     }
 }

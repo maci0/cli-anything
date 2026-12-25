@@ -457,7 +457,7 @@ enum BindingKind<'a> {
 
 #[derive(Debug, Clone)]
 struct FieldBinding<'a> {
-    field_ident: String,
+    field_ident: std::ops::Range<usize>,
     clap_long: Option<Cow<'a, str>>,
     rust_type: RustArgType,
     help: Cow<'a, str>,
@@ -475,6 +475,7 @@ struct EndpointPlan<'a> {
     #[allow(dead_code)]
     id: usize,
     bindings: Vec<FieldBinding<'a>>,
+    ident_buf: String,
 }
 
 /// Renders a complete, standalone, compilable `clig` + `clispec` v0.3 Rust CLI binary (`src/main.rs`).
@@ -483,11 +484,14 @@ pub(crate) fn render_generated_main_rs(target: &TargetSpec, spec: &CliSpecDocume
     let enriched_spec = enrich_clispec(target, spec);
     let spec_json =
         serde_json::to_string_pretty(&enriched_spec).unwrap_or_else(|_| "{}".to_string());
-    render_generated_main_rs_with_json(target, &spec_json)
+    let mut head = render_generated_main_rs_head_with_json(target, &spec_json);
+    head.push_str(GENERATED_RUNTIME_RS);
+    head
 }
 
-/// Renders `src/main.rs` reusing an already-enriched and serialized `clispec.v0.3.json` string.
-pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json: &str) -> String {
+/// Renders the dynamic head of `src/main.rs` (everything preceding `GENERATED_RUNTIME_RS`),
+/// reusing an already-enriched and serialized `clispec.v0.3.json` string.
+pub(crate) fn render_generated_main_rs_head_with_json(target: &TargetSpec, spec_json: &str) -> String {
     let cli_name = &target.cli_name;
     let version = if target.version.trim().is_empty() {
         "0.1.0"
@@ -560,15 +564,18 @@ pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json:
     // Generate subcommand enums, arg structs, dispatch arms, and endpoint handlers.
     let ep_count = target.endpoints.len();
     let mut extra_enums = String::with_capacity(1024 + ep_count * 128);
-    let mut arg_structs = String::with_capacity(ep_count * 256);
-    let mut handler_fns = String::with_capacity(ep_count * 1536);
-    let mut root_variants = String::with_capacity(ep_count * 64);
-    let mut root_match_arms = String::with_capacity(ep_count * 64);
+    let mut arg_structs = String::with_capacity(ep_count * 512);
+    let mut handler_fns = String::with_capacity(ep_count * 3584);
+    let mut root_variants = String::with_capacity(ep_count * 128);
+    let mut root_match_arms = String::with_capacity(ep_count * 96);
     let mut type_counter = 0usize;
     let read_only_hint_lit = rust_str_lit(&format!(
         "Remove --read-only or unset {env_prefix}_READ_ONLY to allow mutations"
     ));
     let mut bindings_buf: Vec<FieldBinding<'_>> = Vec::with_capacity(16);
+    let mut ident_buf = String::with_capacity(256);
+    let mut variant_buf = String::with_capacity(512);
+    let mut used_variants_stack: Vec<std::ops::Range<usize>> = Vec::with_capacity(64);
 
     let password_flow = auth_flows
         .iter()
@@ -622,6 +629,9 @@ pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json:
             &read_only_hint_lit,
             &["Status", "Login", "Logout", "Profiles"],
             &mut bindings_buf,
+            &mut ident_buf,
+            &mut variant_buf,
+            &mut used_variants_stack,
         );
 
         let _ = write!(
@@ -642,6 +652,9 @@ pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json:
         &read_only_hint_lit,
         &["Schema", "Doctor", "Version", "Completions", "McpServe", "Auth"],
         &mut bindings_buf,
+        &mut ident_buf,
+        &mut variant_buf,
+        &mut used_variants_stack,
     );
 
     let auth_variant_decl = if has_auth {
@@ -836,7 +849,6 @@ pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json:
             + root_match_arms.len()
             + auth_check_body.len()
             + auth_apply_body.len()
-            + GENERATED_RUNTIME_RS.len()
             + 20_480,
     );
     let _ = write!(
@@ -1316,11 +1328,10 @@ fn handle_mcp_serve(
 {handler_fns}"##
     );
 
-    out.push_str(GENERATED_RUNTIME_RS);
     out
 }
 
-const GENERATED_RUNTIME_RS: &str = r####"#[allow(dead_code)]
+pub(crate) const GENERATED_RUNTIME_RS: &str = r####"#[allow(dead_code)]
 mod runtime {
     use clap::ValueEnum;
     use serde_json::{Map, Value, json};
@@ -4010,26 +4021,37 @@ fn emit_trie_level<'a>(
     read_only_hint_lit: &str,
     reserved_variants: &[&str],
     bindings_buf: &mut Vec<FieldBinding<'a>>,
+    ident_buf: &mut String,
+    variant_buf: &mut String,
+    used_variants_stack: &mut Vec<std::ops::Range<usize>>,
 ) {
-    let mut used_variants: Vec<String> = Vec::with_capacity(nodes.len());
+    let saved_variant_len = variant_buf.len();
+    let saved_used_len = used_variants_stack.len();
 
     for (&seg, node) in nodes {
-        unique_pascal_ident_push(seg, reserved_variants, &mut used_variants);
-        let variant = used_variants.last().map_or("Cmd", String::as_str);
+        let variant_range = unique_pascal_ident_push(
+            seg,
+            reserved_variants,
+            variant_buf,
+            &used_variants_stack[saved_used_len..],
+        );
+        used_variants_stack.push(variant_range.clone());
 
         if node.children.is_empty() {
             if let Some(ep) = node.leaf {
                 *counter += 1;
                 let id = *counter;
-                fill_endpoint_bindings(ep, bindings_buf);
+                fill_endpoint_bindings(ep, bindings_buf, ident_buf);
                 emit_endpoint_struct_and_handler(
                     ep,
                     id,
                     bindings_buf,
+                    ident_buf,
                     read_only_hint_lit,
                     arg_structs,
                     handler_fns,
                 );
+                let variant = &variant_buf[variant_range];
                 variants_out.push_str("    #[command(name = ");
                 push_rust_str_lit(variants_out, seg);
                 variants_out.push_str(", about = ");
@@ -4051,14 +4073,13 @@ fn emit_trie_level<'a>(
         } else {
             *counter += 1;
             let child_id = *counter;
-            let mut child_enum = String::with_capacity(12);
-            child_enum.push_str("SubCmd");
-            push_usize(&mut child_enum, child_id);
+            let mut child_enum_buf = [0u8; 28];
+            let child_enum = format_subcmd_stack(&mut child_enum_buf, child_id);
             let mut child_variants = String::with_capacity(node.children.len() * 128);
             let mut child_arms = String::with_capacity(node.children.len() * 96);
 
             emit_trie_level(
-                &child_enum,
+                child_enum,
                 &node.children,
                 counter,
                 extra_enums,
@@ -4069,28 +4090,33 @@ fn emit_trie_level<'a>(
                 read_only_hint_lit,
                 &[],
                 bindings_buf,
+                ident_buf,
+                variant_buf,
+                used_variants_stack,
             );
 
             extra_enums.push_str("#[derive(Debug, Subcommand)]\n#[allow(clippy::enum_variant_names)]\nenum ");
-            extra_enums.push_str(&child_enum);
+            extra_enums.push_str(child_enum);
             extra_enums.push_str(" {\n");
             extra_enums.push_str(&child_variants);
             extra_enums.push_str("}\n\nfn dispatch_sub_");
             push_usize(extra_enums, child_id);
             extra_enums.push_str("(cmd: ");
-            extra_enums.push_str(&child_enum);
+            extra_enums.push_str(child_enum);
             extra_enums.push_str(", global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {\n    match cmd {\n");
             extra_enums.push_str(&child_arms);
             extra_enums.push_str("    }\n}\n\n");
 
+            let variant = &variant_buf[variant_range];
             if let Some(ep) = node.leaf {
                 *counter += 1;
                 let id = *counter;
-                fill_endpoint_bindings(ep, bindings_buf);
+                fill_endpoint_bindings(ep, bindings_buf, ident_buf);
                 emit_endpoint_struct_and_handler(
                     ep,
                     id,
                     bindings_buf,
+                    ident_buf,
                     read_only_hint_lit,
                     arg_structs,
                     handler_fns,
@@ -4104,7 +4130,7 @@ fn emit_trie_level<'a>(
                 variants_out.push_str(" {\n        #[command(flatten)]\n        args: Box<EndpointArgs");
                 push_usize(variants_out, id);
                 variants_out.push_str(">,\n        #[command(subcommand)]\n        command: Option<");
-                variants_out.push_str(&child_enum);
+                variants_out.push_str(child_enum);
                 variants_out.push_str(">,\n    },\n");
 
                 match_arms_out.push_str("        ");
@@ -4124,7 +4150,7 @@ fn emit_trie_level<'a>(
                 variants_out.push_str("\")]\n    ");
                 variants_out.push_str(variant);
                 variants_out.push_str(" {\n        #[command(subcommand)]\n        command: ");
-                variants_out.push_str(&child_enum);
+                variants_out.push_str(child_enum);
                 variants_out.push_str(",\n    },\n");
 
                 match_arms_out.push_str("        ");
@@ -4137,6 +4163,28 @@ fn emit_trie_level<'a>(
             }
         }
     }
+
+    used_variants_stack.truncate(saved_used_len);
+    variant_buf.truncate(saved_variant_len);
+}
+
+fn format_subcmd_stack(buf: &mut [u8; 28], mut id: usize) -> &str {
+    buf[..6].copy_from_slice(b"SubCmd");
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    if id == 0 {
+        pos -= 1;
+        digits[pos] = b'0';
+    } else {
+        while id > 0 {
+            pos -= 1;
+            digits[pos] = b'0' + (id % 10) as u8;
+            id /= 10;
+        }
+    }
+    let dlen = digits.len() - pos;
+    buf[6..6 + dlen].copy_from_slice(&digits[pos..]);
+    std::str::from_utf8(&buf[..6 + dlen]).unwrap_or("SubCmd")
 }
 
 fn is_command_reserved_flag(ep: &EndpointSpec, flag_no_dashes: &str) -> bool {
@@ -4171,12 +4219,23 @@ fn is_flag_available(bindings: &[FieldBinding<'_>], candidate: &str) -> bool {
 #[cfg(test)]
 fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> {
     let mut bindings = Vec::with_capacity(ep.params.len() + 4);
-    fill_endpoint_bindings(ep, &mut bindings);
-    EndpointPlan { ep, id, bindings }
+    let mut ident_buf = String::with_capacity(128);
+    fill_endpoint_bindings(ep, &mut bindings, &mut ident_buf);
+    EndpointPlan {
+        ep,
+        id,
+        bindings,
+        ident_buf,
+    }
 }
 
-fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBinding<'a>>) {
+fn fill_endpoint_bindings<'a>(
+    ep: &'a EndpointSpec,
+    bindings: &mut Vec<FieldBinding<'a>>,
+    ident_buf: &mut String,
+) {
     bindings.clear();
+    ident_buf.clear();
 
     for p in ep.params.iter().filter(|p| p.param_type != "const") {
         if is_secret_param(p) {
@@ -4216,7 +4275,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
                     suffix += 1;
                 }
             };
-            let field_ident = unique_arg_field(long_name.as_ref(), bindings);
+            let field_ident = unique_arg_field(long_name.as_ref(), bindings, ident_buf);
             bindings.push(FieldBinding {
                 field_ident,
                 clap_long: Some(long_name),
@@ -4259,7 +4318,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
                     suffix += 1;
                 }
             };
-            let ident = unique_arg_field(long_name.as_ref(), bindings);
+            let ident = unique_arg_field(long_name.as_ref(), bindings, ident_buf);
             (Some(long_name), ident)
         } else {
             let base = if p.cli_flag.is_empty() {
@@ -4267,7 +4326,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
             } else {
                 p.cli_flag.as_str()
             };
-            let ident = unique_arg_field(base, bindings);
+            let ident = unique_arg_field(base, bindings, ident_buf);
             (None, ident)
         };
 
@@ -4300,7 +4359,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
     // Single/Bounded data commands (matching compile_target_to_clispec).
     if ep.output_kind == OutputKind::Data && ep.cardinality == Some(Cardinality::Unbounded) {
         if is_flag_available(bindings, "limit") {
-            let field_ident = unique_arg_field("limit", bindings);
+            let field_ident = unique_arg_field("limit", bindings, ident_buf);
             bindings.push(FieldBinding {
                 param_type: "",
                 default: None,
@@ -4325,7 +4384,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
                             } else {
                                 Cow::Borrowed(long)
                             };
-                            let field_ident = unique_arg_field(long, bindings);
+                            let field_ident = unique_arg_field(long, bindings, ident_buf);
                             bindings.push(FieldBinding {
                                 param_type: "",
                                 default: None,
@@ -4350,7 +4409,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
                             } else {
                                 Cow::Borrowed(long)
                             };
-                            let field_ident = unique_arg_field(long, bindings);
+                            let field_ident = unique_arg_field(long, bindings, ident_buf);
                             bindings.push(FieldBinding {
                                 param_type: "",
                                 default: None,
@@ -4370,7 +4429,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
             }
         }
         if is_flag_available(bindings, "fields") {
-            let field_ident = unique_arg_field("fields", bindings);
+            let field_ident = unique_arg_field("fields", bindings, ident_buf);
             bindings.push(FieldBinding {
                 param_type: "",
                 default: None,
@@ -4385,7 +4444,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
         && ep.output_fields.len() > 10
         && is_flag_available(bindings, "fields")
     {
-        let field_ident = unique_arg_field("fields", bindings);
+        let field_ident = unique_arg_field("fields", bindings, ident_buf);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4398,7 +4457,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
     }
 
     if ep.effects != Effects::ReadOnly && is_flag_available(bindings, "dry-run") {
-        let field_ident = unique_arg_field("dry-run", bindings);
+        let field_ident = unique_arg_field("dry-run", bindings, ident_buf);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4411,7 +4470,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
     }
 
     if ep.destructive && is_flag_available(bindings, "yes") {
-        let field_ident = unique_arg_field("yes", bindings);
+        let field_ident = unique_arg_field("yes", bindings, ident_buf);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4437,7 +4496,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
         })
         && is_flag_available(bindings, "file")
     {
-        let field_ident = unique_arg_field("file", bindings);
+        let field_ident = unique_arg_field("file", bindings, ident_buf);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4455,7 +4514,7 @@ fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBind
     }
 
     if ep.effects == Effects::NonIdempotent && is_flag_available(bindings, "idempotency-key") {
-        let field_ident = unique_arg_field("idempotency-key", bindings);
+        let field_ident = unique_arg_field("idempotency-key", bindings, ident_buf);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4472,6 +4531,7 @@ fn emit_endpoint_struct_and_handler(
     ep: &EndpointSpec,
     id: usize,
     bindings: &[FieldBinding<'_>],
+    ident_buf: &str,
     read_only_hint_lit: &str,
     arg_structs: &mut String,
     handler_fns: &mut String,
@@ -4494,11 +4554,29 @@ fn emit_endpoint_struct_and_handler(
         arg_structs.push_str("    #[arg(");
         if let Some(default) = b.default {
             arg_structs.push_str("default_value = ");
-            if let Some(s) = default.as_str() {
-                push_rust_str_lit(arg_structs, s);
-            } else {
-                let text = default.to_string();
-                push_rust_str_lit(arg_structs, &text);
+            match default {
+                serde_json::Value::String(s) => push_rust_str_lit(arg_structs, s),
+                serde_json::Value::Bool(v) => {
+                    arg_structs.push_str(if *v { "\"true\"" } else { "\"false\"" });
+                }
+                serde_json::Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        arg_structs.push('"');
+                        push_u64(arg_structs, u);
+                        arg_structs.push('"');
+                    } else if let Some(i) = n.as_i64() {
+                        arg_structs.push('"');
+                        push_i64(arg_structs, i);
+                        arg_structs.push('"');
+                    } else {
+                        let text = default.to_string();
+                        push_rust_str_lit(arg_structs, &text);
+                    }
+                }
+                _ => {
+                    let text = default.to_string();
+                    push_rust_str_lit(arg_structs, &text);
+                }
             }
             arg_structs.push_str(", ");
         }
@@ -4533,7 +4611,7 @@ fn emit_endpoint_struct_and_handler(
             }
         }
         arg_structs.push_str(")]\n    ");
-        arg_structs.push_str(&b.field_ident);
+        arg_structs.push_str(&ident_buf[b.field_ident.clone()]);
         arg_structs.push_str(": ");
         arg_structs.push_str(ty_str);
         arg_structs.push_str(",\n");
@@ -4622,7 +4700,7 @@ fn emit_endpoint_struct_and_handler(
     let dry_run_field: Option<&str> = bindings
         .iter()
         .find(|b| matches!(b.kind, BindingKind::DryRun))
-        .map(|b| b.field_ident.as_str());
+        .map(|b| &ident_buf[b.field_ident.clone()]);
     let mut yes_field: Option<&str> = None;
     let mut fields_field: Option<&str> = None;
     let mut idem_field: Option<&str> = None;
@@ -4631,7 +4709,7 @@ fn emit_endpoint_struct_and_handler(
         match &b.kind {
             BindingKind::DryRun => {}
             BindingKind::Secret { targets, required } => {
-                let f = b.field_ident.as_str();
+                let f = &ident_buf[b.field_ident.clone()];
                 let flag = b.clap_long.as_deref().unwrap_or_default();
                 let label = flag.trim_end_matches("-stdin");
                 body.push_str("    if ");
@@ -4663,15 +4741,15 @@ fn emit_endpoint_struct_and_handler(
                 }
                 body.push_str("    }\n");
             }
-            BindingKind::Yes => yes_field = Some(b.field_ident.as_str()),
-            BindingKind::Fields => fields_field = Some(b.field_ident.as_str()),
-            BindingKind::IdempotencyKey => idem_field = Some(b.field_ident.as_str()),
+            BindingKind::Yes => yes_field = Some(&ident_buf[b.field_ident.clone()]),
+            BindingKind::Fields => fields_field = Some(&ident_buf[b.field_ident.clone()]),
+            BindingKind::IdempotencyKey => idem_field = Some(&ident_buf[b.field_ident.clone()]),
             BindingKind::Param {
                 wire_name,
                 location,
             } => {
                 let wire = wire_name.as_ref();
-                let f = b.field_ident.as_str();
+                let f = &ident_buf[b.field_ident.clone()];
                 let is_opt = matches!(
                     b.rust_type,
                     RustArgType::StringOpt
@@ -5574,78 +5652,88 @@ fn insert_trie<'a>(
     }
 }
 
-fn unique_pascal_ident_push(seg: &str, reserved: &[&str], used: &mut Vec<String>) {
-    let mut base = String::with_capacity(seg.len() + 4);
+fn unique_pascal_ident_push(
+    seg: &str,
+    reserved: &[&str],
+    variant_buf: &mut String,
+    used_level: &[std::ops::Range<usize>],
+) -> std::ops::Range<usize> {
+    let start = variant_buf.len();
     for part in seg.split(|c: char| !c.is_ascii_alphanumeric()) {
         if part.is_empty() {
             continue;
         }
         let mut chars = part.chars();
         if let Some(first) = chars.next() {
-            base.push(first.to_ascii_uppercase());
+            variant_buf.push(first.to_ascii_uppercase());
             for rest in chars {
-                base.push(rest.to_ascii_lowercase());
+                variant_buf.push(rest.to_ascii_lowercase());
             }
         }
     }
-    if base.is_empty()
-        || base.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        || base == "Self"
-    {
-        base.insert_str(0, "Cmd");
+    let needs_prefix = variant_buf.len() == start
+        || variant_buf.as_bytes()[start].is_ascii_digit()
+        || &variant_buf[start..] == "Self";
+    if needs_prefix {
+        variant_buf.insert_str(start, "Cmd");
     }
-    let is_taken = |cand: &str, used: &[String]| {
-        reserved.contains(&cand) || used.iter().any(|u| u == cand)
+    let is_taken = |buf: &str, start: usize| {
+        let cand = &buf[start..];
+        reserved.contains(&cand) || used_level.iter().any(|r| &buf[r.clone()] == cand)
     };
-    if !is_taken(&base, used) {
-        used.push(base);
-        return;
+    if !is_taken(variant_buf, start) {
+        return start..variant_buf.len();
     }
+    let base_end = variant_buf.len();
     let mut idx = 2usize;
     loop {
-        let mut cand = String::with_capacity(base.len() + 4);
-        cand.push_str(&base);
-        push_usize(&mut cand, idx);
-        if !is_taken(&cand, used) {
-            used.push(cand);
-            return;
+        variant_buf.truncate(base_end);
+        push_usize(variant_buf, idx);
+        if !is_taken(variant_buf, start) {
+            return start..variant_buf.len();
         }
         idx += 1;
     }
 }
 
-fn unique_arg_field(raw: &str, bindings: &[FieldBinding<'_>]) -> String {
-    let mut slug = String::with_capacity(raw.len() + 4);
-    slug.push_str("arg_");
+fn unique_arg_field(
+    raw: &str,
+    bindings: &[FieldBinding<'_>],
+    ident_buf: &mut String,
+) -> std::ops::Range<usize> {
+    let start = ident_buf.len();
+    ident_buf.push_str("arg_");
     let mut prev_us = false;
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
+            ident_buf.push(ch.to_ascii_lowercase());
             prev_us = false;
-        } else if !prev_us && slug.len() > 4 {
-            slug.push('_');
+        } else if !prev_us && ident_buf.len() > start + 4 {
+            ident_buf.push('_');
             prev_us = true;
         }
     }
-    while slug.ends_with('_') && slug.len() > 4 {
-        slug.pop();
+    while ident_buf.len() > start + 4 && ident_buf.ends_with('_') {
+        ident_buf.pop();
     }
-    let base = if slug.len() == 4 {
-        "arg_val".to_string()
-    } else {
-        slug
+    if ident_buf.len() == start + 4 {
+        ident_buf.push_str("val");
+    }
+    let is_taken = |buf: &str, start: usize| {
+        let cand = &buf[start..];
+        bindings.iter().any(|b| &buf[b.field_ident.clone()] == cand)
     };
-    if !bindings.iter().any(|b| b.field_ident == base) {
-        return base;
+    if !is_taken(ident_buf, start) {
+        return start..ident_buf.len();
     }
+    let base_end = ident_buf.len();
     let mut idx = 2usize;
     loop {
-        let mut cand = String::with_capacity(base.len() + 5);
-        cand.push_str(&base);
-        cand.push('_');
-        push_usize(&mut cand, idx);
-        if !bindings.iter().any(|b| b.field_ident == cand) {
-            return cand;
+        ident_buf.truncate(base_end);
+        ident_buf.push('_');
+        push_usize(ident_buf, idx);
+        if !is_taken(ident_buf, start) {
+            return start..ident_buf.len();
         }
         idx += 1;
     }
@@ -5668,8 +5756,36 @@ fn push_usize(out: &mut String, mut n: usize) {
     }
 }
 
+fn push_u64(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    push_u64(out, n.unsigned_abs());
+}
+
 fn push_rust_str_body(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        return;
+    }
     let mut start = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         let esc = match b {
@@ -6080,7 +6196,11 @@ mod tests {
         assert!(param_longs.contains("param-idempotency-key"));
 
         // All field identifiers must be unique and prefixed with `arg_` (no raw Rust keyword collisions).
-        let field_idents: BTreeSet<&str> = plan.bindings.iter().map(|b| b.field_ident.as_str()).collect();
+        let field_idents: BTreeSet<&str> = plan
+            .bindings
+            .iter()
+            .map(|b| &plan.ident_buf[b.field_ident.clone()])
+            .collect();
         assert_eq!(field_idents.len(), plan.bindings.len());
         assert!(field_idents.iter().all(|id| id.starts_with("arg_")));
     }
