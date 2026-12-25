@@ -455,9 +455,12 @@ struct FieldBinding<'a> {
     kind: BindingKind<'a>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct EndpointPlan<'a> {
+    #[allow(dead_code)]
     ep: &'a EndpointSpec,
+    #[allow(dead_code)]
     id: usize,
     bindings: Vec<FieldBinding<'a>>,
 }
@@ -550,6 +553,10 @@ pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json:
     let mut root_variants = String::with_capacity(ep_count * 64);
     let mut root_match_arms = String::with_capacity(ep_count * 64);
     let mut type_counter = 0usize;
+    let read_only_hint_lit = rust_str_lit(&format!(
+        "Remove --read-only or unset {env_prefix}_READ_ONLY to allow mutations"
+    ));
+    let mut bindings_buf: Vec<FieldBinding<'_>> = Vec::with_capacity(16);
 
     let password_flow = auth_flows
         .iter()
@@ -600,8 +607,9 @@ pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json:
             &mut handler_fns,
             &mut auth_variants,
             &mut auth_arms,
-            &env_prefix,
+            &read_only_hint_lit,
             &["Status", "Login", "Logout", "Profiles"],
+            &mut bindings_buf,
         );
 
         let _ = write!(
@@ -619,8 +627,9 @@ pub(crate) fn render_generated_main_rs_with_json(target: &TargetSpec, spec_json:
         &mut handler_fns,
         &mut root_variants,
         &mut root_match_arms,
-        &env_prefix,
+        &read_only_hint_lit,
         &["Schema", "Doctor", "Version", "Completions", "McpServe", "Auth"],
+        &mut bindings_buf,
     );
 
     let auth_variant_decl = if has_auth {
@@ -3804,36 +3813,53 @@ fn emit_trie_level<'a>(
     handler_fns: &mut String,
     variants_out: &mut String,
     match_arms_out: &mut String,
-    env_prefix: &str,
+    read_only_hint_lit: &str,
     reserved_variants: &[&str],
+    bindings_buf: &mut Vec<FieldBinding<'a>>,
 ) {
     let mut used_variants: Vec<String> = Vec::with_capacity(nodes.len());
 
     for (&seg, node) in nodes {
-        let variant = unique_pascal_ident(seg, reserved_variants, &mut used_variants);
-        let seg_lit = RustStrLit(seg);
+        unique_pascal_ident_push(seg, reserved_variants, &mut used_variants);
+        let variant = used_variants.last().map(String::as_str).unwrap_or("Cmd");
 
         if node.children.is_empty() {
             if let Some(ep) = node.leaf {
                 *counter += 1;
-                let plan = build_endpoint_plan(ep, *counter);
-                emit_endpoint_struct_and_handler(&plan, env_prefix, arg_structs, handler_fns);
-                let about_lit = RustStrLit(&ep.description);
-                let _ = write!(
-                    variants_out,
-                    "    #[command(name = {seg_lit}, about = {about_lit})]\n    {variant}(Box<EndpointArgs{}>),\n",
-                    plan.id
+                let id = *counter;
+                fill_endpoint_bindings(ep, bindings_buf);
+                emit_endpoint_struct_and_handler(
+                    ep,
+                    id,
+                    bindings_buf,
+                    read_only_hint_lit,
+                    arg_structs,
+                    handler_fns,
                 );
-                let _ = writeln!(
-                    match_arms_out,
-                    "        {enum_name}::{variant}(args) => handle_endpoint_{}(*args, global),",
-                    plan.id
-                );
+                variants_out.push_str("    #[command(name = ");
+                push_rust_str_lit(variants_out, seg);
+                variants_out.push_str(", about = ");
+                push_rust_str_lit(variants_out, &ep.description);
+                variants_out.push_str(")]\n    ");
+                variants_out.push_str(variant);
+                variants_out.push_str("(Box<EndpointArgs");
+                push_usize(variants_out, id);
+                variants_out.push_str(">),\n");
+
+                match_arms_out.push_str("        ");
+                match_arms_out.push_str(enum_name);
+                match_arms_out.push_str("::");
+                match_arms_out.push_str(variant);
+                match_arms_out.push_str("(args) => handle_endpoint_");
+                push_usize(match_arms_out, id);
+                match_arms_out.push_str("(*args, global),\n");
             }
         } else {
             *counter += 1;
             let child_id = *counter;
-            let child_enum = format!("SubCmd{child_id}");
+            let mut child_enum = String::with_capacity(12);
+            child_enum.push_str("SubCmd");
+            push_usize(&mut child_enum, child_id);
             let mut child_variants = String::with_capacity(node.children.len() * 128);
             let mut child_arms = String::with_capacity(node.children.len() * 96);
 
@@ -3846,41 +3872,74 @@ fn emit_trie_level<'a>(
                 handler_fns,
                 &mut child_variants,
                 &mut child_arms,
-                env_prefix,
+                read_only_hint_lit,
                 &[],
+                bindings_buf,
             );
 
-            let _ = write!(
-                extra_enums,
-                "#[derive(Debug, Subcommand)]\n#[allow(clippy::enum_variant_names)]\nenum {child_enum} {{\n{child_variants}}}\n\nfn dispatch_sub_{child_id}(cmd: {child_enum}, global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{\n    match cmd {{\n{child_arms}    }}\n}}\n\n"
-            );
+            extra_enums.push_str("#[derive(Debug, Subcommand)]\n#[allow(clippy::enum_variant_names)]\nenum ");
+            extra_enums.push_str(&child_enum);
+            extra_enums.push_str(" {\n");
+            extra_enums.push_str(&child_variants);
+            extra_enums.push_str("}\n\nfn dispatch_sub_");
+            push_usize(extra_enums, child_id);
+            extra_enums.push_str("(cmd: ");
+            extra_enums.push_str(&child_enum);
+            extra_enums.push_str(", global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {\n    match cmd {\n");
+            extra_enums.push_str(&child_arms);
+            extra_enums.push_str("    }\n}\n\n");
 
             if let Some(ep) = node.leaf {
                 *counter += 1;
-                let plan = build_endpoint_plan(ep, *counter);
-                emit_endpoint_struct_and_handler(&plan, env_prefix, arg_structs, handler_fns);
-                let about_lit = RustStrLit(&ep.description);
-                let _ = write!(
-                    variants_out,
-                    "    #[command(name = {seg_lit}, about = {about_lit})]\n    {variant} {{\n        #[command(flatten)]\n        args: Box<EndpointArgs{}>,\n        #[command(subcommand)]\n        command: Option<{child_enum}>,\n    }},\n",
-                    plan.id
+                let id = *counter;
+                fill_endpoint_bindings(ep, bindings_buf);
+                emit_endpoint_struct_and_handler(
+                    ep,
+                    id,
+                    bindings_buf,
+                    read_only_hint_lit,
+                    arg_structs,
+                    handler_fns,
                 );
-                let _ = write!(
-                    match_arms_out,
-                    "        {enum_name}::{variant} {{ args, command }} => match command {{\n            Some(sub) => dispatch_sub_{child_id}(sub, global),\n            None => handle_endpoint_{}(*args, global),\n        }},\n",
-                    plan.id
-                );
+                variants_out.push_str("    #[command(name = ");
+                push_rust_str_lit(variants_out, seg);
+                variants_out.push_str(", about = ");
+                push_rust_str_lit(variants_out, &ep.description);
+                variants_out.push_str(")]\n    ");
+                variants_out.push_str(variant);
+                variants_out.push_str(" {\n        #[command(flatten)]\n        args: Box<EndpointArgs");
+                push_usize(variants_out, id);
+                variants_out.push_str(">,\n        #[command(subcommand)]\n        command: Option<");
+                variants_out.push_str(&child_enum);
+                variants_out.push_str(">,\n    },\n");
+
+                match_arms_out.push_str("        ");
+                match_arms_out.push_str(enum_name);
+                match_arms_out.push_str("::");
+                match_arms_out.push_str(variant);
+                match_arms_out.push_str(" { args, command } => match command {\n            Some(sub) => dispatch_sub_");
+                push_usize(match_arms_out, child_id);
+                match_arms_out.push_str("(sub, global),\n            None => handle_endpoint_");
+                push_usize(match_arms_out, id);
+                match_arms_out.push_str("(*args, global),\n        },\n");
             } else {
-                let about = format!("Commands for {seg}");
-                let about_lit = RustStrLit(&about);
-                let _ = write!(
-                    variants_out,
-                    "    #[command(name = {seg_lit}, about = {about_lit})]\n    {variant} {{\n        #[command(subcommand)]\n        command: {child_enum},\n    }},\n"
-                );
-                let _ = writeln!(
-                    match_arms_out,
-                    "        {enum_name}::{variant} {{ command }} => dispatch_sub_{child_id}(command, global),"
-                );
+                variants_out.push_str("    #[command(name = ");
+                push_rust_str_lit(variants_out, seg);
+                variants_out.push_str(", about = \"Commands for ");
+                push_rust_str_body(variants_out, seg);
+                variants_out.push_str("\")]\n    ");
+                variants_out.push_str(variant);
+                variants_out.push_str(" {\n        #[command(subcommand)]\n        command: ");
+                variants_out.push_str(&child_enum);
+                variants_out.push_str(",\n    },\n");
+
+                match_arms_out.push_str("        ");
+                match_arms_out.push_str(enum_name);
+                match_arms_out.push_str("::");
+                match_arms_out.push_str(variant);
+                match_arms_out.push_str(" { command } => dispatch_sub_");
+                push_usize(match_arms_out, child_id);
+                match_arms_out.push_str("(command, global),\n");
             }
         }
     }
@@ -3908,20 +3967,22 @@ fn is_command_reserved_flag(ep: &EndpointSpec, flag_no_dashes: &str) -> bool {
     false
 }
 
-fn insert_unique_flag<'a>(used_flags: &mut Vec<Cow<'a, str>>, candidate: Cow<'a, str>) -> bool {
-    let s = candidate.as_ref();
-    if RESERVED_GLOBAL_FLAGS.contains(&s) || used_flags.iter().any(|f| f.as_ref() == s) {
-        return false;
-    }
-    used_flags.push(candidate);
-    true
+fn is_flag_available(bindings: &[FieldBinding<'_>], candidate: &str) -> bool {
+    !RESERVED_GLOBAL_FLAGS.contains(&candidate)
+        && !bindings
+            .iter()
+            .any(|b| b.clap_long.as_deref() == Some(candidate))
 }
 
+#[cfg(test)]
 fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> {
-    let cap = ep.params.len() + 4;
-    let mut bindings = Vec::with_capacity(cap);
-    let mut used_flags: Vec<Cow<'a, str>> = Vec::with_capacity(cap);
-    let mut used_fields: Vec<String> = Vec::with_capacity(cap);
+    let mut bindings = Vec::with_capacity(ep.params.len() + 4);
+    fill_endpoint_bindings(ep, &mut bindings);
+    EndpointPlan { ep, id, bindings }
+}
+
+fn fill_endpoint_bindings<'a>(ep: &'a EndpointSpec, bindings: &mut Vec<FieldBinding<'a>>) {
+    bindings.clear();
 
     for p in ep.params.iter().filter(|p| p.param_type != "const") {
         if is_secret_param(p) {
@@ -3936,9 +3997,9 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
                 *required |= p.required;
                 continue;
             }
-            insert_unique_flag(&mut used_flags, Cow::Borrowed(long));
+            let field_ident = unique_arg_field(long, bindings);
             bindings.push(FieldBinding {
-                field_ident: unique_arg_field(long, &mut used_fields),
+                field_ident,
                 clap_long: Some(Cow::Borrowed(long)),
                 rust_type: RustArgType::BoolFlag,
                 help: Cow::Borrowed(p.description.as_deref().unwrap_or("")),
@@ -3967,19 +4028,19 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
             } else {
                 candidate
             };
-            let long_name: Cow<'a, str> = if insert_unique_flag(&mut used_flags, base_long.clone()) {
+            let long_name: Cow<'a, str> = if is_flag_available(bindings, base_long.as_ref()) {
                 base_long
             } else {
                 let mut suffix = 2usize;
                 loop {
                     let disambig = format!("{base_long}-{suffix}");
-                    if insert_unique_flag(&mut used_flags, Cow::Owned(disambig.clone())) {
+                    if is_flag_available(bindings, &disambig) {
                         break Cow::Owned(disambig);
                     }
                     suffix += 1;
                 }
             };
-            let ident = unique_arg_field(long_name.as_ref(), &mut used_fields);
+            let ident = unique_arg_field(long_name.as_ref(), bindings);
             (Some(long_name), ident)
         } else {
             let base = if p.cli_flag.is_empty() {
@@ -3987,7 +4048,7 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
             } else {
                 p.cli_flag.as_str()
             };
-            let ident = unique_arg_field(base, &mut used_fields);
+            let ident = unique_arg_field(base, bindings);
             (None, ident)
         };
 
@@ -4018,8 +4079,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
 
     // Wire pagination & --fields for unbounded data commands (matching compile_target_to_clispec).
     if ep.output_kind == OutputKind::Data && ep.cardinality == Some(Cardinality::Unbounded) {
-        if insert_unique_flag(&mut used_flags, Cow::Borrowed("limit")) {
-            let field_ident = unique_arg_field("limit", &mut used_fields);
+        if is_flag_available(bindings, "limit") {
+            let field_ident = unique_arg_field("limit", bindings);
             bindings.push(FieldBinding {
                 param_type: "",
                 default: None,
@@ -4038,15 +4099,13 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
                 PaginationStyle::Cursor => {
                     if let Some(carg) = &pag.cursor_arg {
                         let long = carg.trim_start_matches('-');
-                        if !long.is_empty()
-                            && insert_unique_flag(&mut used_flags, Cow::Borrowed(long))
-                        {
+                        if !long.is_empty() && is_flag_available(bindings, long) {
                             let wire_name: Cow<'a, str> = if long.contains('-') {
                                 Cow::Owned(long.replace('-', "_"))
                             } else {
                                 Cow::Borrowed(long)
                             };
-                            let field_ident = unique_arg_field(long, &mut used_fields);
+                            let field_ident = unique_arg_field(long, bindings);
                             bindings.push(FieldBinding {
                                 param_type: "",
                                 default: None,
@@ -4065,15 +4124,13 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
                 PaginationStyle::Offset => {
                     if let Some(oarg) = &pag.offset_arg {
                         let long = oarg.trim_start_matches('-');
-                        if !long.is_empty()
-                            && insert_unique_flag(&mut used_flags, Cow::Borrowed(long))
-                        {
+                        if !long.is_empty() && is_flag_available(bindings, long) {
                             let wire_name: Cow<'a, str> = if long.contains('-') {
                                 Cow::Owned(long.replace('-', "_"))
                             } else {
                                 Cow::Borrowed(long)
                             };
-                            let field_ident = unique_arg_field(long, &mut used_fields);
+                            let field_ident = unique_arg_field(long, bindings);
                             bindings.push(FieldBinding {
                                 param_type: "",
                                 default: None,
@@ -4092,8 +4149,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
                 PaginationStyle::None => {}
             }
         }
-        if insert_unique_flag(&mut used_flags, Cow::Borrowed("fields")) {
-            let field_ident = unique_arg_field("fields", &mut used_fields);
+        if is_flag_available(bindings, "fields") {
+            let field_ident = unique_arg_field("fields", bindings);
             bindings.push(FieldBinding {
                 param_type: "",
                 default: None,
@@ -4106,10 +4163,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
         }
     }
 
-    if ep.effects != Effects::ReadOnly
-        && insert_unique_flag(&mut used_flags, Cow::Borrowed("dry-run"))
-    {
-        let field_ident = unique_arg_field("dry-run", &mut used_fields);
+    if ep.effects != Effects::ReadOnly && is_flag_available(bindings, "dry-run") {
+        let field_ident = unique_arg_field("dry-run", bindings);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4121,8 +4176,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
         });
     }
 
-    if ep.destructive && insert_unique_flag(&mut used_flags, Cow::Borrowed("yes")) {
-        let field_ident = unique_arg_field("yes", &mut used_fields);
+    if ep.destructive && is_flag_available(bindings, "yes") {
+        let field_ident = unique_arg_field("yes", bindings);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4146,9 +4201,9 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
                 }
             )
         })
-        && insert_unique_flag(&mut used_flags, Cow::Borrowed("file"))
+        && is_flag_available(bindings, "file")
     {
-        let field_ident = unique_arg_field("file", &mut used_fields);
+        let field_ident = unique_arg_field("file", bindings);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4165,10 +4220,8 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
         });
     }
 
-    if ep.effects == Effects::NonIdempotent
-        && insert_unique_flag(&mut used_flags, Cow::Borrowed("idempotency-key"))
-    {
-        let field_ident = unique_arg_field("idempotency-key", &mut used_fields);
+    if ep.effects == Effects::NonIdempotent && is_flag_available(bindings, "idempotency-key") {
+        let field_ident = unique_arg_field("idempotency-key", bindings);
         bindings.push(FieldBinding {
             param_type: "",
             default: None,
@@ -4179,24 +4232,21 @@ fn build_endpoint_plan<'a>(ep: &'a EndpointSpec, id: usize) -> EndpointPlan<'a> 
             kind: BindingKind::IdempotencyKey,
         });
     }
-
-    EndpointPlan { ep, id, bindings }
 }
 
 fn emit_endpoint_struct_and_handler(
-    plan: &EndpointPlan<'_>,
-    env_prefix: &str,
+    ep: &EndpointSpec,
+    id: usize,
+    bindings: &[FieldBinding<'_>],
+    read_only_hint_lit: &str,
     arg_structs: &mut String,
     handler_fns: &mut String,
 ) {
     // 1. Emit clap::Args struct
-    let _ = write!(
-        arg_structs,
-        "#[derive(Debug, clap::Args)]\nstruct EndpointArgs{} {{\n",
-        plan.id
-    );
-    for b in &plan.bindings {
-        let help_lit = RustStrLit(b.help.as_ref());
+    arg_structs.push_str("#[derive(Debug, clap::Args)]\nstruct EndpointArgs");
+    push_usize(arg_structs, id);
+    arg_structs.push_str(" {\n");
+    for b in bindings {
         let ty_str = match b.rust_type {
             RustArgType::StringReq => "String",
             RustArgType::StringOpt => "Option<String>",
@@ -4209,20 +4259,21 @@ fn emit_endpoint_struct_and_handler(
         };
         arg_structs.push_str("    #[arg(");
         if let Some(default) = b.default {
+            arg_structs.push_str("default_value = ");
             if let Some(s) = default.as_str() {
-                let _ = write!(arg_structs, "default_value = {}, ", RustStrLit(s));
+                push_rust_str_lit(arg_structs, s);
             } else {
                 let text = default.to_string();
-                let _ = write!(arg_structs, "default_value = {}, ", RustStrLit(&text));
+                push_rust_str_lit(arg_structs, &text);
             }
+            arg_structs.push_str(", ");
         }
         match (b.clap_long.as_deref(), b.rust_type) {
             (Some(long), RustArgType::BoolReq) => {
-                let _ = write!(
-                    arg_structs,
-                    "long = {}, action = clap::ArgAction::Set, help = {help_lit}",
-                    RustStrLit(long)
-                );
+                arg_structs.push_str("long = ");
+                push_rust_str_lit(arg_structs, long);
+                arg_structs.push_str(", action = clap::ArgAction::Set, help = ");
+                push_rust_str_lit(arg_structs, b.help.as_ref());
             }
             (
                 Some(long),
@@ -4231,34 +4282,32 @@ fn emit_endpoint_struct_and_handler(
                 | RustArgType::F64Req
                 | RustArgType::F64Opt,
             ) => {
-                let _ = write!(
-                    arg_structs,
-                    "long = {}, allow_hyphen_values = true, help = {help_lit}",
-                    RustStrLit(long)
-                );
+                arg_structs.push_str("long = ");
+                push_rust_str_lit(arg_structs, long);
+                arg_structs.push_str(", allow_hyphen_values = true, help = ");
+                push_rust_str_lit(arg_structs, b.help.as_ref());
             }
             (Some(long), _) => {
-                let _ = write!(
-                    arg_structs,
-                    "long = {}, help = {help_lit}",
-                    RustStrLit(long)
-                );
+                arg_structs.push_str("long = ");
+                push_rust_str_lit(arg_structs, long);
+                arg_structs.push_str(", help = ");
+                push_rust_str_lit(arg_structs, b.help.as_ref());
             }
             (None, _) => {
-                let _ = write!(arg_structs, "help = {help_lit}");
+                arg_structs.push_str("help = ");
+                push_rust_str_lit(arg_structs, b.help.as_ref());
             }
         }
-        let _ = write!(arg_structs, ")]\n    {}: {ty_str},\n", b.field_ident);
+        arg_structs.push_str(")]\n    ");
+        arg_structs.push_str(&b.field_ident);
+        arg_structs.push_str(": ");
+        arg_structs.push_str(ty_str);
+        arg_structs.push_str(",\n");
     }
     arg_structs.push_str("}\n\n");
 
     // 2. Emit endpoint handler function directly into handler_fns
-    let ep = plan.ep;
-    let cmd_lit = RustStrLit(&ep.command_path);
-    let method_lit = RustStrLit(&ep.method);
-    let path_tpl_lit = RustStrLit(&ep.path_template);
-
-    let has_path_params = plan.bindings.iter().any(|b| {
+    let has_path_params = bindings.iter().any(|b| {
         matches!(
             b.kind,
             BindingKind::Param {
@@ -4267,14 +4316,12 @@ fn emit_endpoint_struct_and_handler(
             }
         )
     });
-    let body_constants: Vec<(&str, String)> = ep
+    let has_const_body = ep
         .params
         .iter()
-        .filter(|p| p.param_type == "const" && p.location == ParamLocation::Body)
-        .filter_map(|p| p.default.as_ref().map(|d| (p.name.as_str(), d.to_string())))
-        .collect();
-    let has_body_params = !body_constants.is_empty()
-        || plan.bindings.iter().any(|b| {
+        .any(|p| p.param_type == "const" && p.location == ParamLocation::Body && p.default.is_some());
+    let has_body_params = has_const_body
+        || bindings.iter().any(|b| {
             matches!(
                 b.kind,
                 BindingKind::Secret { .. }
@@ -4286,55 +4333,59 @@ fn emit_endpoint_struct_and_handler(
         });
 
     let body = handler_fns;
-    let _ = write!(
-        body,
-        "fn handle_endpoint_{}(args: EndpointArgs{}, global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {{\n    let _ = (&args, global);\n",
-        plan.id, plan.id
-    );
+    body.push_str("fn handle_endpoint_");
+    push_usize(body, id);
+    body.push_str("(args: EndpointArgs");
+    push_usize(body, id);
+    body.push_str(", global: &GlobalOpts) -> Result<runtime::CommandOutput, runtime::CliError> {\n    let _ = (&args, global);\n");
 
     // Hard rail: --read-only blocks any mutating command before execution.
     if ep.effects != Effects::ReadOnly {
-        let hint_str = format!("Remove --read-only or unset {env_prefix}_READ_ONLY to allow mutations");
-        let read_only_hint = RustStrLit(&hint_str);
-        let _ = write!(
-            body,
-            "    if global.read_only {{\n        return Err(runtime::CliError::new(\n            runtime::ErrorKind::PolicyDenied,\n            format!(\"Command '{{}}' is mutating and blocked by --read-only\", {cmd_lit}),\n        )\n        .with_hint({read_only_hint}));\n    }}\n"
-        );
+        body.push_str("    if global.read_only {\n        return Err(runtime::CliError::new(\n            runtime::ErrorKind::PolicyDenied,\n            format!(\"Command '{}' is mutating and blocked by --read-only\", ");
+        push_rust_str_lit(body, &ep.command_path);
+        body.push_str("),\n        )\n        .with_hint(");
+        body.push_str(read_only_hint_lit);
+        body.push_str("));\n    }\n");
     }
 
     if has_path_params {
-        let _ = writeln!(body, "    let mut path = {path_tpl_lit}.to_string();");
+        body.push_str("    let mut path = ");
     } else {
-        let _ = writeln!(body, "    let path = {path_tpl_lit}.to_string();");
+        body.push_str("    let path = ");
     }
-    body.push_str(
-        "    let mut query_pairs: Vec<(String, String)> = Vec::new();\n    let mut headers: Vec<(String, String)> = Vec::new();\n    let mut cookies: Vec<String> = Vec::new();\n",
-    );
+    push_rust_str_lit(body, &ep.path_template);
+    body.push_str(".to_string();\n    let mut query_pairs: Vec<(String, String)> = Vec::new();\n    let mut headers: Vec<(String, String)> = Vec::new();\n    let mut cookies: Vec<String> = Vec::new();\n");
     if has_body_params {
         body.push_str("    let mut body_map: serde_json::Map<String, Value> = serde_json::Map::new();\n");
-        for (name, json_text) in &body_constants {
-            let _ = writeln!(
-                body,
-                "    runtime::body_set(&mut body_map, {}, serde_json::from_str({}).unwrap_or(Value::Null));",
-                RustStrLit(name),
-                RustStrLit(json_text)
-            );
+        if has_const_body {
+            for p in ep
+                .params
+                .iter()
+                .filter(|p| p.param_type == "const" && p.location == ParamLocation::Body)
+            {
+                if let Some(d) = &p.default {
+                    let json_text = d.to_string();
+                    body.push_str("    runtime::body_set(&mut body_map, ");
+                    push_rust_str_lit(body, &p.name);
+                    body.push_str(", serde_json::from_str(");
+                    push_rust_str_lit(body, &json_text);
+                    body.push_str(").unwrap_or(Value::Null));\n");
+                }
+            }
         }
     }
 
     for (hk, hv) in &ep.static_headers {
-        let _ = writeln!(
-            body,
-            "    headers.push(({}.to_string(), {}.to_string()));",
-            RustStrLit(hk),
-            RustStrLit(hv)
-        );
+        body.push_str("    headers.push((");
+        push_rust_str_lit(body, hk);
+        body.push_str(".to_string(), ");
+        push_rust_str_lit(body, hv);
+        body.push_str(".to_string()));\n");
     }
 
     body.push_str("    apply_auth_to_request(&mut headers, &mut query_pairs, &mut cookies);\n");
 
-    let dry_run_field: Option<&str> = plan
-        .bindings
+    let dry_run_field: Option<&str> = bindings
         .iter()
         .find(|b| matches!(b.kind, BindingKind::DryRun))
         .map(|b| b.field_ident.as_str());
@@ -4342,36 +4393,39 @@ fn emit_endpoint_struct_and_handler(
     let mut fields_field: Option<&str> = None;
     let mut idem_field: Option<&str> = None;
 
-    for b in &plan.bindings {
+    for b in bindings {
         match &b.kind {
             BindingKind::DryRun => {}
             BindingKind::Secret { targets, required } => {
-                let f = &b.field_ident;
+                let f = b.field_ident.as_str();
                 let flag = b.clap_long.as_deref().unwrap_or_default();
-                let label = RustStrLit(flag.trim_end_matches("-stdin"));
+                let label = flag.trim_end_matches("-stdin");
                 body.push_str("    if ");
                 if *required {
                     body.push_str("true");
                 } else {
-                    let _ = write!(body, "args.{f}");
+                    body.push_str("args.");
+                    body.push_str(f);
                 }
                 body.push_str(" {\n        let secret = if ");
                 if let Some(d) = dry_run_field {
-                    let _ = write!(body, "args.{d}");
+                    body.push_str("args.");
+                    body.push_str(d);
                 } else {
                     body.push_str("false");
                 }
-                let _ = write!(
-                    body,
-                    " {{\n            None\n        }} else {{\n            Some(secrets::read_secret({label}, args.{f}, global.no_input)?)\n        }};\n"
-                );
+                body.push_str(" {\n            None\n        } else {\n            Some(secrets::read_secret(");
+                push_rust_str_lit(body, label);
+                body.push_str(", args.");
+                body.push_str(f);
+                body.push_str(", global.no_input)?)\n        };\n");
                 for (name, md5) in targets {
                     let value = if *md5 { "secrets::md5_hex(s)" } else { "s.clone()" };
-                    let _ = writeln!(
-                        body,
-                        "        runtime::body_set(&mut body_map, {}, Value::String(secret.as_ref().map_or_else(|| \"<REDACTED>\".to_string(), |s| {value})));",
-                        RustStrLit(name)
-                    );
+                    body.push_str("        runtime::body_set(&mut body_map, ");
+                    push_rust_str_lit(body, name);
+                    body.push_str(", Value::String(secret.as_ref().map_or_else(|| \"<REDACTED>\".to_string(), |s| ");
+                    body.push_str(value);
+                    body.push_str(")));\n");
                 }
                 body.push_str("    }\n");
             }
@@ -4382,8 +4436,8 @@ fn emit_endpoint_struct_and_handler(
                 wire_name,
                 location,
             } => {
-                let wire_lit = RustStrLit(wire_name);
-                let f = &b.field_ident;
+                let wire = wire_name.as_ref();
+                let f = b.field_ident.as_str();
                 let is_opt = matches!(
                     b.rust_type,
                     RustArgType::StringOpt
@@ -4394,120 +4448,130 @@ fn emit_endpoint_struct_and_handler(
 
                 match location {
                     ParamLocation::Path => {
-                        let placeholder = format!("{{{wire_name}}}");
-                        let placeholder_lit = RustStrLit(&placeholder);
                         if is_opt {
-                            let _ = write!(
-                                body,
-                                "    if let Some(ref v) = args.{f} {{\n        path = path.replace({placeholder_lit}, &runtime::percent_encode(&v.to_string()));\n    }}\n"
-                            );
+                            body.push_str("    if let Some(ref v) = args.");
+                            body.push_str(f);
+                            body.push_str(" {\n        path = path.replace(\"{");
+                            push_rust_str_body(body, wire);
+                            body.push_str("}\", &runtime::percent_encode(&v.to_string()));\n    }\n");
                         } else {
-                            let _ = writeln!(
-                                body,
-                                "    path = path.replace({placeholder_lit}, &runtime::percent_encode(&args.{f}.to_string()));"
-                            );
+                            body.push_str("    path = path.replace(\"{");
+                            push_rust_str_body(body, wire);
+                            body.push_str("}\", &runtime::percent_encode(&args.");
+                            body.push_str(f);
+                            body.push_str(".to_string()));\n");
                         }
                     }
                     ParamLocation::Query
                         if matches!(b.param_type, "string[]" | "query_string") =>
                     {
                         if is_opt {
-                            let _ = write!(body, "    if let Some(v) = &args.{f} {{\n        ");
+                            body.push_str("    if let Some(v) = &args.");
+                            body.push_str(f);
+                            body.push_str(" {\n        ");
                         } else {
-                            let _ = write!(body, "    if let Some(v) = Some(&args.{f}) {{\n        ");
+                            body.push_str("    if let Some(v) = Some(&args.");
+                            body.push_str(f);
+                            body.push_str(") {\n        ");
                         }
                         if b.param_type == "string[]" {
-                            let _ = write!(
-                                body,
-                                "for item in v.split(',').filter(|s| !s.is_empty()) {{\n            query_pairs.push(({wire_lit}.to_string(), item.to_string()));\n        }}\n    }}\n"
-                            );
+                            body.push_str("for item in v.split(',').filter(|s| !s.is_empty()) {\n            query_pairs.push((");
+                            push_rust_str_lit(body, wire);
+                            body.push_str(".to_string(), item.to_string()));\n        }\n    }\n");
                         } else {
                             body.push_str("query_pairs.extend(runtime::parse_query_string(v));\n    }\n");
                         }
                     }
                     ParamLocation::Query => {
                         if is_opt {
-                            let _ = write!(
-                                body,
-                                "    if let Some(ref v) = args.{f} {{\n        query_pairs.push(({wire_lit}.to_string(), v.to_string()));\n    }}\n"
-                            );
+                            body.push_str("    if let Some(ref v) = args.");
+                            body.push_str(f);
+                            body.push_str(" {\n        query_pairs.push((");
+                            push_rust_str_lit(body, wire);
+                            body.push_str(".to_string(), v.to_string()));\n    }\n");
                         } else {
-                            let _ = writeln!(
-                                body,
-                                "    query_pairs.push(({wire_lit}.to_string(), args.{f}.to_string()));"
-                            );
+                            body.push_str("    query_pairs.push((");
+                            push_rust_str_lit(body, wire);
+                            body.push_str(".to_string(), args.");
+                            body.push_str(f);
+                            body.push_str(".to_string()));\n");
                         }
                     }
                     ParamLocation::Header => {
                         if is_opt {
-                            let _ = write!(
-                                body,
-                                "    if let Some(ref v) = args.{f} {{\n        headers.push(({wire_lit}.to_string(), v.to_string()));\n    }}\n"
-                            );
+                            body.push_str("    if let Some(ref v) = args.");
+                            body.push_str(f);
+                            body.push_str(" {\n        headers.push((");
+                            push_rust_str_lit(body, wire);
+                            body.push_str(".to_string(), v.to_string()));\n    }\n");
                         } else {
-                            let _ = writeln!(
-                                body,
-                                "    headers.push(({wire_lit}.to_string(), args.{f}.to_string()));"
-                            );
+                            body.push_str("    headers.push((");
+                            push_rust_str_lit(body, wire);
+                            body.push_str(".to_string(), args.");
+                            body.push_str(f);
+                            body.push_str(".to_string()));\n");
                         }
                     }
                     ParamLocation::Cookie => {
                         if is_opt {
-                            let _ = write!(
-                                body,
-                                "    if let Some(ref v) = args.{f} {{\n        cookies.push(format!(\"{{}}={{}}\", {wire_lit}, v));\n    }}\n"
-                            );
+                            body.push_str("    if let Some(ref v) = args.");
+                            body.push_str(f);
+                            body.push_str(" {\n        cookies.push(format!(\"{}={}\", ");
+                            push_rust_str_lit(body, wire);
+                            body.push_str(", v));\n    }\n");
                         } else {
-                            let _ = writeln!(
-                                body,
-                                "    cookies.push(format!(\"{{}}={{}}\", {wire_lit}, args.{f}));"
-                            );
+                            body.push_str("    cookies.push(format!(\"{}={}\", ");
+                            push_rust_str_lit(body, wire);
+                            body.push_str(", args.");
+                            body.push_str(f);
+                            body.push_str("));\n");
                         }
                     }
                     ParamLocation::Body => {
-                        let flag_str = format!("--{}", b.clap_long.as_deref().unwrap_or(f));
-                        let flag_lit = RustStrLit(&flag_str);
+                        let flag_name = b.clap_long.as_deref().unwrap_or(f);
                         if is_opt {
-                            let _ = write!(body, "    if let Some(ref v) = args.{f} {{\n        ");
+                            body.push_str("    if let Some(ref v) = args.");
+                            body.push_str(f);
+                            body.push_str(" {\n        ");
                         } else {
-                            let _ = write!(body, "    {{\n        let v = &args.{f};\n        ");
+                            body.push_str("    {\n        let v = &args.");
+                            body.push_str(f);
+                            body.push_str(";\n        ");
                         }
                         match b.param_type {
                             "json_body" => {
-                                let _ = write!(
-                                    body,
-                                    "body_map.extend(runtime::parse_json_object({flag_lit}, v)?);"
-                                );
+                                body.push_str("body_map.extend(runtime::parse_json_object(\"--");
+                                push_rust_str_body(body, flag_name);
+                                body.push_str("\", v)?);");
                             }
                             "json" => {
-                                let _ = write!(
-                                    body,
-                                    "runtime::body_set(&mut body_map, {wire_lit}, runtime::json_or_string(v));"
-                                );
+                                body.push_str("runtime::body_set(&mut body_map, ");
+                                push_rust_str_lit(body, wire);
+                                body.push_str(", runtime::json_or_string(v));");
                             }
                             "object" => {
-                                let _ = write!(
-                                    body,
-                                    "runtime::body_set(&mut body_map, {wire_lit}, Value::Object(runtime::parse_json_object({flag_lit}, v)?));"
-                                );
+                                body.push_str("runtime::body_set(&mut body_map, ");
+                                push_rust_str_lit(body, wire);
+                                body.push_str(", Value::Object(runtime::parse_json_object(\"--");
+                                push_rust_str_body(body, flag_name);
+                                body.push_str("\", v)?));");
                             }
                             "array" => {
-                                let _ = write!(
-                                    body,
-                                    "runtime::body_set(&mut body_map, {wire_lit}, runtime::parse_json_array({flag_lit}, v)?);"
-                                );
+                                body.push_str("runtime::body_set(&mut body_map, ");
+                                push_rust_str_lit(body, wire);
+                                body.push_str(", runtime::parse_json_array(\"--");
+                                push_rust_str_body(body, flag_name);
+                                body.push_str("\", v)?);");
                             }
                             "file" => {
-                                let _ = write!(
-                                    body,
-                                    "runtime::body_set(&mut body_map, {wire_lit}, Value::String(format!(\"@{{}}\", v.trim_start_matches('@'))));"
-                                );
+                                body.push_str("runtime::body_set(&mut body_map, ");
+                                push_rust_str_lit(body, wire);
+                                body.push_str(", Value::String(format!(\"@{}\", v.trim_start_matches('@'))));");
                             }
                             _ => {
-                                let _ = write!(
-                                    body,
-                                    "runtime::body_set(&mut body_map, {wire_lit}, json!(v));"
-                                );
+                                body.push_str("runtime::body_set(&mut body_map, ");
+                                push_rust_str_lit(body, wire);
+                                body.push_str(", json!(v));");
                             }
                         }
                         body.push_str("\n    }\n");
@@ -4522,19 +4586,20 @@ fn emit_endpoint_struct_and_handler(
         .idempotency_header
         .as_deref()
         .unwrap_or("Idempotency-Key");
-    let idem_header_lit = RustStrLit(idem_header_name);
     if let Some(f) = idem_field {
+        body.push_str("    let has_idem_key = args.");
+        body.push_str(f);
+        body.push_str(".is_some();\n    if let Some(ref key) = args.");
+        body.push_str(f);
+        body.push_str(" {\n        headers.push((");
+        push_rust_str_lit(body, idem_header_name);
+        body.push_str(".to_string(), key.clone()));\n    }");
         if ep.idempotency_header.is_some() {
-            let _ = write!(
-                body,
-                "    let has_idem_key = args.{f}.is_some();\n    if let Some(ref key) = args.{f} {{\n        headers.push(({idem_header_lit}.to_string(), key.clone()));\n    }} else {{\n        headers.push(({idem_header_lit}.to_string(), runtime::deterministic_id(\"idem\")));\n    }}\n"
-            );
-        } else {
-            let _ = write!(
-                body,
-                "    let has_idem_key = args.{f}.is_some();\n    if let Some(ref key) = args.{f} {{\n        headers.push(({idem_header_lit}.to_string(), key.clone()));\n    }}\n"
-            );
+            body.push_str(" else {\n        headers.push((");
+            push_rust_str_lit(body, idem_header_name);
+            body.push_str(".to_string(), runtime::deterministic_id(\"idem\")));\n    }");
         }
+        body.push('\n');
     } else {
         body.push_str("    let has_idem_key = false;\n");
     }
@@ -4577,10 +4642,9 @@ fn emit_endpoint_struct_and_handler(
             );
         } else {
             let empty = if sends_empty_object { "false" } else { "body_map.is_empty()" };
-            let _ = write!(
-                body,
-                "    let raw_body_val: Option<Vec<u8>> = None;\n    let body_val = if {empty} {{\n        None\n    }} else {{\n        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"content-type\")) {{\n            headers.push((\"Content-Type\".to_string(), \"application/json\".to_string()));\n        }}\n        Some(Value::Object(body_map))\n    }};\n"
-            );
+            body.push_str("    let raw_body_val: Option<Vec<u8>> = None;\n    let body_val = if ");
+            body.push_str(empty);
+            body.push_str(" {\n        None\n    } else {\n        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(\"content-type\")) {\n            headers.push((\"Content-Type\".to_string(), \"application/json\".to_string()));\n        }\n        Some(Value::Object(body_map))\n    };\n");
         }
     } else if sends_empty_object {
         body.push_str("    headers.push((\"Content-Type\".to_string(), \"application/json\".to_string()));\n    let body_val: Option<Value> = Some(json!({}));\n    let raw_body_val: Option<Vec<u8>> = None;\n");
@@ -4589,35 +4653,32 @@ fn emit_endpoint_struct_and_handler(
     }
 
     body.push_str(
-        "    let path_and_query = if query_pairs.is_empty() {\n        path\n    } else {\n        let q = query_pairs\n            .iter()\n            .map(|(k, v)| format!(\"{}={}\", runtime::percent_encode(k), runtime::percent_encode(v)))\n            .collect::<Vec<_>>()\n            .join(\"&\");\n        format!(\"{path}?{q}\")\n    };\n",
+        "    let path_and_query = if query_pairs.is_empty() {\n        path\n    } else {\n        let q = query_pairs\n            .iter()\n            .map(|(k, v)| format!(\"{}={}\", runtime::percent_encode(k), runtime::percent_encode(v)))\n            .collect::<Vec<_>>()\n            .join(\"&\");\n        format!(\"{path}?{q}\")\n    };\n    let req = runtime::WireRequestSpec {\n        command: ",
     );
-
-    let _ = write!(
-        body,
-        "    let req = runtime::WireRequestSpec {{\n        command: {cmd_lit},\n        method: {method_lit},\n        base_url: effective_base_url(),\n        path_and_query,\n        headers,\n        body: body_val,\n        raw_body: raw_body_val,\n    }};\n"
-    );
+    push_rust_str_lit(body, &ep.command_path);
+    body.push_str(",\n        method: ");
+    push_rust_str_lit(body, &ep.method);
+    body.push_str(",\n        base_url: effective_base_url(),\n        path_and_query,\n        headers,\n        body: body_val,\n        raw_body: raw_body_val,\n    };\n");
 
     // --dry-run preview (redacted wire preview, zero network)
     if let Some(f) = dry_run_field {
-        let _ = write!(
-            body,
-            "    if args.{f} {{\n        return Ok(runtime::CommandOutput::Data(runtime::build_dry_run_preview(&req)));\n    }}\n"
-        );
+        body.push_str("    if args.");
+        body.push_str(f);
+        body.push_str(" {\n        return Ok(runtime::CommandOutput::Data(runtime::build_dry_run_preview(&req)));\n    }\n");
     }
 
     // Destructive non-TTY refusal (--yes)
     if ep.destructive {
+        body.push_str("    runtime::confirm_destructive(");
+        push_rust_str_lit(body, &ep.command_path);
+        body.push_str(", ");
         if let Some(f) = yes_field {
-            let _ = writeln!(
-                body,
-                "    runtime::confirm_destructive({cmd_lit}, args.{f}, global.no_input)?;"
-            );
+            body.push_str("args.");
+            body.push_str(f);
         } else {
-            let _ = writeln!(
-                body,
-                "    runtime::confirm_destructive({cmd_lit}, false, global.no_input)?;"
-            );
+            body.push_str("false");
         }
+        body.push_str(", global.no_input)?;\n");
     }
 
     let non_idemp_flag = if ep.effects == Effects::NonIdempotent {
@@ -4625,10 +4686,9 @@ fn emit_endpoint_struct_and_handler(
     } else {
         "false"
     };
-    let _ = write!(
-        body,
-        "    let _ = has_idem_key;\n    let resp = runtime::execute_http11(&req, {non_idemp_flag})?;\n    runtime::auth_store_update_cookies(CLI_NAME, &resp.headers);\n    if let Some(err) = runtime::map_http_status_error(&resp) {{\n        return Err(err);\n    }}\n"
-    );
+    body.push_str("    let _ = has_idem_key;\n    let resp = runtime::execute_http11(&req, ");
+    body.push_str(non_idemp_flag);
+    body.push_str(")?;\n    runtime::auth_store_update_cookies(CLI_NAME, &resp.headers);\n    if let Some(err) = runtime::map_http_status_error(&resp) {\n        return Err(err);\n    }\n");
 
     match ep.output_kind {
         OutputKind::Opaque => {
@@ -4649,10 +4709,9 @@ fn emit_endpoint_struct_and_handler(
                 "    let parsed: Value = if resp.body.is_empty() {\n        json!({\"ok\": true, \"status\": resp.status})\n    } else {\n        serde_json::from_slice(&resp.body).unwrap_or_else(|_| {\n            json!({\"status\": resp.status, \"body\": String::from_utf8_lossy(&resp.body)})\n        })\n    };\n",
             );
             if let Some(f) = fields_field {
-                let _ = write!(
-                    body,
-                    "    let output = match args.{f}.as_deref() {{\n        Some(csv) => runtime::project_fields(parsed, csv),\n        None => parsed,\n    }};\n    Ok(runtime::CommandOutput::Data(output))\n"
-                );
+                body.push_str("    let output = match args.");
+                body.push_str(f);
+                body.push_str(".as_deref() {\n        Some(csv) => runtime::project_fields(parsed, csv),\n        None => parsed,\n    };\n    Ok(runtime::CommandOutput::Data(output))\n");
             } else {
                 body.push_str("    Ok(runtime::CommandOutput::Data(parsed))\n");
             }
@@ -5281,7 +5340,7 @@ fn insert_trie<'a>(
     }
 }
 
-fn unique_pascal_ident(seg: &str, reserved: &[&str], used: &mut Vec<String>) -> String {
+fn unique_pascal_ident_push(seg: &str, reserved: &[&str], used: &mut Vec<String>) {
     let mut base = String::with_capacity(seg.len() + 4);
     for part in seg.split(|c: char| !c.is_ascii_alphanumeric()) {
         if part.is_empty() {
@@ -5305,21 +5364,23 @@ fn unique_pascal_ident(seg: &str, reserved: &[&str], used: &mut Vec<String>) -> 
         reserved.contains(&cand) || used.iter().any(|u| u == cand)
     };
     if !is_taken(&base, used) {
-        used.push(base.clone());
-        return base;
+        used.push(base);
+        return;
     }
     let mut idx = 2usize;
     loop {
-        let cand = format!("{base}{idx}");
+        let mut cand = String::with_capacity(base.len() + 4);
+        cand.push_str(&base);
+        push_usize(&mut cand, idx);
         if !is_taken(&cand, used) {
-            used.push(cand.clone());
-            return cand;
+            used.push(cand);
+            return;
         }
         idx += 1;
     }
 }
 
-fn unique_arg_field(raw: &str, used: &mut Vec<String>) -> String {
+fn unique_arg_field(raw: &str, bindings: &[FieldBinding<'_>]) -> String {
     let mut slug = String::with_capacity(raw.len() + 4);
     slug.push_str("arg_");
     let mut prev_us = false;
@@ -5340,64 +5401,92 @@ fn unique_arg_field(raw: &str, used: &mut Vec<String>) -> String {
     } else {
         slug
     };
-    if !used.iter().any(|u| u == &base) {
-        used.push(base.clone());
+    if !bindings.iter().any(|b| b.field_ident == base) {
         return base;
     }
     let mut idx = 2usize;
     loop {
-        let cand = format!("{base}_{idx}");
-        if !used.iter().any(|u| u == &cand) {
-            used.push(cand.clone());
+        let mut cand = String::with_capacity(base.len() + 5);
+        cand.push_str(&base);
+        cand.push('_');
+        push_usize(&mut cand, idx);
+        if !bindings.iter().any(|b| b.field_ident == cand) {
             return cand;
         }
         idx += 1;
     }
 }
 
-struct RustStrLit<'a>(&'a str);
-
-impl std::fmt::Display for RustStrLit<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("\"")?;
-        let s = self.0;
-        let bytes = s.as_bytes();
-        let mut start = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            let esc = match b {
-                b'"' => "\\\"",
-                b'\\' => "\\\\",
-                0x08 => "\\b",
-                0x0c => "\\f",
-                b'\n' => "\\n",
-                b'\r' => "\\r",
-                b'\t' => "\\t",
-                0x00..=0x1f => {
-                    if start < i {
-                        f.write_str(&s[start..i])?;
-                    }
-                    write!(f, "\\u{b:04x}")?;
-                    start = i + 1;
-                    continue;
-                }
-                _ => continue,
-            };
-            if start < i {
-                f.write_str(&s[start..i])?;
-            }
-            f.write_str(esc)?;
-            start = i + 1;
-        }
-        if start < bytes.len() {
-            f.write_str(&s[start..])?;
-        }
-        f.write_str("\"")
+fn push_usize(out: &mut String, mut n: usize) {
+    if n == 0 {
+        out.push('0');
+        return;
     }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_rust_str_body(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let esc_buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                if let Ok(esc_str) = std::str::from_utf8(&esc_buf) {
+                    out.push_str(esc_str);
+                }
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+fn push_rust_str_lit(out: &mut String, s: &str) {
+    out.push('"');
+    push_rust_str_body(out, s);
+    out.push('"');
 }
 
 fn rust_str_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    let _ = write!(out, "{}", RustStrLit(s));
+    push_rust_str_lit(&mut out, s);
     out
 }
 

@@ -312,7 +312,6 @@ dependencies = [
  "memchr",
  "oxc_allocator",
  "oxc_ast",
- "oxc_ast_visit",
  "oxc_parser",
  "oxc_span",
  "oxc_syntax",
@@ -924,18 +923,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "oxc_ast_visit"
-version = "0.69.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e96d753425812fb3ff3dee311f8b78a333e60fe235f74b99281f3c8bfbb7cd2"
-dependencies = [
- "oxc_allocator",
- "oxc_ast",
- "oxc_span",
- "oxc_syntax",
 ]
 
 [[package]]

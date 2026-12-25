@@ -493,8 +493,12 @@ enum CaptureAction {
 }
 
 fn main() -> ExitCode {
-    let is_tty = io::stdout().is_terminal();
     let raw_argv: Vec<String> = std::env::args().skip(1).collect();
+    if raw_argv.len() == 1 && matches!(raw_argv[0].as_str(), "--version" | "-V") {
+        let _ = writeln!(io::stdout(), "cli-anything {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let is_tty = io::stdout().is_terminal();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => return handle_clap_error(err, &raw_argv, is_tty),

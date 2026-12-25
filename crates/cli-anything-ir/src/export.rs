@@ -394,86 +394,566 @@ pub fn render_usage_kdl(doc: &CliSpecDocument) -> String {
     out
 }
 
-#[derive(serde::Serialize)]
-struct OpenCliArg<'a> {
-    name: &'a str,
-    required: bool,
-    description: &'a Option<String>,
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let esc_buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                if let Ok(esc_str) = std::str::from_utf8(&esc_buf) {
+                    out.push_str(esc_str);
+                }
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
 }
 
-#[derive(serde::Serialize)]
-struct OpenCliOption<'a> {
-    name: &'a str,
-    #[serde(rename = "type")]
-    arg_type: &'a str,
-    required: bool,
-    description: &'a Option<String>,
+fn push_i64(out: &mut String, n: i64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    let mut v = n.unsigned_abs();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
 }
 
-#[derive(serde::Serialize)]
-struct OpenCliCommand<'a> {
-    name: &'a str,
-    description: &'a str,
-    arguments: Vec<OpenCliArg<'a>>,
-    options: Vec<OpenCliOption<'a>>,
+fn push_u64(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
 }
 
-#[derive(serde::Serialize)]
-struct OpenCliInfo<'a> {
-    title: &'a str,
-    version: &'a str,
-    summary: &'a str,
+fn push_indent(out: &mut String, spaces: usize) {
+    const SPACES: &str = "                                ";
+    let mut rem = spaces;
+    while rem > SPACES.len() {
+        out.push_str(SPACES);
+        rem -= SPACES.len();
+    }
+    if rem > 0 {
+        out.push_str(&SPACES[..rem]);
+    }
 }
 
-#[derive(serde::Serialize)]
-struct OpenCliDoc<'a> {
-    opencli: &'static str,
-    info: OpenCliInfo<'a>,
-    commands: Vec<OpenCliCommand<'a>>,
+fn push_json_value_pretty(out: &mut String, val: &serde_json::Value, indent: usize) {
+    match val {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                push_i64(out, i);
+            } else if let Some(u) = n.as_u64() {
+                push_u64(out, u);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{n}");
+            }
+        }
+        serde_json::Value::String(s) => push_json_str(out, s),
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]");
+            } else {
+                out.push_str("[\n");
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    push_indent(out, indent + 2);
+                    push_json_value_pretty(out, item, indent + 2);
+                }
+                out.push('\n');
+                push_indent(out, indent);
+                out.push(']');
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+            } else {
+                out.push_str("{\n");
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(",\n");
+                    }
+                    push_indent(out, indent + 2);
+                    push_json_str(out, k);
+                    out.push_str(": ");
+                    push_json_value_pretty(out, v, indent + 2);
+                }
+                out.push('\n');
+                push_indent(out, indent);
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn field_type_str(ft: FieldType) -> &'static str {
+    match ft {
+        FieldType::String => "string",
+        FieldType::Integer => "integer",
+        FieldType::Number => "number",
+        FieldType::Boolean => "boolean",
+        FieldType::Object => "object",
+        FieldType::Array => "array",
+    }
+}
+
+fn push_output_field_pretty(out: &mut String, f: &OutputField, indent: usize) {
+    out.push_str("{\n");
+    push_indent(out, indent + 2);
+    out.push_str("\"name\": ");
+    push_json_str(out, &f.name);
+    out.push_str(",\n");
+    push_indent(out, indent + 2);
+    out.push_str("\"type\": \"");
+    out.push_str(field_type_str(f.field_type));
+    out.push('"');
+    if f.nullable {
+        out.push_str(",\n");
+        push_indent(out, indent + 2);
+        out.push_str("\"nullable\": true");
+    }
+    if !f.enum_values.is_empty() {
+        out.push_str(",\n");
+        push_indent(out, indent + 2);
+        out.push_str("\"enum\": [\n");
+        for (i, ev) in f.enum_values.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            push_indent(out, indent + 4);
+            push_json_str(out, ev);
+        }
+        out.push('\n');
+        push_indent(out, indent + 2);
+        out.push(']');
+    }
+    if let Some(items) = &f.items {
+        out.push_str(",\n");
+        push_indent(out, indent + 2);
+        out.push_str("\"items\": {\n");
+        push_indent(out, indent + 4);
+        out.push_str("\"type\": \"");
+        out.push_str(field_type_str(items.field_type));
+        out.push('"');
+        if let Some(sub_fields) = &items.fields {
+            out.push_str(",\n");
+            push_indent(out, indent + 4);
+            out.push_str("\"fields\": ");
+            push_output_fields_pretty(out, sub_fields, indent + 4);
+        }
+        out.push('\n');
+        push_indent(out, indent + 2);
+        out.push('}');
+    }
+    if let Some(sub_fields) = &f.fields {
+        out.push_str(",\n");
+        push_indent(out, indent + 2);
+        out.push_str("\"fields\": ");
+        push_output_fields_pretty(out, sub_fields, indent + 2);
+    }
+    out.push('\n');
+    push_indent(out, indent);
+    out.push('}');
+}
+
+fn push_output_fields_pretty(out: &mut String, fields: &[OutputField], indent: usize) {
+    if fields.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        push_indent(out, indent + 2);
+        push_output_field_pretty(out, f, indent + 2);
+    }
+    out.push('\n');
+    push_indent(out, indent);
+    out.push(']');
+}
+
+/// Serializes a [`CliSpecDocument`] directly to pretty-printed JSON (byte-identical to
+/// `serde_json::to_string_pretty`) without generic `serde_json` formatter overhead.
+pub fn render_clispec_json_pretty(doc: &CliSpecDocument) -> String {
+    let mut out = String::with_capacity(4096 + doc.commands.len() * 1024);
+    out.push_str("{\n  \"clispec\": ");
+    push_json_str(&mut out, &doc.clispec);
+    out.push_str(",\n  \"name\": ");
+    push_json_str(&mut out, &doc.name);
+    out.push_str(",\n  \"version\": ");
+    push_json_str(&mut out, &doc.version);
+    if let Some(desc) = &doc.description {
+        out.push_str(",\n  \"description\": ");
+        push_json_str(&mut out, desc);
+    }
+    out.push_str(",\n  \"output\": {\n    \"tty\": ");
+    push_json_str(&mut out, &doc.output.tty);
+    out.push_str(",\n    \"piped\": ");
+    push_json_str(&mut out, &doc.output.piped);
+    out.push_str("\n  },\n  \"global_args\": ");
+    if doc.global_args.is_empty() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (i, g) in doc.global_args.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("    {\n      \"name\": ");
+            push_json_str(&mut out, &g.name);
+            if let Some(short) = &g.short {
+                out.push_str(",\n      \"short\": ");
+                push_json_str(&mut out, short);
+            }
+            out.push_str(",\n      \"type\": ");
+            push_json_str(&mut out, &g.arg_type);
+            if !g.enum_values.is_empty() {
+                out.push_str(",\n      \"enum\": [\n");
+                for (j, ev) in g.enum_values.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str("        ");
+                    push_json_str(&mut out, ev);
+                }
+                out.push_str("\n      ]");
+            }
+            if let Some(def) = &g.default {
+                out.push_str(",\n      \"default\": ");
+                push_json_value_pretty(&mut out, def, 6);
+            }
+            out.push_str(",\n      \"description\": ");
+            push_json_str(&mut out, &g.description);
+            out.push_str("\n    }");
+        }
+        out.push_str("\n  ]");
+    }
+
+    out.push_str(",\n  \"commands\": ");
+    if doc.commands.is_empty() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (i, c) in doc.commands.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("    {\n      \"name\": ");
+            push_json_str(&mut out, &c.name);
+            out.push_str(",\n      \"description\": ");
+            push_json_str(&mut out, &c.description);
+            out.push_str(",\n      \"effects\": \"");
+            out.push_str(match c.effects {
+                Effects::ReadOnly => "read_only",
+                Effects::Idempotent => "idempotent",
+                Effects::NonIdempotent => "non_idempotent",
+            });
+            out.push_str("\",\n      \"output_kind\": \"");
+            out.push_str(match c.output_kind {
+                OutputKind::Data => "data",
+                OutputKind::Stream => "stream",
+                OutputKind::Opaque => "opaque",
+            });
+            out.push('"');
+            if let Some(card) = c.cardinality {
+                out.push_str(",\n      \"cardinality\": \"");
+                out.push_str(match card {
+                    Cardinality::Single => "single",
+                    Cardinality::Bounded => "bounded",
+                    Cardinality::Unbounded => "unbounded",
+                });
+                out.push('"');
+            }
+            if let Some(pag) = &c.pagination {
+                out.push_str(",\n      \"pagination\": {\n        \"style\": \"");
+                out.push_str(match pag.style {
+                    PaginationStyle::Cursor => "cursor",
+                    PaginationStyle::Offset => "offset",
+                    PaginationStyle::None => "none",
+                });
+                out.push('"');
+                if let Some(cf) = &pag.cursor_field {
+                    out.push_str(",\n        \"cursor_field\": ");
+                    push_json_str(&mut out, cf);
+                }
+                if let Some(ca) = &pag.cursor_arg {
+                    out.push_str(",\n        \"cursor_arg\": ");
+                    push_json_str(&mut out, ca);
+                }
+                if let Some(oa) = &pag.offset_arg {
+                    out.push_str(",\n        \"offset_arg\": ");
+                    push_json_str(&mut out, oa);
+                }
+                if let Some(la) = &pag.limit_arg {
+                    out.push_str(",\n        \"limit_arg\": ");
+                    push_json_str(&mut out, la);
+                }
+                out.push_str("\n      }");
+            }
+            if let Some(fa) = &c.fields_arg {
+                out.push_str(",\n      \"fields_arg\": ");
+                push_json_str(&mut out, fa);
+            }
+            if let Some(sf) = &c.stream_format {
+                out.push_str(",\n      \"stream_format\": ");
+                push_json_str(&mut out, sf);
+            }
+            if let Some(mt) = &c.media_type {
+                out.push_str(",\n      \"media_type\": ");
+                push_json_str(&mut out, mt);
+            }
+            if let Some(cb) = &c.confirmation_bypass_arg {
+                out.push_str(",\n      \"confirmation_bypass_arg\": ");
+                push_json_str(&mut out, cb);
+            }
+            if let Some(ik) = &c.idempotency_key_arg {
+                out.push_str(",\n      \"idempotency_key_arg\": ");
+                push_json_str(&mut out, ik);
+            }
+            if c.requires_tty {
+                out.push_str(",\n      \"requires_tty\": true");
+            }
+            if !c.args.is_empty() {
+                out.push_str(",\n      \"args\": [\n");
+                for (j, a) in c.args.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str("        {\n          \"name\": ");
+                    push_json_str(&mut out, &a.name);
+                    if let Some(short) = &a.short {
+                        out.push_str(",\n          \"short\": ");
+                        push_json_str(&mut out, short);
+                    }
+                    out.push_str(",\n          \"type\": ");
+                    push_json_str(&mut out, &a.arg_type);
+                    out.push_str(",\n          \"required\": ");
+                    out.push_str(if a.required { "true" } else { "false" });
+                    if let Some(def) = &a.default {
+                        out.push_str(",\n          \"default\": ");
+                        push_json_value_pretty(&mut out, def, 10);
+                    }
+                    if let Some(desc) = &a.description {
+                        out.push_str(",\n          \"description\": ");
+                        push_json_str(&mut out, desc);
+                    }
+                    out.push_str("\n        }");
+                }
+                out.push_str("\n      ]");
+            }
+            if !c.output_fields.is_empty() {
+                out.push_str(",\n      \"output_fields\": ");
+                push_output_fields_pretty(&mut out, &c.output_fields, 6);
+            }
+            if let Some(schema) = &c.stdout_schema {
+                out.push_str(",\n      \"stdout_schema\": ");
+                push_json_value_pretty(&mut out, schema, 6);
+            }
+            if !c.errors.is_empty() {
+                out.push_str(",\n      \"errors\": [\n");
+                for (j, err) in c.errors.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str("        ");
+                    push_json_str(&mut out, err);
+                }
+                out.push_str("\n      ]");
+            }
+            out.push_str("\n    }");
+        }
+        out.push_str("\n  ]");
+    }
+
+    out.push_str(",\n  \"errors\": ");
+    if doc.errors.is_empty() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (i, e) in doc.errors.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("    {\n      \"kind\": ");
+            push_json_str(&mut out, &e.kind);
+            out.push_str(",\n      \"exit_code\": ");
+            push_i64(&mut out, i64::from(e.exit_code));
+            out.push_str(",\n      \"retryable\": ");
+            out.push_str(if e.retryable { "true" } else { "false" });
+            out.push_str(",\n      \"description\": ");
+            push_json_str(&mut out, &e.description);
+            out.push_str("\n    }");
+        }
+        out.push_str("\n  ]");
+    }
+
+    if !doc.outcomes.is_empty() {
+        out.push_str(",\n  \"outcomes\": [\n");
+        for (i, o) in doc.outcomes.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("    {\n      \"code\": ");
+            push_i64(&mut out, i64::from(o.code));
+            out.push_str(",\n      \"name\": ");
+            push_json_str(&mut out, &o.name);
+            out.push_str(",\n      \"description\": ");
+            push_json_str(&mut out, &o.description);
+            out.push_str("\n    }");
+        }
+        out.push_str("\n  ]");
+    }
+
+    out.push_str("\n}");
+    out
 }
 
 /// Renders a companion OpenCLI JSON specification directly to pretty-printed JSON
-/// without building an intermediate `serde_json::Value` tree.
+/// without building an intermediate `serde_json::Value` tree or `Vec` of wrappers.
 pub fn render_opencli_json_pretty(doc: &CliSpecDocument) -> Result<String, serde_json::Error> {
-    let mut commands = Vec::with_capacity(doc.commands.len());
-    for c in &doc.commands {
-        let mut arguments = Vec::new();
-        let mut options = Vec::with_capacity(c.args.len());
-        for a in &c.args {
-            if a.name.starts_with('-') {
-                options.push(OpenCliOption {
-                    name: a.name.as_str(),
-                    arg_type: a.arg_type.as_str(),
-                    required: a.required,
-                    description: &a.description,
-                });
-            } else {
-                arguments.push(OpenCliArg {
-                    name: a.name.as_str(),
-                    required: a.required,
-                    description: &a.description,
-                });
+    let mut out = String::with_capacity(256 + doc.commands.len() * 384);
+    out.push_str("{\n  \"opencli\": \"0.1\",\n  \"info\": {\n    \"title\": ");
+    push_json_str(&mut out, &doc.name);
+    out.push_str(",\n    \"version\": ");
+    push_json_str(&mut out, &doc.version);
+    out.push_str(",\n    \"summary\": ");
+    push_json_str(&mut out, doc.description.as_deref().unwrap_or(""));
+    out.push_str("\n  },\n  \"commands\": ");
+    if doc.commands.is_empty() {
+        out.push_str("[]");
+    } else {
+        out.push_str("[\n");
+        for (i, c) in doc.commands.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
             }
+            out.push_str("    {\n      \"name\": ");
+            push_json_str(&mut out, &c.name);
+            out.push_str(",\n      \"description\": ");
+            push_json_str(&mut out, &c.description);
+            out.push_str(",\n      \"arguments\": ");
+            let mut arg_count = 0usize;
+            for a in &c.args {
+                if !a.name.starts_with('-') {
+                    if arg_count == 0 {
+                        out.push_str("[\n");
+                    } else {
+                        out.push_str(",\n");
+                    }
+                    arg_count += 1;
+                    out.push_str("        {\n          \"name\": ");
+                    push_json_str(&mut out, &a.name);
+                    out.push_str(",\n          \"required\": ");
+                    out.push_str(if a.required { "true" } else { "false" });
+                    out.push_str(",\n          \"description\": ");
+                    match &a.description {
+                        Some(d) => push_json_str(&mut out, d),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str("\n        }");
+                }
+            }
+            if arg_count == 0 {
+                out.push_str("[]");
+            } else {
+                out.push_str("\n      ]");
+            }
+            out.push_str(",\n      \"options\": ");
+            let mut opt_count = 0usize;
+            for a in &c.args {
+                if a.name.starts_with('-') {
+                    if opt_count == 0 {
+                        out.push_str("[\n");
+                    } else {
+                        out.push_str(",\n");
+                    }
+                    opt_count += 1;
+                    out.push_str("        {\n          \"name\": ");
+                    push_json_str(&mut out, &a.name);
+                    out.push_str(",\n          \"type\": ");
+                    push_json_str(&mut out, &a.arg_type);
+                    out.push_str(",\n          \"required\": ");
+                    out.push_str(if a.required { "true" } else { "false" });
+                    out.push_str(",\n          \"description\": ");
+                    match &a.description {
+                        Some(d) => push_json_str(&mut out, d),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str("\n        }");
+                }
+            }
+            if opt_count == 0 {
+                out.push_str("[]");
+            } else {
+                out.push_str("\n      ]");
+            }
+            out.push_str("\n    }");
         }
-        commands.push(OpenCliCommand {
-            name: c.name.as_str(),
-            description: c.description.as_str(),
-            arguments,
-            options,
-        });
+        out.push_str("\n  ]");
     }
-    let payload = OpenCliDoc {
-        opencli: "0.1",
-        info: OpenCliInfo {
-            title: doc.name.as_str(),
-            version: doc.version.as_str(),
-            summary: doc.description.as_deref().unwrap_or(""),
-        },
-        commands,
-    };
-    let mut buf = Vec::with_capacity(256 + doc.commands.len() * 384);
-    serde_json::to_writer_pretty(&mut buf, &payload)?;
-    Ok(String::from_utf8(buf).unwrap_or_default())
+    out.push_str("\n}");
+    Ok(out)
 }
 
 /// Renders a companion OpenCLI JSON specification from a [`CliSpecDocument`].
@@ -585,5 +1065,9 @@ mod tests {
         let expected = serde_json::to_string_pretty(&render_opencli_json(&doc)).unwrap();
         let actual = render_opencli_json_pretty(&doc).unwrap();
         assert_eq!(actual, expected);
+
+        let expected_clispec = serde_json::to_string_pretty(&doc).unwrap();
+        let actual_clispec = render_clispec_json_pretty(&doc);
+        assert_eq!(actual_clispec, expected_clispec);
     }
 }

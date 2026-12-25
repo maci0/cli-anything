@@ -2420,6 +2420,68 @@ fn scan_utf16le_ascii_endpoints(
     }
 }
 
+#[inline(always)]
+fn non_printable_mask_u64_mobile(w: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO: u64 = 0x2020_2020_2020_2020;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    let low7 = w & !HI;
+    (w & HI) | (low7.wrapping_sub(LO) & HI) | (low7.wrapping_add(ONE) & HI)
+}
+
+#[inline(always)]
+fn expand_printable_ascii_bounds_mobile(
+    bytes: &[u8],
+    match_start: usize,
+    match_end: usize,
+) -> (usize, usize) {
+    let mut start = match_start;
+    while start >= 8 {
+        let s = start - 8;
+        let w = u64::from_le_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+            bytes[s + 4],
+            bytes[s + 5],
+            bytes[s + 6],
+            bytes[s + 7],
+        ]);
+        if non_printable_mask_u64_mobile(w) == 0 {
+            start = s;
+        } else {
+            break;
+        }
+    }
+    while start > 0 && is_printable_ascii_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+
+    let mut end = match_end;
+    let (chunks, rem) = bytes[end..].as_chunks::<8>();
+    let mut hit_terminator = false;
+    for chunk in chunks {
+        let mask = non_printable_mask_u64_mobile(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            end += (mask.trailing_zeros() >> 3) as usize;
+            hit_terminator = true;
+            break;
+        }
+        end += 8;
+    }
+    if !hit_terminator {
+        for &b in rem {
+            if is_printable_ascii_byte(b) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    (start, end)
+}
+
 fn scan_printable_ascii_endpoints(
     bounded: &[u8],
     filter_dart_noise: bool,
@@ -2432,26 +2494,32 @@ fn scan_printable_ascii_endpoints(
     if let Some(ac) = MOBILE_PRINTABLE_ENDPOINT_AC.as_ref() {
         let mut seen: std::collections::HashSet<&[u8], MobileFxBuildHasher> =
             std::collections::HashSet::with_hasher(MobileFxBuildHasher::default());
+        let mut recent: [&[u8]; 16] = [&[]; 16];
         let mut pos = 0usize;
         while pos < len {
             let Some(m) = ac.find(&bounded[pos..]) else {
                 break;
             };
-            let mut start = pos + m.start();
-            while start > 0 && is_printable_ascii_byte(bounded[start - 1]) {
-                start -= 1;
-            }
-            let mut end = pos + m.end();
-            while end < len && is_printable_ascii_byte(bounded[end]) {
-                end += 1;
-            }
+            let (start, end) =
+                expand_printable_ascii_bounds_mobile(bounded, pos + m.start(), pos + m.end());
             pos = end;
 
-            if end - start >= 4 {
+            let run_len = end - start;
+            if run_len >= 4 {
                 let slice = &bounded[start..end];
-                if seen.contains(slice) {
+                let slot = (run_len
+                    .wrapping_mul(31)
+                    ^ usize::from(slice[0])
+                    ^ (usize::from(slice[run_len - 1]) << 2))
+                    & 15;
+                if recent[slot] == slice {
                     continue;
                 }
+                if seen.contains(slice) {
+                    recent[slot] = slice;
+                    continue;
+                }
+                recent[slot] = slice;
                 if seen.len() < MAX_SEEN_RUNS {
                     seen.insert(slice);
                 }
@@ -2483,26 +2551,32 @@ fn scan_native_binary_ascii_endpoints(
     if let Some(ac) = MOBILE_NATIVE_ENDPOINT_AC.as_ref() {
         let mut seen: std::collections::HashSet<&[u8], MobileFxBuildHasher> =
             std::collections::HashSet::with_hasher(MobileFxBuildHasher::default());
+        let mut recent: [&[u8]; 16] = [&[]; 16];
         let mut pos = 0usize;
         while pos < len {
             let Some(m) = ac.find(&bounded[pos..]) else {
                 break;
             };
-            let mut start = pos + m.start();
-            while start > 0 && is_printable_ascii_byte(bounded[start - 1]) {
-                start -= 1;
-            }
-            let mut end = pos + m.end();
-            while end < len && is_printable_ascii_byte(bounded[end]) {
-                end += 1;
-            }
+            let (start, end) =
+                expand_printable_ascii_bounds_mobile(bounded, pos + m.start(), pos + m.end());
             pos = end;
 
-            if end - start >= 4 {
+            let run_len = end - start;
+            if run_len >= 4 {
                 let slice = &bounded[start..end];
-                if seen.contains(slice) {
+                let slot = (run_len
+                    .wrapping_mul(31)
+                    ^ usize::from(slice[0])
+                    ^ (usize::from(slice[run_len - 1]) << 2))
+                    & 15;
+                if recent[slot] == slice {
                     continue;
                 }
+                if seen.contains(slice) {
+                    recent[slot] = slice;
+                    continue;
+                }
+                recent[slot] = slice;
                 if seen.len() < MAX_SEEN_RUNS {
                     seen.insert(slice);
                 }

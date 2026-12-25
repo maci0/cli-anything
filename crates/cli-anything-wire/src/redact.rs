@@ -541,15 +541,29 @@ const SCAN_SECRET_LABELS: &[&str] = &[
     "private_key_pem",
 ];
 
-fn scan_bytes_for_secrets(bytes: &[u8], matched: &mut [bool; 5]) {
+/// Scans `bytes` for unredacted secrets in a single AVX2 `memchr3(J, _, K)` pass.
+/// Returns `(saw_anchor, maybe_split)`: if `saw_anchor` is false, no secret can exist
+/// even after stripping; if `maybe_split` is false and `bytes` contains no `0x1b` (ESC),
+/// no anchor's printable ASCII neighbors can form a secret after control-char stripping.
+fn scan_bytes_for_secrets(bytes: &[u8], matched: &mut [bool; 5]) -> (bool, bool) {
     // Every pattern contains one of {b'J', b'_', b'K'}:
     // - JWT (`eyJ`) -> b'J'
     // - GitHub (`gh[pousr]_`) & Stripe (`sk_live_`) -> b'_'
     // - AWS (`AKIA`) & PEM (`-----BEGIN ...PRIVATE KEY-----`) -> b'K'
+    let mut saw_anchor = false;
+    let mut maybe_split = false;
     for pos in memchr::memchr3_iter(b'J', b'_', b'K', bytes) {
+        saw_anchor = true;
         match bytes[pos] {
-            b'J' if !matched[0] && pos >= 2 && match_jwt_at(bytes, pos - 2).is_some() => {
-                matched[0] = true;
+            b'J' if !matched[0] => {
+                if pos >= 2 && match_jwt_at(bytes, pos - 2).is_some() {
+                    matched[0] = true;
+                } else if !maybe_split && pos > 0 {
+                    let prev = bytes[pos - 1];
+                    if prev == b'y' || !is_clean_ascii_byte(prev, true) {
+                        maybe_split = true;
+                    }
+                }
             }
             b'_' => {
                 if !matched[1] && pos >= 3 && match_gh_token_at(bytes, pos - 3).is_some() {
@@ -557,6 +571,15 @@ fn scan_bytes_for_secrets(bytes: &[u8], matched: &mut [bool; 5]) {
                 }
                 if !matched[3] && pos >= 7 && match_stripe_key_at(bytes, pos - 7, true).is_some() {
                     matched[3] = true;
+                }
+                if !maybe_split && (!matched[1] || !matched[3]) && pos > 0 {
+                    let prev = bytes[pos - 1];
+                    if !is_clean_ascii_byte(prev, true)
+                        || (!matched[1] && matches!(prev, b'p' | b'o' | b'u' | b's' | b'r'))
+                        || (!matched[3] && (prev == b'e' || prev == b'k'))
+                    {
+                        maybe_split = true;
+                    }
                 }
             }
             b'K' => {
@@ -566,6 +589,20 @@ fn scan_bytes_for_secrets(bytes: &[u8], matched: &mut [bool; 5]) {
                 if !matched[4] && match_pem_header_from_k(bytes, pos).is_some() {
                     matched[4] = true;
                 }
+                if !maybe_split && (!matched[2] || !matched[4]) && pos > 0 && pos + 1 < bytes.len()
+                {
+                    let prev = bytes[pos - 1];
+                    let next = bytes[pos + 1];
+                    let prev_dirty = !is_clean_ascii_byte(prev, true);
+                    let next_dirty = !is_clean_ascii_byte(next, true);
+                    if (!matched[2] && (prev == b'A' || prev_dirty) && (next == b'I' || next_dirty))
+                        || (!matched[4]
+                            && (prev == b' ' || prev_dirty)
+                            && (next == b'E' || next_dirty))
+                    {
+                        maybe_split = true;
+                    }
+                }
             }
             _ => {}
         }
@@ -573,6 +610,7 @@ fn scan_bytes_for_secrets(bytes: &[u8], matched: &mut [bool; 5]) {
             break;
         }
     }
+    (saw_anchor, maybe_split)
 }
 
 /// Scans arbitrary text (cassette, source, or diff) for unredacted secret patterns.
@@ -580,14 +618,17 @@ fn scan_bytes_for_secrets(bytes: &[u8], matched: &mut [bool; 5]) {
 /// Uses a single-pass AVX2 `memchr3` prefilter + hand-written byte validators instead of
 /// regexes. Hardened against G-04 control-character / ANSI escape token-join evasion by
 /// scanning both the raw content and a sanitized copy with ANSI CSI/OSC sequences and
-/// control characters stripped.
+/// control characters stripped whenever any anchor could be split across control bytes.
 pub fn scan_for_unredacted_secrets(content: &str) -> Vec<String> {
+    let bytes = content.as_bytes();
     let mut matched = [false; 5];
-    scan_bytes_for_secrets(content.as_bytes(), &mut matched);
-    if !(matched[0] && matched[1] && matched[2] && matched[3] && matched[4])
+    let (saw_anchor, maybe_split) = scan_bytes_for_secrets(bytes, &mut matched);
+    if saw_anchor
+        && !(matched[0] && matched[1] && matched[2] && matched[3] && matched[4])
+        && (maybe_split || memchr::memchr(0x1b, bytes).is_some())
         && let Cow::Owned(stripped) = strip_control_chars_cow(content, true)
     {
-        scan_bytes_for_secrets(stripped.as_bytes(), &mut matched);
+        let _ = scan_bytes_for_secrets(stripped.as_bytes(), &mut matched);
     }
     let mut hits = Vec::new();
     for (idx, is_hit) in matched.iter().enumerate() {
@@ -611,15 +652,15 @@ fn is_unicode_stripped_char(c: char) -> bool {
 
 fn needs_control_strip(input: &str, strip_newlines_tabs: bool) -> bool {
     let bytes = input.as_bytes();
-    let (chunks, remainder) = bytes.as_chunks::<16>();
+    let (chunks, remainder) = bytes.as_chunks::<32>();
     let mut i = 0usize;
     if strip_newlines_tabs {
         for chunk in chunks {
-            let mut ok = true;
+            let mut bad = 0u8;
             for &b in chunk {
-                ok &= b.wrapping_sub(0x20) < 0x5f;
+                bad |= u8::from(b.wrapping_sub(0x20) >= 0x5f);
             }
-            if !ok {
+            if bad != 0 {
                 for (off, &b) in chunk.iter().enumerate() {
                     if b.wrapping_sub(0x20) >= 0x5f {
                         if b < 0x80 {
@@ -631,15 +672,19 @@ fn needs_control_strip(input: &str, strip_newlines_tabs: bool) -> bool {
                     }
                 }
             }
-            i += 16;
+            i += 32;
         }
     } else {
         for chunk in chunks {
-            let mut ok = true;
+            let mut bad = 0u8;
             for &b in chunk {
-                ok &= (b.wrapping_sub(0x20) < 0x5f) | (b == b'\n') | (b == b'\r') | (b == b'\t');
+                let is_bad = (b.wrapping_sub(0x20) >= 0x5f)
+                    & (b != b'\n')
+                    & (b != b'\r')
+                    & (b != b'\t');
+                bad |= u8::from(is_bad);
             }
-            if !ok {
+            if bad != 0 {
                 for (off, &b) in chunk.iter().enumerate() {
                     if !is_clean_ascii_byte(b, false) {
                         if b < 0x80 {
@@ -651,7 +696,7 @@ fn needs_control_strip(input: &str, strip_newlines_tabs: bool) -> bool {
                     }
                 }
             }
-            i += 16;
+            i += 32;
         }
     }
 
@@ -941,83 +986,18 @@ fn is_kv_prefix_boundary(bytes: &[u8], key_start: usize) -> bool {
 }
 
 #[inline]
-fn match_kv_secret_at_sep(bytes: &[u8], sep_pos: usize) -> Option<(usize, usize)> {
-    // Pattern: (?i)(^|[^A-Za-z0-9_-]|--)(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|authorization|password|passwd|secret|token)(\s*[=:]\s*)([^\s"'&,;]+)
-    // Triggered at `=` or `:` (`sep_pos`); rejects non-matching keys in 1 byte check.
-    let mut key_end = sep_pos;
-    if key_end < 5 {
-        return None;
-    }
-    // Fast-path: check immediate preceding byte before whitespace loop.
-    let mut last = bytes[key_end - 1];
-    if is_ascii_ws(last) {
-        key_end -= 1;
-        while key_end > 0 && is_ascii_ws(bytes[key_end - 1]) {
-            key_end -= 1;
-        }
-        if key_end < 5 {
-            return None;
-        }
-        last = bytes[key_end - 1];
-    }
-    let key_start = match last | 0x20 {
-        b'y' => {
-            // `api[_-]?key` or `private[_-]?key`
-            if !bytes[key_end - 3..key_end].eq_ignore_ascii_case(b"key") {
-                return None;
-            }
-            let base = key_end - 3;
-            match_prefix_before_opt_sep(bytes, base, b"api")
-                .or_else(|| match_prefix_before_opt_sep(bytes, base, b"private"))?
-        }
-        b'n' => {
-            // `(access|refresh|id)?[_-]?token` or `authorization`
-            if bytes[key_end - 5..key_end].eq_ignore_ascii_case(b"token") {
-                let base = key_end - 5;
-                let candidate = match_prefix_before_opt_sep(bytes, base, b"access")
-                    .or_else(|| match_prefix_before_opt_sep(bytes, base, b"refresh"))
-                    .or_else(|| match_prefix_before_opt_sep(bytes, base, b"id"));
-                match candidate {
-                    Some(ks) if is_kv_prefix_boundary(bytes, ks) => ks,
-                    _ => base,
-                }
-            } else if key_end >= 13
-                && bytes[key_end - 13..key_end].eq_ignore_ascii_case(b"authorization")
-            {
-                key_end - 13
-            } else {
-                return None;
-            }
-        }
-        b't' => {
-            // `(client[_-]?)?secret`
-            if key_end < 6 || !bytes[key_end - 6..key_end].eq_ignore_ascii_case(b"secret") {
-                return None;
-            }
-            let base = key_end - 6;
-            match match_prefix_before_opt_sep(bytes, base, b"client") {
-                Some(ks) if is_kv_prefix_boundary(bytes, ks) => ks,
-                _ => base,
-            }
-        }
-        b'd' => {
-            // `password` or `passwd`
-            if key_end >= 8 && bytes[key_end - 8..key_end].eq_ignore_ascii_case(b"password") {
-                key_end - 8
-            } else if key_end >= 6 && bytes[key_end - 6..key_end].eq_ignore_ascii_case(b"passwd") {
-                key_end - 6
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-
+fn match_kv_value_after_key(bytes: &[u8], key_start: usize, key_end: usize) -> Option<(usize, usize)> {
     if !is_kv_prefix_boundary(bytes, key_start) {
         return None;
     }
-
-    let mut p = sep_pos + 1;
+    let mut p = key_end;
+    while p < bytes.len() && is_ascii_ws(bytes[p]) {
+        p += 1;
+    }
+    if p >= bytes.len() || (bytes[p] != b'=' && bytes[p] != b':') {
+        return None;
+    }
+    p += 1;
     while p < bytes.len() && is_ascii_ws(bytes[p]) {
         p += 1;
     }
@@ -1028,19 +1008,92 @@ fn match_kv_secret_at_sep(bytes: &[u8], sep_pos: usize) -> Option<(usize, usize)
     {
         p += 1;
     }
-    if p == val_start {
-        return None;
-    }
-    if bytes[val_start..p].starts_with(b"<REDACTED") {
+    if p == val_start || bytes[val_start..p].starts_with(b"<REDACTED") {
         return None;
     }
     Some((val_start, p))
 }
 
+#[inline]
+fn try_push_kv_at_k(bytes: &[u8], pos: usize, edits: &mut Vec<RedactEdit>) {
+    if pos + 2 >= bytes.len() || (bytes[pos + 1] | 0x20) != b'e' {
+        return;
+    }
+    match bytes[pos + 2] | 0x20 {
+        b'y' => {
+            // `api[_-]?key` or `private[_-]?key`
+            if let Some(ks) = match_prefix_before_opt_sep(bytes, pos, b"api")
+                .or_else(|| match_prefix_before_opt_sep(bytes, pos, b"private"))
+                && let Some((vs, ve)) = match_kv_value_after_key(bytes, ks, pos + 3)
+            {
+                edits.push(RedactEdit {
+                    start: vs,
+                    end: ve,
+                    priority: 6,
+                    replacement: "<REDACTED:SECRET>",
+                });
+            }
+        }
+        b'n' => {
+            // `(access|refresh|id)?[_-]?token`
+            if pos >= 2
+                && (bytes[pos - 2] | 0x20) == b't'
+                && (bytes[pos - 1] | 0x20) == b'o'
+            {
+                let base = pos - 2;
+                let candidate = match_prefix_before_opt_sep(bytes, base, b"access")
+                    .or_else(|| match_prefix_before_opt_sep(bytes, base, b"refresh"))
+                    .or_else(|| match_prefix_before_opt_sep(bytes, base, b"id"));
+                let ks = match candidate {
+                    Some(k) if is_kv_prefix_boundary(bytes, k) => k,
+                    _ => base,
+                };
+                if let Some((vs, ve)) = match_kv_value_after_key(bytes, ks, pos + 3) {
+                    edits.push(RedactEdit {
+                        start: vs,
+                        end: ve,
+                        priority: 6,
+                        replacement: "<REDACTED:SECRET>",
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn try_push_auth_at_b(bytes: &[u8], pos: usize, edits: &mut Vec<RedactEdit>) {
+    let Some(&second) = bytes.get(pos + 1) else {
+        return;
+    };
+    let end = match second | 0x20 {
+        b'e' if pos + 6 < bytes.len()
+            && bytes[pos + 2..pos + 6].eq_ignore_ascii_case(b"arer") =>
+        {
+            pos + 6
+        }
+        b'a' if pos + 5 < bytes.len()
+            && bytes[pos + 2..pos + 5].eq_ignore_ascii_case(b"sic") =>
+        {
+            pos + 5
+        }
+        _ => return,
+    };
+    if let Some((ws_start, val_end)) = match_auth_scheme_at(bytes, pos, end) {
+        edits.push(RedactEdit {
+            start: ws_start,
+            end: val_end,
+            priority: 5,
+            replacement: " <REDACTED:AUTH>",
+        });
+    }
+}
+
 fn collect_redact_edits(bytes: &[u8], include_emails: bool) -> Vec<RedactEdit> {
     let mut edits = Vec::new();
 
-    // 1. AVX2 memchr3 scan for J (JWT), _ (GitHub/Stripe tokens), K (AWS AKIA / PEM).
+    // 1. AVX2 memchr3 scan for J (JWT), _ (GitHub/Stripe tokens), K (AWS AKIA / PEM / uppercase KEY/TOKEN).
     for pos in memchr::memchr3_iter(b'J', b'_', b'K', bytes) {
         match bytes[pos] {
             b'J' if pos >= 2 => {
@@ -1109,100 +1162,145 @@ fn collect_redact_edits(bytes: &[u8], include_emails: bool) -> Vec<RedactEdit> {
                             replacement: "<REDACTED:PRIVATE_KEY>",
                         });
                     }
+                } else {
+                    try_push_kv_at_k(bytes, pos, &mut edits);
                 }
             }
             _ => {}
         }
     }
 
-    // 2. AVX2 memmem scans for `sk-` and `xox` issued tokens.
-    for pos in memchr::memmem::find_iter(bytes, b"sk-") {
-        if let Some(tok_end) = match_sk_dash_at(bytes, pos) {
-            edits.push(RedactEdit {
-                start: pos,
-                end: tok_end,
-                priority: 4,
-                replacement: "<REDACTED:TOKEN>",
-            });
-        }
-    }
-    for pos in memchr::memmem::find_iter(bytes, b"xox") {
-        if let Some(tok_end) = match_slack_token_at(bytes, pos) {
-            edits.push(RedactEdit {
-                start: pos,
-                end: tok_end,
-                priority: 4,
-                replacement: "<REDACTED:TOKEN>",
-            });
+    // 2. AVX2 memchr3 scan for `k` (`sk-`, lowercase `key`/`token`), `x` (`xox`), and `@` (URL userinfo + email).
+    for pos in memchr::memchr3_iter(b'k', b'x', b'@', bytes) {
+        match bytes[pos] {
+            b'k' => {
+                if pos >= 1
+                    && bytes[pos - 1] == b's'
+                    && bytes.get(pos + 1) == Some(&b'-')
+                    && let Some(tok_end) = match_sk_dash_at(bytes, pos - 1)
+                {
+                    edits.push(RedactEdit {
+                        start: pos - 1,
+                        end: tok_end,
+                        priority: 4,
+                        replacement: "<REDACTED:TOKEN>",
+                    });
+                } else {
+                    try_push_kv_at_k(bytes, pos, &mut edits);
+                }
+            }
+            b'x' => {
+                if pos + 4 < bytes.len()
+                    && bytes[pos + 1] == b'o'
+                    && bytes[pos + 2] == b'x'
+                    && let Some(tok_end) = match_slack_token_at(bytes, pos)
+                {
+                    edits.push(RedactEdit {
+                        start: pos,
+                        end: tok_end,
+                        priority: 4,
+                        replacement: "<REDACTED:TOKEN>",
+                    });
+                }
+            }
+            b'@' => {
+                if let Some(userinfo_start) = match_url_userinfo_at_at(bytes, pos) {
+                    edits.push(RedactEdit {
+                        start: userinfo_start,
+                        end: pos + 1,
+                        priority: 0,
+                        replacement: "",
+                    });
+                }
+                if include_emails
+                    && let Some((es, ee)) = match_email_at_at(bytes, pos)
+                {
+                    edits.push(RedactEdit {
+                        start: es,
+                        end: ee,
+                        priority: 7,
+                        replacement: "<REDACTED:EMAIL>",
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
-    // 3. AVX2 memchr scan for `@` (URL userinfo + email).
-    for at_pos in memchr::memchr_iter(b'@', bytes) {
-        if let Some(userinfo_start) = match_url_userinfo_at_at(bytes, at_pos) {
-            edits.push(RedactEdit {
-                start: userinfo_start,
-                end: at_pos + 1,
-                priority: 0,
-                replacement: "",
-            });
-        }
-        if include_emails
-            && let Some((es, ee)) = match_email_at_at(bytes, at_pos)
-        {
-            edits.push(RedactEdit {
-                start: es,
-                end: ee,
-                priority: 7,
-                replacement: "<REDACTED:EMAIL>",
-            });
-        }
-    }
-
-    // 4. AVX2 memchr2 scan for `Bearer`/`Basic` auth schemes.
-    for pos in memchr::memchr2_iter(b'b', b'B', bytes) {
-        let Some(&second) = bytes.get(pos + 1) else {
-            break;
-        };
-        let end = match second {
-            b'e' | b'E'
-                if pos + 6 < bytes.len()
-                    && bytes[pos + 2..pos + 6].eq_ignore_ascii_case(b"arer") =>
-            {
-                pos + 6
+    // 3. AVX2 memchr3 scan for `w`/`W` (`password`, `passwd`) and `b` (lowercase `bearer`/`basic`).
+    for pos in memchr::memchr3_iter(b'w', b'W', b'b', bytes) {
+        if bytes[pos] == b'b' {
+            try_push_auth_at_b(bytes, pos, &mut edits);
+        } else if pos >= 4 && pos + 1 < bytes.len() {
+            match bytes[pos + 1] | 0x20 {
+                b'o' if pos + 3 < bytes.len()
+                    && bytes[pos - 4..pos].eq_ignore_ascii_case(b"pass")
+                    && bytes[pos + 1..pos + 4].eq_ignore_ascii_case(b"ord") =>
+                {
+                    if let Some((vs, ve)) = match_kv_value_after_key(bytes, pos - 4, pos + 4) {
+                        edits.push(RedactEdit {
+                            start: vs,
+                            end: ve,
+                            priority: 6,
+                            replacement: "<REDACTED:SECRET>",
+                        });
+                    }
+                }
+                b'd' if bytes[pos - 4..pos].eq_ignore_ascii_case(b"pass") => {
+                    if let Some((vs, ve)) = match_kv_value_after_key(bytes, pos - 4, pos + 2) {
+                        edits.push(RedactEdit {
+                            start: vs,
+                            end: ve,
+                            priority: 6,
+                            replacement: "<REDACTED:SECRET>",
+                        });
+                    }
+                }
+                _ => {}
             }
-            b'a' | b'A'
-                if pos + 5 < bytes.len()
-                    && bytes[pos + 2..pos + 5].eq_ignore_ascii_case(b"sic") =>
-            {
-                pos + 5
-            }
-            _ => continue,
-        };
-        if let Some((ws_start, val_end)) = match_auth_scheme_at(bytes, pos, end) {
-            edits.push(RedactEdit {
-                start: ws_start,
-                end: val_end,
-                priority: 5,
-                replacement: " <REDACTED:AUTH>",
-            });
         }
     }
 
-    // 5. AVX2 memchr2 scan for `=` / `:` KV secrets.
-    for sep_pos in memchr::memchr2_iter(b'=', b':', bytes) {
-        if sep_pos >= 5 {
-            let prev = bytes[sep_pos - 1];
-            if !matches!(prev | 0x20, b'y' | b'n' | b't' | b'd') && !is_ascii_ws(prev) {
-                continue;
-            }
-            if let Some((vs, ve)) = match_kv_secret_at_sep(bytes, sep_pos) {
-                edits.push(RedactEdit {
-                    start: vs,
-                    end: ve,
-                    priority: 6,
-                    replacement: "<REDACTED:SECRET>",
-                });
+    // 4. AVX2 memchr3 scan for `r`/`R` (`secret`, `client_secret`, `authorization`) and `B` (`Bearer`/`Basic`).
+    for pos in memchr::memchr3_iter(b'r', b'R', b'B', bytes) {
+        if bytes[pos] == b'B' {
+            try_push_auth_at_b(bytes, pos, &mut edits);
+        } else if pos + 2 < bytes.len() {
+            match bytes[pos + 1] | 0x20 {
+                b'e' if pos >= 3
+                    && (bytes[pos + 2] | 0x20) == b't'
+                    && bytes[pos - 3..pos].eq_ignore_ascii_case(b"sec") =>
+                {
+                    let base = pos - 3;
+                    let candidate = match_prefix_before_opt_sep(bytes, base, b"client");
+                    let ks = match candidate {
+                        Some(k) if is_kv_prefix_boundary(bytes, k) => k,
+                        _ => base,
+                    };
+                    if let Some((vs, ve)) = match_kv_value_after_key(bytes, ks, pos + 3) {
+                        edits.push(RedactEdit {
+                            start: vs,
+                            end: ve,
+                            priority: 6,
+                            replacement: "<REDACTED:SECRET>",
+                        });
+                    }
+                }
+                b'i' if pos >= 5
+                    && pos + 7 < bytes.len()
+                    && bytes[pos - 5..pos].eq_ignore_ascii_case(b"autho")
+                    && bytes[pos + 1..pos + 8].eq_ignore_ascii_case(b"ization") =>
+                {
+                    if let Some((vs, ve)) = match_kv_value_after_key(bytes, pos - 5, pos + 8) {
+                        edits.push(RedactEdit {
+                            start: vs,
+                            end: ve,
+                            priority: 6,
+                            replacement: "<REDACTED:SECRET>",
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1697,5 +1795,13 @@ mod tests {
         assert_eq!(redact(&pem), "<REDACTED:PRIVATE_KEY>");
         let pem_hdr = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
         assert_eq!(redact(&pem_hdr), "<REDACTED:PRIVATE_KEY>");
+
+        // G-04 newline-split evasion must still be caught by scan_for_unredacted_secrets
+        let nl_aws = ["AK\n", "IAIOSFODNN7EXAMPLE"].concat();
+        assert!(scan_for_unredacted_secrets(&nl_aws).iter().any(|h| h.contains("aws_access_key")));
+        let nl_jwt = ["ey\n", "JhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"].concat();
+        assert!(scan_for_unredacted_secrets(&nl_jwt).iter().any(|h| h.contains("jwt")));
+        let nl_pem = ["-----BEGIN ", "PRIVATE \n", "KEY-----"].concat();
+        assert!(scan_for_unredacted_secrets(&nl_pem).iter().any(|h| h.contains("private_key_pem")));
     }
 }

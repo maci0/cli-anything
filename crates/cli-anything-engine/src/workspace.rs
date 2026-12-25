@@ -16,7 +16,7 @@ use cli_anything_inspect::{
 };
 use cli_anything_ir::{
     AuthFlow, PolicyMode, TargetKind, TargetSpec, WireBody, WireExchange,
-    compile_target_to_clispec, validate_clispec,
+    compile_target_to_clispec, render_clispec_json_pretty, validate_clispec,
 };
 use cli_anything_wire::{
     CaptureProxy, CassetteCaseMeta, CassetteLockfile, Redactor, capture_cdp_websocket,
@@ -1053,11 +1053,8 @@ fn persist_workspace_bundle(
     let mut clispec = compile_target_to_clispec(&bundle.target);
     enrich_clispec_in_place(&bundle.target, &mut clispec);
     let conformance = validate_clispec(&clispec);
-    let clispec_json = to_pretty_json_line(
-        &clispec,
-        4096 + clispec.commands.len() * 1024,
-        "clispec.v0.3.json",
-    )?;
+    let mut clispec_json = render_clispec_json_pretty(&clispec);
+    clispec_json.push('\n');
 
     let ws_config = WorkspaceConfig {
         schema_version: 1,

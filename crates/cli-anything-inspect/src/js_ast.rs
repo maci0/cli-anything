@@ -1,6 +1,5 @@
 //! Real `oxc_parser` JS/TS/JSX/TSX AST route and API endpoint extractor.
 
-use aho_corasick::AhoCorasick;
 use cli_anything_evidence::{ErrorKind, ToolError};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -15,7 +14,7 @@ use oxc_span::SourceType;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 
 /// A statically extracted HTTP/tRPC endpoint call site from a JS/TS/JSX/TSX AST.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +84,7 @@ pub fn extract_js_ast_endpoints(
 }
 
 #[derive(Default)]
-struct AstEndpointExtractor<'a> {
+pub(crate) struct AstEndpointExtractor<'a> {
     candidates: Vec<JsEndpointCandidate>,
     seen: HashMap<String, Vec<(String, String)>>,
     /// Map of statically known URL/path string constants (`const API_BASE = "/api/v2"`).
@@ -143,6 +142,10 @@ impl<'a> MemberChain<'a> {
 }
 
 impl<'a> AstEndpointExtractor<'a> {
+    pub(crate) fn into_candidates(self) -> Vec<JsEndpointCandidate> {
+        self.candidates
+    }
+
     fn record(&mut self, method: &str, path: &str, call_site: &str) {
         let trimmed_method = method.trim();
         let normalized_method: Cow<'_, str> =
@@ -176,30 +179,36 @@ impl<'a> AstEndpointExtractor<'a> {
         });
     }
 
+    pub(crate) fn record_variable_declarator(&mut self, item: &oxc_ast::ast::VariableDeclarator<'a>) {
+        if let Some(init) = &item.init
+            && let BindingPatternKind::BindingIdentifier(ident) = &item.id.kind
+        {
+            let var_name = ident.name.as_str();
+            if let Some(val) = extract_url_or_path_expr(init, &self.string_consts) {
+                let trimmed = val.trim();
+                if trimmed.len() <= 256
+                    && looks_like_url_or_path(trimmed)
+                    && !trimmed.contains('{')
+                {
+                    let stored = if trimmed.len() == val.len() {
+                        val.into_owned()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    self.string_consts.insert(var_name, stored);
+                }
+            } else if let Some(base_url) =
+                extract_client_create_base_url(init, &self.string_consts)
+            {
+                self.client_base_urls.insert(var_name, base_url);
+            }
+        }
+    }
+
     fn walk_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
         for item in &decl.declarations {
+            self.record_variable_declarator(item);
             if let Some(init) = &item.init {
-                if let BindingPatternKind::BindingIdentifier(ident) = &item.id.kind {
-                    let var_name = ident.name.as_str();
-                    if let Some(val) = extract_url_or_path_expr(init, &self.string_consts) {
-                        let trimmed = val.trim();
-                        if trimmed.len() <= 256
-                            && looks_like_url_or_path(trimmed)
-                            && !trimmed.contains('{')
-                        {
-                            let stored = if trimmed.len() == val.len() {
-                                val.into_owned()
-                            } else {
-                                trimmed.to_string()
-                            };
-                            self.string_consts.insert(var_name, stored);
-                        }
-                    } else if let Some(base_url) =
-                        extract_client_create_base_url(init, &self.string_consts)
-                    {
-                        self.client_base_urls.insert(var_name, base_url);
-                    }
-                }
                 self.walk_expression(init);
             }
         }
@@ -545,7 +554,7 @@ impl<'a> AstEndpointExtractor<'a> {
         }
     }
 
-    fn inspect_new_expression(&mut self, new_expr: &NewExpression<'a>) {
+    pub(crate) fn inspect_new_expression(&mut self, new_expr: &NewExpression<'a>) {
         let Some(chain_buf) = flatten_member_chain(&new_expr.callee) else {
             return;
         };
@@ -569,7 +578,7 @@ impl<'a> AstEndpointExtractor<'a> {
         }
     }
 
-    fn inspect_call_expression(&mut self, call: &CallExpression<'a>) {
+    pub(crate) fn inspect_call_expression(&mut self, call: &CallExpression<'a>) {
         let Some(chain_buf) = flatten_member_chain(&call.callee) else {
             return;
         };
@@ -1104,12 +1113,11 @@ fn normalize_extracted_path(raw: &str) -> Cow<'_, str> {
 /// Extracts named GraphQL `query` and `mutation` operations from JS/TS source,
 /// supporting `gql`/`graphql` tagged templates, template literals, and minified string definitions.
 pub fn extract_js_graphql_operations(source: &str) -> Vec<JsGraphqlOperation> {
-    static GQL_PREFILTER: LazyLock<Option<AhoCorasick>> =
-        LazyLock::new(|| AhoCorasick::new(["query", "mutation"]).ok());
     static GQL_RE: OnceLock<Option<regex::Regex>> = OnceLock::new();
 
-    if let Some(ac) = GQL_PREFILTER.as_ref()
-        && ac.find(source.as_bytes()).is_none()
+    let bytes = source.as_bytes();
+    if memchr::memmem::find(bytes, b"query").is_none()
+        && memchr::memmem::find(bytes, b"mutation").is_none()
     {
         return Vec::new();
     }

@@ -3144,60 +3144,70 @@ fn is_printable_ascii(b: u8) -> bool {
     (0x20..=0x7e).contains(&b)
 }
 
-#[inline]
-fn all_printable_ascii_u64(w: u64) -> bool {
+/// Returns a bitmask with bit 7 set in each byte lane of `w` (little-endian) that is NOT
+/// printable ASCII (`0x20..=0x7e`). For the lowest failing lane `k` (all lanes `< k` in
+/// `0x20..=0x7e`), no borrow/carry enters lane `k`, so `(mask.trailing_zeros() >> 3)` is
+/// the exact byte offset of the first non-printable byte.
+#[inline(always)]
+fn non_printable_mask_u64(w: u64) -> u64 {
     const HI: u64 = 0x8080_8080_8080_8080;
     const LO: u64 = 0x2020_2020_2020_2020;
     const ONE: u64 = 0x0101_0101_0101_0101;
-    (w & HI) == 0 && (w.wrapping_sub(LO) & HI) == 0 && (w.wrapping_add(ONE) & HI) == 0
+    let low7 = w & !HI;
+    (w & HI) | (low7.wrapping_sub(LO) & HI) | (low7.wrapping_add(ONE) & HI)
 }
 
-#[inline]
+#[inline(always)]
 fn expand_printable_ascii_bounds(bytes: &[u8], pivot: usize) -> (usize, usize) {
-    let len = bytes.len();
     let mut start = pivot;
-    while start >= 8 {
-        let s = start - 8;
-        let w = u64::from_ne_bytes([
-            bytes[s],
-            bytes[s + 1],
-            bytes[s + 2],
-            bytes[s + 3],
-            bytes[s + 4],
-            bytes[s + 5],
-            bytes[s + 6],
-            bytes[s + 7],
-        ]);
-        if all_printable_ascii_u64(w) {
-            start = s;
-        } else {
-            break;
-        }
-    }
-    while start > 0 && is_printable_ascii(bytes[start - 1]) {
+    // Fast-path: leading-`/` routes (e.g. `/api/v1/...`) have a NUL immediately before `pivot`.
+    if start > 0 && is_printable_ascii(bytes[start - 1]) {
         start -= 1;
+        while start >= 8 {
+            let s = start - 8;
+            let w = u64::from_le_bytes([
+                bytes[s],
+                bytes[s + 1],
+                bytes[s + 2],
+                bytes[s + 3],
+                bytes[s + 4],
+                bytes[s + 5],
+                bytes[s + 6],
+                bytes[s + 7],
+            ]);
+            if non_printable_mask_u64(w) == 0 {
+                start = s;
+            } else {
+                break;
+            }
+        }
+        while start > 0 && is_printable_ascii(bytes[start - 1]) {
+            start -= 1;
+        }
     }
 
+    // Forward expansion using slice::as_chunks::<8>() (no per-byte bounds checks) +
+    // branchless trailing_zeros() to pinpoint the exact terminating byte in 1 instruction.
     let mut end = pivot + 1;
-    while end + 8 <= len {
-        let w = u64::from_ne_bytes([
-            bytes[end],
-            bytes[end + 1],
-            bytes[end + 2],
-            bytes[end + 3],
-            bytes[end + 4],
-            bytes[end + 5],
-            bytes[end + 6],
-            bytes[end + 7],
-        ]);
-        if all_printable_ascii_u64(w) {
-            end += 8;
-        } else {
+    let (chunks, rem) = bytes[end..].as_chunks::<8>();
+    let mut hit_terminator = false;
+    for chunk in chunks {
+        let mask = non_printable_mask_u64(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            end += (mask.trailing_zeros() >> 3) as usize;
+            hit_terminator = true;
             break;
         }
+        end += 8;
     }
-    while end < len && is_printable_ascii(bytes[end]) {
-        end += 1;
+    if !hit_terminator {
+        for &b in rem {
+            if is_printable_ascii(b) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
     }
     (start, end)
 }
@@ -3233,10 +3243,12 @@ fn scan_printable_ascii_bytes(
     let mut has_oauth2 = auth_state.has_oauth2;
     let mut seen_runs: std::collections::HashSet<&[u8], FxBuildHasher> =
         std::collections::HashSet::with_hasher(FxBuildHasher::default());
+    // 16-slot direct-mapped stack cache avoids HashSet hashing/probing on repeated runs.
+    let mut recent_runs: [&[u8]; 16] = [&[]; 16];
     let len = scan_slice.len();
 
     // Jump directly to `b'/'` via SIMD memchr (32 bytes/cycle), expand enclosing printable
-    // ASCII bounds via 8-byte SWAR, skip past `end`, and deduplicate with FxHasher.
+    // ASCII bounds via 8-byte SWAR, skip past `end`, and deduplicate.
     let mut pos = 0usize;
     while pos < len {
         let Some(rel) = memchr::memchr(b'/', &scan_slice[pos..]) else {
@@ -3245,15 +3257,26 @@ fn scan_printable_ascii_bytes(
         let (start, end) = expand_printable_ascii_bounds(scan_slice, pos + rel);
         pos = end;
 
-        if end - start >= 4 {
+        let run_len = end - start;
+        if run_len >= 4 {
             let slice = &scan_slice[start..end];
-            if seen_runs.contains(slice) {
+            let slot = (run_len
+                .wrapping_mul(31)
+                ^ usize::from(slice[0])
+                ^ (usize::from(slice[run_len - 1]) << 2))
+                & 15;
+            if recent_runs[slot] == slice {
                 continue;
             }
+            if seen_runs.contains(slice) {
+                recent_runs[slot] = slice;
+                continue;
+            }
+            recent_runs[slot] = slice;
             if seen_runs.len() < MAX_SEEN_RUNS {
                 seen_runs.insert(slice);
             }
-            if !has_oauth2 && slice.len() >= 12 && slice_contains_oauth_endpoint_ci(slice) {
+            if !has_oauth2 && run_len >= 12 && slice_contains_oauth_endpoint_ci(slice) {
                 has_oauth2 = true;
                 auth_hints.insert("oauth2".to_string());
             }
@@ -3303,9 +3326,20 @@ fn scan_pyinstaller_carchive(
     if bytes.len() < 32 {
         return;
     }
-    // Search within the last 2 MiB of the binary (covers Authenticode trailers on Windows PE).
+    // Search within the last 2 MiB of the binary (covers Authenticode trailers on Windows PE)
+    // using 1-byte AVX2 `memchr(0x0c)` (byte 3 of `MEI\x0c\x0b\x0a\x0b\x0e`, taking last match).
     let search_start = bytes.len().saturating_sub(2 * 1024 * 1024);
-    let Some(rel_cookie) = memchr::memmem::rfind(&bytes[search_start..], PYINSTALLER_MAGIC) else {
+    let tail = &bytes[search_start..];
+    let mut rel_cookie = None;
+    for pos in memchr::memchr_iter(0x0c, tail) {
+        if pos >= 3
+            && pos + 5 <= tail.len()
+            && &tail[pos - 3..pos + 5] == PYINSTALLER_MAGIC
+        {
+            rel_cookie = Some(pos - 3);
+        }
+    }
+    let Some(rel_cookie) = rel_cookie else {
         return;
     };
     let cookie_pos = search_start + rel_cookie;
@@ -3467,20 +3501,24 @@ fn scan_native_auth_hints_bytes(
                 if (!has_syncthing || !has_x_api_key || !has_api_key)
                     && idx >= 3
                     && idx + 4 <= len
-                    && bytes[idx - 3..idx].eq_ignore_ascii_case(b"api")
-                    && bytes[idx + 1..idx + 4].eq_ignore_ascii_case(b"key")
+                    && (bytes[idx - 2] | 0x20) == b'p'
+                    && (bytes[idx - 3] | 0x20) == b'a'
+                    && (bytes[idx + 2] | 0x20) == b'e'
+                    && (bytes[idx + 3] | 0x20) == b'y'
                 {
                     let start = idx - 3;
                     let end = idx + 4;
                     if !has_syncthing
                         && start >= 12
+                        && bytes[start - 1] == b'-'
                         && bytes[start - 12..start].eq_ignore_ascii_case(b"x-syncthing-")
                     {
                         has_syncthing = true;
                     }
                     if !has_x_api_key
                         && start >= 2
-                        && bytes[start - 2..start].eq_ignore_ascii_case(b"x-")
+                        && bytes[start - 1] == b'-'
+                        && (bytes[start - 2] | 0x20) == b'x'
                     {
                         has_x_api_key = true;
                     }
@@ -3502,6 +3540,7 @@ fn scan_native_auth_hints_bytes(
                 } else if !has_auth_token
                     && next == b'a'
                     && tail.len() >= 10
+                    && (tail[1] | 0x20) == b'u'
                     && tail[..10].eq_ignore_ascii_case(b"auth-token")
                 {
                     has_auth_token = true;
@@ -3521,18 +3560,38 @@ fn scan_native_auth_hints_bytes(
             && idx + 6 <= len
             && (bytes[idx - 1] | 0x20) == b'i'
             && (bytes[idx + 1] | 0x20) == b'a'
-            && bytes[idx - 7..idx].eq_ignore_ascii_case(b"authori")
-            && bytes[idx + 1..idx + 6].eq_ignore_ascii_case(b"ation")
         {
-            has_auth_word = true;
             let tail = &bytes[idx + 6..];
-            if !has_bearer && tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b": bearer") {
-                has_bearer = true;
-            } else if !has_basic && tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b": basic") {
-                has_basic = true;
-            } else if !has_auth_code && tail.len() >= 5 && tail[..5].eq_ignore_ascii_case(b"_code")
+            // When `has_auth_word` is already set, only verify `authorization` if the following
+            // byte can start `: bearer`, `: basic`, or `_code` (skipping repeated `: bearer` too).
+            let need_tail = if has_auth_word {
+                match tail.first().copied() {
+                    Some(b':') => {
+                        (!has_bearer && tail.len() >= 8 && (tail[3] | 0x20) == b'e')
+                            || (!has_basic && tail.len() >= 7 && (tail[3] | 0x20) == b'a')
+                    }
+                    Some(b'_') => !has_auth_code && tail.len() >= 5,
+                    _ => false,
+                }
+            } else {
+                true
+            };
+            if need_tail
+                && bytes[idx - 7..idx].eq_ignore_ascii_case(b"authori")
+                && bytes[idx + 1..idx + 6].eq_ignore_ascii_case(b"ation")
             {
-                has_auth_code = true;
+                has_auth_word = true;
+                if !has_bearer && tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b": bearer") {
+                    has_bearer = true;
+                } else if !has_basic && tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b": basic")
+                {
+                    has_basic = true;
+                } else if !has_auth_code
+                    && tail.len() >= 5
+                    && tail[..5].eq_ignore_ascii_case(b"_code")
+                {
+                    has_auth_code = true;
+                }
             }
         }
     }
@@ -7075,21 +7134,23 @@ fn scan_tauri_text(text: &str, assume_tauri: bool, commands: &mut BTreeSet<Strin
 }
 
 fn has_tauri_marker_bytes(bytes: &[u8]) -> bool {
-    static F_DUNDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
-        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"__"));
+    static F_CMD: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"__cmd__"));
     static F_IPC: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
         std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"ipc"));
     static F_TAURI_LO: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
         std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"tauri"));
 
-    for pos in F_DUNDER.find_iter(bytes) {
-        let rest = &bytes[pos..];
-        if rest.starts_with(b"__cmd__")
-            || rest.starts_with(b"__TAURI__")
-            || rest.starts_with(b"__TAURI_INTERNALS__")
-        {
-            return true;
+    for pos in memchr::memchr_iter(b'T', bytes) {
+        if pos >= 2 {
+            let rest = &bytes[pos - 2..];
+            if rest.starts_with(b"__TAURI__") || rest.starts_with(b"__TAURI_INTERNALS__") {
+                return true;
+            }
         }
+    }
+    if F_CMD.find(bytes).is_some() {
+        return true;
     }
     for pos in F_IPC.find_iter(bytes) {
         let rest = &bytes[pos..];

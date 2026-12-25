@@ -12,7 +12,8 @@ mod skill;
 
 use cli_anything_evidence::{ErrorKind, ToolError};
 use cli_anything_ir::{
-    TargetSpec, compile_target_to_clispec, render_opencli_json_pretty, render_usage_kdl,
+    TargetSpec, compile_target_to_clispec, render_clispec_json_pretty, render_opencli_json_pretty,
+    render_usage_kdl,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -47,19 +48,7 @@ pub fn generate_workspace_artifacts(
     let mut spec = compile_target_to_clispec(target);
     codegen::enrich_clispec_in_place(target, &mut spec);
 
-    let mut clispec_buf = Vec::with_capacity(4096 + spec.commands.len() * 1024);
-    serde_json::to_writer_pretty(&mut clispec_buf, &spec).map_err(|e| {
-        ToolError::new(
-            ErrorKind::Internal,
-            format!("failed to serialize clispec v0.3 document: {e}"),
-        )
-    })?;
-    let mut clispec_json = String::from_utf8(clispec_buf).map_err(|e| {
-        ToolError::new(
-            ErrorKind::Internal,
-            format!("clispec v0.3 serialization produced non-UTF-8: {e}"),
-        )
-    })?;
+    let mut clispec_json = render_clispec_json_pretty(&spec);
 
     let usage_kdl = render_usage_kdl(&spec);
     let mut opencli_json = render_opencli_json_pretty(&spec).map_err(|e| {

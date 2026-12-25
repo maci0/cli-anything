@@ -39,7 +39,6 @@ lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "x
 memchr = "2"
 oxc_allocator = "0.69"
 oxc_ast = "0.69"
-oxc_ast_visit = "0.69"
 oxc_parser = "0.69"
 oxc_span = "0.69"
 oxc_syntax = "0.69"

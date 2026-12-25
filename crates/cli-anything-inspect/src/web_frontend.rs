@@ -28,14 +28,13 @@ use cli_anything_ir::{
     AuthFlow, ContentEncoding, EndpointSpec, OrderedHeader, ParamLocation, ParamSpec, PolicyMode,
     TargetKind, TargetSpec, TransportProtocol, WireBody, WireExchange, WireRequest, WireResponse,
 };
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use cli_anything_wire::Redactor;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::process::Command;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Default cumulative byte budget across all speculative JS bundle fetches (16 MiB).
@@ -1462,11 +1461,12 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "bundle.js".to_string());
 
-        // (a) Parse each JS bundle once and share the oxc AST between shape recovery and endpoint extraction.
+        // (a) Parse each JS bundle once and run a single fused AST pass for both shape recovery and endpoint extraction.
         if let Ok(ast_cands) =
             crate::js_ast::with_parsed_js_program(body, &filename, |program| {
-                shapes.add_program(body, program);
-                crate::js_ast::extract_js_ast_endpoints_from_program(program)
+                let mut ast = crate::js_ast::AstEndpointExtractor::default();
+                shapes.add_program_with_ast(body, program, &mut ast);
+                ast.into_candidates()
             })
         {
             for cand in ast_cands {
@@ -1771,19 +1771,19 @@ fn extract_dynamic_chunk_urls_raw(
     source: &str,
     entry_host: &str,
 ) -> Vec<String> {
-    static EXT_PREFILTER: LazyLock<Option<AhoCorasick>> =
-        LazyLock::new(|| AhoCorasick::new([".js", ".mjs", ".ts", ".mts"]).ok());
-    static FRAMEWORK_PREFIX_PREFILTER: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
-        AhoCorasick::new(["/_nuxt/", "/_assets/", "/_app/immutable/", "/assets/", "/build/"]).ok()
-    });
     static DYNAMIC_IMPORT_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static RELATIVE_FROM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static FRAMEWORK_CHUNK_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     let src_bytes = source.as_bytes();
-    if let Some(ac) = EXT_PREFILTER.as_ref()
-        && ac.find(src_bytes).is_none()
-    {
+    let has_js_or_ts_ext = memchr::memchr_iter(b'.', src_bytes).any(|pos| {
+        let rest = &src_bytes[pos + 1..];
+        rest.starts_with(b"js")
+            || rest.starts_with(b"mjs")
+            || rest.starts_with(b"ts")
+            || rest.starts_with(b"mts")
+    });
+    if !has_js_or_ts_ext {
         return Vec::new();
     }
 
@@ -1796,9 +1796,11 @@ fn extract_dynamic_chunk_urls_raw(
 
     let has_import = memchr::memmem::find(src_bytes, b"import").is_some();
     let has_from = memchr::memmem::find(src_bytes, b"from").is_some();
-    let has_framework = FRAMEWORK_PREFIX_PREFILTER
-        .as_ref()
-        .is_none_or(|ac| ac.find(src_bytes).is_some());
+    let has_framework = memchr::memmem::find(src_bytes, b"/_nuxt/").is_some()
+        || memchr::memmem::find(src_bytes, b"/_assets/").is_some()
+        || memchr::memmem::find(src_bytes, b"/_app/immutable/").is_some()
+        || memchr::memmem::find(src_bytes, b"/assets/").is_some()
+        || memchr::memmem::find(src_bytes, b"/build/").is_some();
 
     let regexes = [
         // Dynamic ES import("./chunk.js"), import('../nodes/1.js'), import(`./route.ts`)
@@ -1899,138 +1901,119 @@ struct SpaAuthSignals {
 
 impl SpaAuthSignals {
     fn scan_source(&mut self, source: &str) {
-        const PATTERNS: [&str; 18] = [
-            "accounts.google.com/gsi/client",
-            "accounts.google.com/o/oauth2",
-            "oauth2.googleapis.com/token",
-            "apis.google.com/js/platform.js",
-            "github.com/login/oauth/authorize",
-            "github.com/login/oauth/access_token",
-            "login.microsoftonline.com/",
-            "login.live.com/oauth20_authorize",
-            "appleid.apple.com/auth/authorize",
-            "appleid.cdn-apple.com/appleauth",
-            "discord.com/api/oauth2/authorize",
-            "discord.com/oauth2/authorize",
-            "googleapis.com/auth/",
-            "x-xsrf-token",
-            "x-csrf-token",
-            "x-csrftoken",
-            "bearer",
-            "credentials",
-        ];
-        static AUTH_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
-            AhoCorasickBuilder::new()
-                .ascii_case_insensitive(true)
-                .match_kind(MatchKind::LeftmostFirst)
-                .build(PATTERNS)
-                .ok()
-        });
         static BEARER_RE: OnceLock<Option<Regex>> = OnceLock::new();
         static CREDS_RE: OnceLock<Option<Regex>> = OnceLock::new();
         static GOOGLE_SCOPE_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-        let mut saw_google_scopes = false;
-        let mut saw_bearer = false;
-        let mut saw_creds = false;
+        let bytes = source.as_bytes();
 
-        if let Some(ac) = AUTH_AC.as_ref() {
-            let bytes = source.as_bytes();
-            for m in ac.find_iter(bytes) {
-                let pid = m.pattern().as_usize();
-                match pid {
-                    0..=3 => {
-                        if !self.has_google_oauth
-                            && &source[m.start()..m.end()] == PATTERNS[pid]
-                        {
-                            self.has_google_oauth = true;
-                        }
-                    }
-                    4..=5 => {
-                        if !self.has_github_oauth
-                            && &source[m.start()..m.end()] == PATTERNS[pid]
-                        {
-                            self.has_github_oauth = true;
-                        }
-                    }
-                    6..=7 => {
-                        if !self.has_microsoft_oauth
-                            && &source[m.start()..m.end()] == PATTERNS[pid]
-                        {
-                            self.has_microsoft_oauth = true;
-                        }
-                    }
-                    8..=9 => {
-                        if !self.has_apple_oauth
-                            && &source[m.start()..m.end()] == PATTERNS[pid]
-                        {
-                            self.has_apple_oauth = true;
-                        }
-                    }
-                    10..=11 => {
-                        if !self.has_discord_oauth
-                            && &source[m.start()..m.end()] == PATTERNS[pid]
-                        {
-                            self.has_discord_oauth = true;
-                        }
-                    }
-                    12 => {
-                        if &source[m.start()..m.end()] == PATTERNS[12] {
-                            saw_google_scopes = true;
-                        }
-                    }
-                    13 => {
-                        if self.csrf_header.is_none() {
-                            self.csrf_header = Some("X-XSRF-TOKEN".to_string());
-                        }
-                    }
-                    14 => {
-                        if self.csrf_header.is_none() {
-                            self.csrf_header = Some("X-CSRF-Token".to_string());
-                        }
-                    }
-                    15 => {
-                        if self.csrf_header.is_none() {
-                            self.csrf_header = Some("X-CSRFToken".to_string());
-                        }
-                    }
-                    16 => saw_bearer = true,
-                    17 => saw_creds = true,
-                    _ => {}
+        // All 13 OAuth provider URLs share `.com/`; a single AVX2 memmem scan skips all 13 when absent.
+        if memchr::memmem::find(bytes, b".com/").is_some() {
+            if !self.has_google_oauth
+                && (memchr::memmem::find(bytes, b"accounts.google.com/gsi/client").is_some()
+                    || memchr::memmem::find(bytes, b"accounts.google.com/o/oauth2").is_some()
+                    || memchr::memmem::find(bytes, b"oauth2.googleapis.com/token").is_some()
+                    || memchr::memmem::find(bytes, b"apis.google.com/js/platform.js").is_some())
+            {
+                self.has_google_oauth = true;
+            }
+            if !self.has_github_oauth
+                && (memchr::memmem::find(bytes, b"github.com/login/oauth/authorize").is_some()
+                    || memchr::memmem::find(bytes, b"github.com/login/oauth/access_token")
+                        .is_some())
+            {
+                self.has_github_oauth = true;
+            }
+            if !self.has_microsoft_oauth
+                && (memchr::memmem::find(bytes, b"login.microsoftonline.com/").is_some()
+                    || memchr::memmem::find(bytes, b"login.live.com/oauth20_authorize").is_some())
+            {
+                self.has_microsoft_oauth = true;
+            }
+            if !self.has_apple_oauth
+                && (memchr::memmem::find(bytes, b"appleid.apple.com/auth/authorize").is_some()
+                    || memchr::memmem::find(bytes, b"appleid.cdn-apple.com/appleauth").is_some())
+            {
+                self.has_apple_oauth = true;
+            }
+            if !self.has_discord_oauth
+                && (memchr::memmem::find(bytes, b"discord.com/api/oauth2/authorize").is_some()
+                    || memchr::memmem::find(bytes, b"discord.com/oauth2/authorize").is_some())
+            {
+                self.has_discord_oauth = true;
+            }
+            if memchr::memmem::find(bytes, b"googleapis.com/auth/").is_some()
+                && let Some(re) = GOOGLE_SCOPE_RE
+                    .get_or_init(|| {
+                        Regex::new(r#"https://www\.googleapis\.com/auth/[A-Za-z0-9._-]+"#).ok()
+                    })
+                    .as_ref()
+            {
+                self.has_google_oauth = true;
+                for m in re.find_iter(source).take(16) {
+                    self.google_oauth_scopes.insert(m.as_str().to_string());
                 }
             }
         }
 
-        if saw_google_scopes
-            && let Some(re) = GOOGLE_SCOPE_RE
-                .get_or_init(|| {
-                    Regex::new(r#"https://www\.googleapis\.com/auth/[A-Za-z0-9._-]+"#).ok()
-                })
-                .as_ref()
-        {
-            self.has_google_oauth = true;
-            for m in re.find_iter(source).take(16) {
-                self.google_oauth_scopes.insert(m.as_str().to_string());
+        if !self.has_bearer_header {
+            let mut saw_bearer = false;
+            for pos in memchr::memchr2_iter(b'b', b'B', bytes) {
+                if bytes
+                    .get(pos..pos + 6)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"bearer"))
+                {
+                    saw_bearer = true;
+                    break;
+                }
+            }
+            if saw_bearer {
+                // Look for explicit `Authorization: Bearer ...` or `"Bearer " + ...` / `` `Bearer ${...}` ``
+                let has_bearer = BEARER_RE
+                    .get_or_init(|| {
+                        Regex::new(
+                            r#"(?i)(?:["']?authorization["']?\s*[:=,\]]\s*["'`]\s*bearer\b|\bbearer\s+\$\{|["']bearer\s+["']\s*\+)"#,
+                        )
+                        .ok()
+                    })
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(source));
+                if has_bearer {
+                    self.has_bearer_header = true;
+                }
             }
         }
 
-        if !self.has_bearer_header && saw_bearer {
-            // Look for explicit `Authorization: Bearer ...` or `"Bearer " + ...` / `` `Bearer ${...}` ``
-            let has_bearer = BEARER_RE
-                .get_or_init(|| {
-                    Regex::new(
-                        r#"(?i)(?:["']?authorization["']?\s*[:=,\]]\s*["'`]\s*bearer\b|\bbearer\s+\$\{|["']bearer\s+["']\s*\+)"#,
-                    )
-                    .ok()
-                })
-                .as_ref()
-                .is_some_and(|re| re.is_match(source));
-            if has_bearer {
-                self.has_bearer_header = true;
+        if self.csrf_header.is_none() {
+            for pos in memchr::memchr2_iter(b'x', b'X', bytes) {
+                if bytes.get(pos + 1) != Some(&b'-') {
+                    continue;
+                }
+                if bytes
+                    .get(pos..pos + 12)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"x-xsrf-token"))
+                {
+                    self.csrf_header = Some("X-XSRF-TOKEN".to_string());
+                    break;
+                }
+                if bytes
+                    .get(pos..pos + 12)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"x-csrf-token"))
+                {
+                    self.csrf_header = Some("X-CSRF-Token".to_string());
+                    break;
+                }
+                if bytes
+                    .get(pos..pos + 11)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"x-csrftoken"))
+                {
+                    self.csrf_header = Some("X-CSRFToken".to_string());
+                    break;
+                }
             }
         }
 
-        if !self.has_credentials_include && saw_creds {
+        if !self.has_credentials_include && memchr::memmem::find(bytes, b"redentials").is_some() {
             let has_creds = CREDS_RE
                 .get_or_init(|| {
                     Regex::new(
@@ -2407,10 +2390,6 @@ fn extract_minified_bundle_endpoints(
     entry_origin: &str,
     entry_host: &str,
 ) -> Vec<JsEndpointCandidate> {
-    static QUOTE_SLASH_AC: LazyLock<Option<AhoCorasick>> =
-        LazyLock::new(|| AhoCorasick::new(["\"/", "'/", "`/"]).ok());
-    static ATPROTO_PREFILTER: LazyLock<Option<AhoCorasick>> =
-        LazyLock::new(|| AhoCorasick::new(["app.bsky.", "com.atproto.", "chat.bsky."]).ok());
     static XHR_OPEN_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static SVELTEKIT_DATA_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static ABS_API_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -2421,10 +2400,12 @@ fn extract_minified_bundle_endpoints(
     static ATPROTO_NSID_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     let src_bytes = source.as_bytes();
+    let has_dot = memchr::memchr(b'.', src_bytes).is_some();
     let mut out = Vec::new();
 
     // 1. XMLHttpRequest.open("METHOD", "/path" or `template`)
-    if memchr::memmem::find(src_bytes, b".open(").is_some()
+    if has_dot
+        && memchr::memmem::find(src_bytes, b".open(").is_some()
         && let Some(re) = XHR_OPEN_RE
             .get_or_init(|| {
                 Regex::new(
@@ -2448,18 +2429,21 @@ fn extract_minified_bundle_endpoints(
         }
     }
 
-    // 2 & 3. Single-pass SIMD scan for quoted relative API paths ("/api/...", '/v1/...', etc.)
+    // 2 & 3. Single-pass AVX2 memchr3 scan for quoted relative API paths ("/api/...", '/v1/...', etc.)
     //        and template literal API paths (`/api/v1/crates/${name}/versions`), deduplicating
     //        repeated raw literals before any normalization or String allocation.
-    if let Some(ac) = QUOTE_SLASH_AC.as_ref() {
+    {
         let mut seen_quoted: HashSet<&str> = HashSet::new();
         let mut seen_template: HashSet<&str> = HashSet::new();
         let mut cursor = 0usize;
-        while let Some(m) = ac.find(&src_bytes[cursor..]) {
-            let start = cursor + m.start();
+        while let Some(rel) = memchr::memchr3(b'"', b'\'', b'`', &src_bytes[cursor..]) {
+            let start = cursor + rel;
             let slash_pos = start + 1;
-            let pid = m.pattern().as_usize();
-            if pid == 2 {
+            if src_bytes.get(slash_pos) != Some(&b'/') {
+                cursor = slash_pos;
+                continue;
+            }
+            if src_bytes[start] == b'`' {
                 // Template literal starting with `` `/ ``
                 if let Some(after_prefix) = match_api_prefix(src_bytes, slash_pos + 1, false) {
                     let end_opt = if src_bytes.get(after_prefix) == Some(&b'`') {
@@ -2467,9 +2451,9 @@ fn extract_minified_bundle_endpoints(
                     } else if src_bytes.get(after_prefix) == Some(&b'/') {
                         let scan_from = after_prefix + 1;
                         memchr::memchr3(b'`', b'\r', b'\n', &src_bytes[scan_from..]).and_then(
-                            |rel| {
-                                let end = scan_from + rel;
-                                (rel >= 1 && src_bytes[end] == b'`').then_some(end)
+                            |rel_end| {
+                                let end = scan_from + rel_end;
+                                (rel_end >= 1 && src_bytes[end] == b'`').then_some(end)
                             },
                         )
                     } else {
@@ -2528,9 +2512,9 @@ fn extract_minified_bundle_endpoints(
     }
 
     // 2b. ATProto / Bluesky XRPC NSIDs (`app.bsky.*`, `com.atproto.*`, `chat.bsky.*`) -> `/xrpc/<nsid>`
-    if ATPROTO_PREFILTER
-        .as_ref()
-        .is_none_or(|ac| ac.find(src_bytes).is_some())
+    if has_dot
+        && (memchr::memmem::find(src_bytes, b".bsky.").is_some()
+            || memchr::memmem::find(src_bytes, b".atproto.").is_some())
         && let Some(re) = ATPROTO_NSID_RE
             .get_or_init(|| {
                 Regex::new(r#"["']((?:app\.bsky|com\.atproto|chat\.bsky)\.[a-z][a-z0-9]*\.[a-zA-Z][a-zA-Z0-9]*)["']"#)
@@ -2567,7 +2551,8 @@ fn extract_minified_bundle_endpoints(
     }
 
     // 3b. SvelteKit `/__data.json` data routes (quoted or template literal)
-    if memchr::memmem::find(src_bytes, b"__data.json").is_some()
+    if has_dot
+        && memchr::memmem::find(src_bytes, b"__data.json").is_some()
         && let Some(re) = SVELTEKIT_DATA_RE
             .get_or_init(|| {
                 Regex::new(r#"["'`]((?:/[A-Za-z0-9_.:{}$-]+)*/__data\.json)["'`]"#).ok()

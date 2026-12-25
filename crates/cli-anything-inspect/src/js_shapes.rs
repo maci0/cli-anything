@@ -117,7 +117,7 @@ struct FnInfo {
 #[derive(Debug, Clone)]
 struct RawEndpoint {
     owner: Option<FnId>,
-    method: String,
+    method: Cow<'static, str>,
     url: Val,
     body: Option<Val>,
     multipart: bool,
@@ -143,6 +143,26 @@ impl ShapeCollector {
     pub(crate) fn add_program<'p, 'a>(&mut self, source: &str, program: &'p oxc_ast::ast::Program<'a>) {
         let mut walker = Walker {
             out: self,
+            ast: None,
+            source,
+            scopes: vec![Scope::default()],
+            scope_pool: Vec::new(),
+            cond_depth: 0,
+        };
+        walker.walk_program(program);
+        walker.close_scope();
+    }
+
+    /// Single-pass fused AST walk collecting both request shapes and AST endpoint candidates.
+    pub(crate) fn add_program_with_ast<'a>(
+        &mut self,
+        source: &str,
+        program: &oxc_ast::ast::Program<'a>,
+        ast: &mut crate::js_ast::AstEndpointExtractor<'a>,
+    ) {
+        let mut walker = Walker {
+            out: self,
+            ast: Some(ast),
             source,
             scopes: vec![Scope::default()],
             scope_pool: Vec::new(),
@@ -188,30 +208,34 @@ impl ShapeCollector {
             }
         }
 
-        let mut merged: BTreeMap<(String, String), RequestShape> = BTreeMap::new();
+        // Nested BTreeMap<method, BTreeMap<structural_key, RequestShape>> preserves exact
+        // lexicographical `(method, structural_key)` ordering while allowing zero-allocation `&str` lookups.
+        let mut merged: BTreeMap<Cow<'static, str>, BTreeMap<String, RequestShape>> = BTreeMap::new();
         let mut parts_buf: Vec<(FlatPart<'_>, bool)> = Vec::with_capacity(16);
+        let mut path_buf = String::with_capacity(64);
+        let mut pair_buf = String::with_capacity(32);
+        let mut key_buf = String::with_capacity(64);
+        let mut query_buf: Vec<FieldShape> = Vec::with_capacity(8);
+        let mut body_buf: Vec<FieldShape> = Vec::with_capacity(8);
         let mut instances = 0usize;
+
         for ep in &self.endpoints {
             let op_name = ep.owner.and_then(|id| names.get(&id).copied());
-            let mut shaped = false;
             parts_buf.clear();
-            if let Some(shape) = self.shape_with_buf(
+            let shaped = self.merge_endpoint_into(
                 ep,
                 &ep.url,
                 ep.body.as_ref(),
                 true,
                 op_name,
                 &mut parts_buf,
-            ) {
-                shaped = true;
-                let key = (shape.method.clone(), structural_key(&shape.path));
-                match merged.get_mut(&key) {
-                    Some(existing) => merge_shape(existing, shape, true),
-                    None => {
-                        merged.insert(key, shape);
-                    }
-                }
-            }
+                &mut path_buf,
+                &mut pair_buf,
+                &mut key_buf,
+                &mut query_buf,
+                &mut body_buf,
+                &mut merged,
+            );
 
             let Some(owner) = ep.owner else { continue };
             let has_local = local_calls.contains_key(&owner);
@@ -280,25 +304,22 @@ impl ShapeCollector {
             );
 
             while let Some((cur_owner, url, body, depth, refines)) = frontier.pop() {
-                let mut cur_shaped = refines;
                 let mut local_parts: Vec<(FlatPart<'_>, bool)> = Vec::with_capacity(16);
-                if let Some(shape) = self.shape_with_buf(
+                let produced = self.merge_endpoint_into(
                     ep,
                     &url,
                     body.as_ref(),
                     !refines,
                     op_name,
                     &mut local_parts,
-                ) {
-                    cur_shaped = true;
-                    let key = (shape.method.clone(), structural_key(&shape.path));
-                    match merged.get_mut(&key) {
-                        Some(existing) => merge_shape(existing, shape, !refines),
-                        None => {
-                            merged.insert(key, shape);
-                        }
-                    }
-                }
+                    &mut path_buf,
+                    &mut pair_buf,
+                    &mut key_buf,
+                    &mut query_buf,
+                    &mut body_buf,
+                    &mut merged,
+                );
+                let cur_shaped = refines || produced;
                 let Some(cur_owner) = cur_owner else { continue };
                 if depth >= 3
                     || !(mentions(&url, cur_owner)
@@ -317,10 +338,11 @@ impl ShapeCollector {
                 );
             }
         }
-        merged.into_values().collect()
+        merged.into_values().flat_map(BTreeMap::into_values).collect()
     }
 
-    fn shape_with_buf<'a>(
+    #[allow(clippy::too_many_arguments)]
+    fn merge_endpoint_into<'a>(
         &'a self,
         ep: &RawEndpoint,
         url: &'a Val,
@@ -328,10 +350,19 @@ impl ShapeCollector {
         is_base: bool,
         operation: Option<&str>,
         parts: &mut Vec<(FlatPart<'a>, bool)>,
-    ) -> Option<RequestShape> {
+        path_buf: &mut String,
+        pair_buf: &mut String,
+        key_buf: &mut String,
+        query_buf: &mut Vec<FieldShape>,
+        body_buf: &mut Vec<FieldShape>,
+        merged: &mut BTreeMap<Cow<'static, str>, BTreeMap<String, RequestShape>>,
+    ) -> bool {
         self.flatten_url(url, parts, 0);
-        let (path, mut query) = self.split_url(parts)?;
-        let mut body_fields = Vec::new();
+        query_buf.clear();
+        if !self.split_url_into(parts, path_buf, pair_buf, query_buf) {
+            return false;
+        }
+        body_buf.clear();
         let mut multipart = ep.multipart;
         let mut sends_json = false;
         if let Some(body) = body {
@@ -339,36 +370,68 @@ impl ShapeCollector {
                 Val::Form { fields, open } => {
                     multipart = true;
                     for f in fields {
-                        push_field(&mut body_fields, self.field(&format!("/{}", escape_pointer(&f.name)), &f.val, !f.optional));
+                        push_field(
+                            body_buf,
+                            self.field(&format!("/{}", escape_pointer(&f.name)), &f.val, !f.optional),
+                        );
                     }
-                    if *open && body_fields.is_empty() {
-                        push_field(&mut body_fields, unknown_field("/file", false));
+                    if *open && body_buf.is_empty() {
+                        push_field(body_buf, unknown_field("/file", false));
                     }
                 }
                 _ if multipart => {
-                    push_field(&mut body_fields, unknown_field("/file", false));
+                    push_field(body_buf, unknown_field("/file", false));
                 }
                 other => {
                     sends_json = true;
-                    self.body_fields("", other, true, &mut body_fields, 0);
+                    self.body_fields("", other, true, body_buf, 0);
                 }
             }
         }
         if !is_base {
             // A literal at one call site is an example, not a constant of the endpoint.
-            for f in body_fields.iter_mut().chain(query.iter_mut()) {
+            for f in body_buf.iter_mut().chain(query_buf.iter_mut()) {
                 f.constant = None;
             }
         }
-        Some(RequestShape {
-            method: ep.method.clone(),
-            path,
+
+        structural_key_into(path_buf, key_buf);
+        if let Some(by_path) = merged.get_mut(&ep.method)
+            && let Some(existing) = by_path.get_mut(key_buf.as_str())
+        {
+            if existing.operation.is_none()
+                && let Some(op) = operation
+            {
+                existing.operation = Some(op.to_string());
+            }
+            existing.sends_json |= sends_json;
+            existing.multipart |= multipart;
+            if existing.path != *path_buf
+                && existing.path.matches('{').count() == path_buf.matches('{').count()
+                && placeholder_score(path_buf) > placeholder_score(&existing.path)
+            {
+                existing.path.clear();
+                existing.path.push_str(path_buf);
+            }
+            merge_fields_drain(&mut existing.query, query_buf, is_base);
+            merge_fields_drain(&mut existing.body, body_buf, is_base);
+            return true;
+        }
+
+        let shape = RequestShape {
+            method: ep.method.as_ref().to_string(),
+            path: path_buf.clone(),
             operation: operation.map(str::to_string),
-            query,
-            body: body_fields,
+            query: std::mem::take(query_buf),
+            body: std::mem::take(body_buf),
             sends_json,
             multipart,
-        })
+        };
+        merged
+            .entry(ep.method.clone())
+            .or_default()
+            .insert(key_buf.clone(), shape);
+        true
     }
 
     fn body_fields(&self, prefix: &str, val: &Val, required: bool, out: &mut Vec<FieldShape>, depth: usize) {
@@ -472,14 +535,19 @@ impl ShapeCollector {
         }
     }
 
-    /// Splits flattened URL parts into a path template and query fields.
-    fn split_url(&self, parts: &[(FlatPart<'_>, bool)]) -> Option<(String, Vec<FieldShape>)> {
-        let mut path = String::with_capacity(64);
-        let mut query: Vec<FieldShape> = Vec::new();
+    /// Splits flattened URL parts into a reusable path template buffer and query fields buffer.
+    fn split_url_into(
+        &self,
+        parts: &[(FlatPart<'_>, bool)],
+        path: &mut String,
+        pair: &mut String,
+        query: &mut Vec<FieldShape>,
+    ) -> bool {
+        path.clear();
+        pair.clear();
         let mut in_query = false;
         let mut done = false;
         // Pending `key=` awaiting its value, and literal text accumulated for the current pair.
-        let mut pair = String::new();
         let mut pair_optional = false;
         for (part, optional) in parts {
             if done {
@@ -499,7 +567,7 @@ impl ShapeCollector {
                     if in_query {
                         // `url.includes("?") ? "&" : "?"` evaluates to `?` even after a query.
                         if let Some(more) = rest.strip_prefix('?') {
-                            flush_pair(&mut query, &mut pair, pair_optional);
+                            flush_pair(query, pair, pair_optional);
                             rest = more;
                         }
                     } else {
@@ -522,7 +590,7 @@ impl ShapeCollector {
                         }
                         pair.push_str(piece);
                         if pieces.peek().is_some() {
-                            flush_pair(&mut query, &mut pair, pair_optional);
+                            flush_pair(query, pair, pair_optional);
                         }
                     }
                 }
@@ -536,8 +604,9 @@ impl ShapeCollector {
                 }
                 FlatPart::Dyn(_, val) => match (pair.strip_suffix('='), *val) {
                     (Some(key), _) if !key.is_empty() && !key.contains('=') => {
-                        let field = self.field(&percent_decode(key), val, !pair_optional && !*optional);
-                        push_field(&mut query, field);
+                        let field =
+                            self.field(&percent_decode(key), val, !pair_optional && !*optional);
+                        push_field(query, field);
                         pair.clear();
                     }
                     (_, Val::Search { fields, open }) => {
@@ -548,30 +617,33 @@ impl ShapeCollector {
                                 field.ty = FieldType::String;
                                 field.constant = Some(Value::String(join_literals(items)));
                             }
-                            push_field(&mut query, field);
+                            push_field(query, field);
                         }
                         if *open {
-                            push_field(&mut query, unknown_field("", false));
+                            push_field(query, unknown_field("", false));
                         }
                         pair.clear();
                     }
-                    (None, _) if pair.is_empty() => push_field(&mut query, unknown_field("", false)),
+                    (None, _) if pair.is_empty() => push_field(query, unknown_field("", false)),
                     // Dynamic text inside a value (`ids=a,${b}`): keep the key, drop the literal.
                     _ => {
                         let key = pair.split('=').next().unwrap_or_default().to_string();
                         if !key.is_empty() {
-                            push_field(&mut query, unknown_field(&percent_decode(&key), !pair_optional));
+                            push_field(
+                                query,
+                                unknown_field(&percent_decode(&key), !pair_optional),
+                            );
                         }
                         pair.clear();
                     }
                 },
             }
         }
-        flush_pair(&mut query, &mut pair, pair_optional);
+        flush_pair(query, pair, pair_optional);
         let looks_like_url = path.starts_with("https://")
             || path.starts_with("http://")
             || (path.starts_with('/') && !path.starts_with("//"));
-        (looks_like_url && path.len() > 1).then_some((path, query))
+        looks_like_url && path.len() > 1
     }
 }
 
@@ -620,22 +692,7 @@ fn push_field(out: &mut Vec<FieldShape>, field: FieldShape) {
     }
 }
 
-/// Joins two observations of one operation. `is_base` marks a second wrapper for the same route;
-/// otherwise `next` is a caller instance and may only refine types and add optional fields.
-fn merge_shape(into: &mut RequestShape, next: RequestShape, is_base: bool) {
-    into.operation = into.operation.take().or(next.operation);
-    into.sends_json |= next.sends_json;
-    into.multipart |= next.multipart;
-    if into.path.matches('{').count() == next.path.matches('{').count()
-        && placeholder_score(&next.path) > placeholder_score(&into.path)
-    {
-        into.path = next.path;
-    }
-    merge_fields(&mut into.query, next.query, is_base);
-    merge_fields(&mut into.body, next.body, is_base);
-}
-
-fn merge_fields(into: &mut Vec<FieldShape>, next: Vec<FieldShape>, is_base: bool) {
+fn merge_fields_drain(into: &mut Vec<FieldShape>, next: &mut Vec<FieldShape>, is_base: bool) {
     if is_base {
         for f in into.iter_mut() {
             if !next.iter().any(|n| n.name == f.name) {
@@ -643,7 +700,7 @@ fn merge_fields(into: &mut Vec<FieldShape>, next: Vec<FieldShape>, is_base: bool
             }
         }
     }
-    for mut field in next {
+    for mut field in next.drain(..) {
         match into.iter_mut().find(|f| f.name == field.name) {
             Some(existing) => {
                 existing.ty = join_types(existing.ty, field.ty);
@@ -683,12 +740,13 @@ fn placeholder_score(path: &str) -> usize {
         .sum()
 }
 
-/// Path with every placeholder blanked, so differently named parameters compare equal.
-pub fn structural_key(path: &str) -> String {
+/// Writes the structural key into a reusable buffer.
+fn structural_key_into(path: &str, out: &mut String) {
+    out.clear();
     if !path.as_bytes().contains(&b'{') {
-        return path.to_string();
+        out.push_str(path);
+        return;
     }
-    let mut out = String::with_capacity(path.len());
     for (i, seg) in path.split('/').enumerate() {
         if i > 0 {
             out.push('/');
@@ -699,6 +757,12 @@ pub fn structural_key(path: &str) -> String {
             out.push_str(seg);
         }
     }
+}
+
+/// Path with every placeholder blanked, so differently named parameters compare equal.
+pub fn structural_key(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    structural_key_into(path, &mut out);
     out
 }
 
@@ -905,6 +969,7 @@ struct Scope<'p, 'a> {
 
 struct Walker<'p, 'a, 's, 'c> {
     out: &'c mut ShapeCollector,
+    ast: Option<&'c mut crate::js_ast::AstEndpointExtractor<'a>>,
     source: &'s str,
     scopes: Vec<Scope<'p, 'a>>,
     scope_pool: Vec<Scope<'p, 'a>>,
@@ -1526,7 +1591,10 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
 
     /// Evaluates only `method` and `body` from a `fetch(url, init)` object literal when possible,
     /// skipping unused properties such as `headers`, `credentials`, `mode`, and `signal`.
-    fn eval_fetch_init(&self, expr: &Expression<'_>) -> (Option<Val>, Option<Val>) {
+    fn eval_fetch_init(
+        &self,
+        expr: &Expression<'_>,
+    ) -> (Option<Option<Cow<'static, str>>>, Option<Val>) {
         let mut cur = expr;
         loop {
             match cur {
@@ -1543,7 +1611,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 .iter()
                 .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
         {
-            let mut method_val = None;
+            let mut method_val: Option<Option<Cow<'static, str>>> = None;
             let mut body_val = None;
             for prop in &o.properties {
                 if let ObjectPropertyKind::ObjectProperty(p) = prop
@@ -1555,7 +1623,16 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                         _ => None,
                     };
                     match key_str {
-                        Some("method") => method_val = Some(self.eval(&p.value, 1)),
+                        Some("method") => {
+                            if let Expression::StringLiteral(s) = &p.value {
+                                method_val = Some(Some(intern_http_method(s.value.as_str())));
+                            } else {
+                                method_val = Some(match self.eval(&p.value, 1) {
+                                    Val::Lit(Value::String(m)) => Some(intern_http_method(&m)),
+                                    _ => None,
+                                });
+                            }
+                        }
                         Some("body") => body_val = Some(self.eval(&p.value, 1)),
                         _ => {}
                     }
@@ -1569,7 +1646,10 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 let mut body_val = None;
                 for f in fields {
                     if f.name == "method" {
-                        method_val = Some(f.val);
+                        method_val = Some(match f.val {
+                            Val::Lit(Value::String(m)) => Some(intern_http_method(&m)),
+                            _ => None,
+                        });
                     } else if f.name == "body" {
                         body_val = Some(f.val);
                     }
@@ -1617,15 +1697,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 None => (None, None),
             };
             let method = match method_val {
-                Some(Val::Lit(Value::String(m))) => {
-                    if m.bytes().all(|b| b.is_ascii_uppercase()) {
-                        m
-                    } else {
-                        m.to_ascii_uppercase()
-                    }
-                }
-                Some(_) => return,
-                None => "GET".to_string(),
+                Some(Some(m)) => m,
+                Some(None) => return,
+                None => Cow::Borrowed("GET"),
             };
             let url = self.eval(first, 0);
             self.record(method, url, body_val, false);
@@ -1641,7 +1715,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 .filter(|_| !matches!(verb, "GET" | "DELETE" | "HEAD" | "OPTIONS"))
                 .map(|e| self.eval(e, 0));
             let is_form = name.to_ascii_lowercase().contains("form");
-            self.record(verb.to_string(), url, body, is_form);
+            self.record(Cow::Borrowed(verb), url, body, is_form);
             return;
         }
 
@@ -1650,11 +1724,17 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             && let Some(verb) = crate::js_ast::prefixed_http_helper_verb(fetcher)
         {
             let url = self.eval(first, 0);
-            self.record(verb.to_string(), url, None, false);
+            self.record(Cow::Borrowed(verb), url, None, false);
         }
     }
 
-    fn record(&mut self, method: String, url: Val, body: Option<Val>, multipart: bool) {
+    fn record(
+        &mut self,
+        method: Cow<'static, str>,
+        url: Val,
+        body: Option<Val>,
+        multipart: bool,
+    ) {
         // Keep URLs that are literal or that a caller may still supply.
         if !is_url_literal(&url) && param_owner(&url).is_none() {
             return;
@@ -1716,7 +1796,10 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         self.leave_function(saved);
     }
 
-    fn walk_variable_declarator(&mut self, it: &'p VariableDeclarator<'a>) {
+    fn walk_variable_declarator(&mut self, it: &'p VariableDeclarator<'a>, record_ast: bool) {
+        if record_ast && let Some(ast) = &mut self.ast {
+            ast.record_variable_declarator(it);
+        }
         let Some(init) = &it.init else {
             if let BindingPatternKind::BindingIdentifier(id) = &it.id.kind {
                 self.bind(id.name.as_str(), Val::Unknown);
@@ -1756,7 +1839,17 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     fn walk_return_statement(&mut self, it: &'p ReturnStatement<'a>) {
         if let Some(arg) = &it.argument {
             self.walk_expression(arg);
-            let val = self.eval(arg, 0);
+            // Fast path: `return fetch(...)` when `fetch` is not shadowed locally always evaluates to `Val::Unknown`.
+            let is_global_fetch_call = matches!(
+                arg,
+                Expression::CallExpression(c)
+                    if matches!(unwrap_callee(&c.callee), Expression::Identifier(id) if id.name == "fetch")
+            ) && self.lookup_fn("fetch").is_none();
+            let val = if is_global_fetch_call {
+                Val::Unknown
+            } else {
+                self.eval(arg, 0)
+            };
             self.record_return(val);
         }
     }
@@ -1864,7 +1957,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         match decl {
             Declaration::VariableDeclaration(d) => {
                 for item in &d.declarations {
-                    self.walk_variable_declarator(item);
+                    self.walk_variable_declarator(item, true);
                 }
             }
             Declaration::FunctionDeclaration(f) => self.walk_function(f),
@@ -1884,7 +1977,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     match init {
                         ForStatementInit::VariableDeclaration(decl) => {
                             for d in &decl.declarations {
-                                self.walk_variable_declarator(d);
+                                self.walk_variable_declarator(d, false);
                             }
                         }
                         other => {
@@ -1944,7 +2037,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             }
             Statement::VariableDeclaration(d) => {
                 for item in &d.declarations {
-                    self.walk_variable_declarator(item);
+                    self.walk_variable_declarator(item, true);
                 }
             }
             Statement::FunctionDeclaration(f) => self.walk_function(f),
@@ -2002,6 +2095,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     fn walk_expression(&mut self, expr: &'p Expression<'a>) {
         match expr {
             Expression::CallExpression(call) => {
+                if let Some(ast) = &mut self.ast {
+                    ast.inspect_call_expression(call);
+                }
                 self.inspect_call(call);
                 self.walk_expression(&call.callee);
                 for arg in &call.arguments {
@@ -2009,6 +2105,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 }
             }
             Expression::NewExpression(n) => {
+                if let Some(ast) = &mut self.ast {
+                    ast.inspect_new_expression(n);
+                }
                 self.walk_expression(&n.callee);
                 for arg in &n.arguments {
                     self.walk_argument(arg);
@@ -2036,6 +2135,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             Expression::ParenthesizedExpression(p) => self.walk_expression(&p.expression),
             Expression::ChainExpression(c) => match &c.expression {
                 ChainElement::CallExpression(call) => {
+                    if let Some(ast) = &mut self.ast {
+                        ast.inspect_call_expression(call);
+                    }
                     self.inspect_call(call);
                     self.walk_expression(&call.callee);
                     for arg in &call.arguments {
@@ -2163,6 +2265,26 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         if let Some(inner) = expr.as_expression() {
             self.walk_expression(inner);
         }
+    }
+}
+
+fn intern_http_method(raw: &str) -> Cow<'static, str> {
+    if raw.eq_ignore_ascii_case("GET") {
+        Cow::Borrowed("GET")
+    } else if raw.eq_ignore_ascii_case("POST") {
+        Cow::Borrowed("POST")
+    } else if raw.eq_ignore_ascii_case("PUT") {
+        Cow::Borrowed("PUT")
+    } else if raw.eq_ignore_ascii_case("PATCH") {
+        Cow::Borrowed("PATCH")
+    } else if raw.eq_ignore_ascii_case("DELETE") {
+        Cow::Borrowed("DELETE")
+    } else if raw.eq_ignore_ascii_case("HEAD") {
+        Cow::Borrowed("HEAD")
+    } else if raw.eq_ignore_ascii_case("OPTIONS") {
+        Cow::Borrowed("OPTIONS")
+    } else {
+        Cow::Owned(raw.to_ascii_uppercase())
     }
 }
 
