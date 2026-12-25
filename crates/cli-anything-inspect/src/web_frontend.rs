@@ -65,7 +65,7 @@ impl Default for WebFrontendCrawlConfig {
     fn default() -> Self {
         Self {
             max_bundles: 48,
-            max_bundle_bytes: 4 * 1024 * 1024,
+            max_bundle_bytes: 12 * 1024 * 1024,
             max_total_bundle_bytes: DEFAULT_MAX_TOTAL_BUNDLE_BYTES,
             max_crawl_duration_ms: DEFAULT_MAX_CRAWL_DURATION_MS,
         }
@@ -216,6 +216,7 @@ pub trait WebFetcher {
 
 const CURL_STATUS_MARKER: &str = "\n__CLI_ANYTHING_HTTP_STATUS__:";
 const CURL_CTYPE_MARKER: &str = "\n__CLI_ANYTHING_CONTENT_TYPE__:";
+const CURL_EFFECTIVE_URL_MARKER: &str = "\n__CLI_ANYTHING_EFFECTIVE_URL__:";
 
 /// Standard `curl`-backed [`WebFetcher`] using `User-Agent: cli-anything/0.1`.
 ///
@@ -236,6 +237,8 @@ impl WebFetcher for CurlWebFetcher {
         cmd.args([
             "-sS",
             "-L",
+            "-b",
+            "",
             "--compressed",
             "--max-time",
             &timeout_secs.max(1).to_string(),
@@ -244,7 +247,7 @@ impl WebFetcher for CurlWebFetcher {
             "-A",
             "cli-anything/0.1",
             "-w",
-            "\n__CLI_ANYTHING_HTTP_STATUS__:%{http_code}\n__CLI_ANYTHING_CONTENT_TYPE__:%{content_type}",
+            "\n__CLI_ANYTHING_HTTP_STATUS__:%{http_code}\n__CLI_ANYTHING_CONTENT_TYPE__:%{content_type}\n__CLI_ANYTHING_EFFECTIVE_URL__:%{url_effective}",
         ]);
         if let Some(accept_val) = accept {
             cmd.args(["-H", &format!("Accept: {accept_val}")]);
@@ -268,7 +271,7 @@ impl WebFetcher for CurlWebFetcher {
             ));
         }
 
-        let (body_part, status_and_ctype) = raw_stdout
+        let (body_part, status_and_rest) = raw_stdout
             .rsplit_once(CURL_STATUS_MARKER)
             .ok_or_else(|| {
                 ToolError::new(
@@ -276,6 +279,21 @@ impl WebFetcher for CurlWebFetcher {
                     format!("malformed curl response metadata for '{url}'"),
                 )
             })?;
+
+        let (status_and_ctype, effective_url) = match status_and_rest
+            .split_once(CURL_EFFECTIVE_URL_MARKER)
+        {
+            Some((prefix, eff)) => {
+                let trimmed = eff.trim();
+                let resolved = if trimmed.is_empty() {
+                    url.to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                (prefix, resolved)
+            }
+            None => (status_and_rest, url.to_string()),
+        };
 
         let (status_str, ctype_opt) = match status_and_ctype.split_once(CURL_CTYPE_MARKER) {
             Some((st, ct)) => {
@@ -309,10 +327,10 @@ impl WebFetcher for CurlWebFetcher {
             ));
         }
 
-        check_bot_challenge_with_ctype(url, status, ctype_opt.as_deref(), body_part)?;
+        check_bot_challenge_with_ctype(&effective_url, status, ctype_opt.as_deref(), body_part)?;
 
         Ok(WebResponse {
-            url: url.to_string(),
+            url: effective_url,
             status,
             content_type: ctype_opt,
             body: body_part.to_string(),
@@ -1183,7 +1201,17 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     let crawl_start = Instant::now();
     let crawl_cfg = opts.crawl_config();
 
-    let parsed_entry = url::Url::parse(entry_url).map_err(|e| {
+    let remaining_timeout_secs = || -> u64 {
+        let elapsed_ms = u64::try_from(crawl_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let rem_secs = crawl_cfg
+            .max_crawl_duration_ms
+            .saturating_sub(elapsed_ms)
+            .div_ceil(1000)
+            .max(1);
+        opts.timeout_secs.min(rem_secs).max(1)
+    };
+
+    let mut parsed_entry = url::Url::parse(entry_url).map_err(|e| {
         ToolError::new(
             ErrorKind::Usage,
             format!("invalid web URL '{entry_url}': {e}"),
@@ -1196,17 +1224,26 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         ));
     }
 
-    let entry_origin = parsed_entry.origin().ascii_serialization();
-    let entry_host = parsed_entry.host_str().unwrap_or_default().to_ascii_lowercase();
-
     let html_resp = fetcher.fetch(
         entry_url,
         Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
         crawl_cfg.max_bundle_bytes,
-        opts.timeout_secs,
+        remaining_timeout_secs(),
     )?;
+    let effective_entry_url = if !html_resp.url.is_empty()
+        && let Ok(eff) = url::Url::parse(&html_resp.url)
+        && matches!(eff.scheme(), "http" | "https")
+    {
+        parsed_entry = eff;
+        html_resp.url.as_str()
+    } else {
+        entry_url
+    };
+    let entry_origin = parsed_entry.origin().ascii_serialization();
+    let entry_host = parsed_entry.host_str().unwrap_or_default().to_ascii_lowercase();
+
     check_bot_challenge_with_ctype(
-        entry_url,
+        effective_entry_url,
         html_resp.status,
         html_resp.content_type.as_deref(),
         &html_resp.body,
@@ -1219,7 +1256,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     }
 
     // Route-split apps load most API clients from other pages' chunks.
-    let mut pages = vec![(entry_url.to_string(), html_resp.body.clone())];
+    let mut pages = vec![(effective_entry_url.to_string(), html_resp.body.clone())];
     for raw in &opts.extra_pages {
         let page = parsed_entry
             .join(raw)
@@ -1235,7 +1272,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             page.as_str(),
             Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
             crawl_cfg.max_bundle_bytes,
-            opts.timeout_secs,
+            remaining_timeout_secs(),
         )?;
         check_bot_challenge_with_ctype(
             page.as_str(),
@@ -1249,7 +1286,12 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                 format!("page '{page}' returned HTTP {}", resp.status),
             ));
         }
-        pages.push((page.to_string(), resp.body));
+        let eff_page = if resp.url.is_empty() {
+            page.to_string()
+        } else {
+            resp.url
+        };
+        pages.push((eff_page, resp.body));
     }
 
     let hydration = extract_web_hydration(&html_resp.body);
@@ -1377,7 +1419,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             wp_root,
             Some("application/json"),
             crawl_cfg.max_bundle_bytes,
-            opts.timeout_secs,
+            remaining_timeout_secs(),
         ) && (200..300).contains(&resp.status)
         {
             let (routes, _has_app_pw) = parse_wp_json_routes(wp_root, &resp.body);
@@ -1391,7 +1433,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                 &v2_url,
                 Some("application/json"),
                 crawl_cfg.max_bundle_bytes,
-                opts.timeout_secs,
+                remaining_timeout_secs(),
             ) && (200..300).contains(&resp.status)
             {
                 let (routes, _has_app_pw) = parse_wp_json_routes(wp_root, &resp.body);
@@ -1562,7 +1604,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             &bundle_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
             per_fetch_max_bytes,
-            opts.timeout_secs,
+            remaining_timeout_secs(),
         ) {
             Ok(r) => r,
             Err(err) if err.kind == ErrorKind::BotChallengeRequired => {
@@ -1617,7 +1659,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             &chunk_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
             per_fetch_max_bytes,
-            opts.timeout_secs,
+            remaining_timeout_secs(),
         ) {
             Ok(r) => r,
             Err(_) => continue,
@@ -1653,7 +1695,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             &bundle_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
             per_fetch_max_bytes,
-            opts.timeout_secs,
+            remaining_timeout_secs(),
         ) {
             Ok(r) => r,
             Err(_) => continue,
@@ -5613,5 +5655,51 @@ const cross="https://api.acme.test/v1/status";
         assert!(pairs.contains(&("POST", "/wp-json/wp/v2/posts")));
         assert!(pairs.contains(&("GET", "/wp-json/wp/v2/posts/{id}")));
         assert!(pairs.contains(&("DELETE", "/wp-json/wp/v2/posts/{id}")));
+    }
+
+    #[test]
+    fn effective_redirect_url_resolves_relative_scripts_and_origin() {
+        assert_eq!(WebFrontendCrawlConfig::default().max_bundle_bytes, 12 * 1024 * 1024);
+
+        struct RedirectFetcher;
+        impl WebFetcher for RedirectFetcher {
+            fn fetch(
+                &self,
+                url: &str,
+                _accept: Option<&str>,
+                _max_bytes: usize,
+                _timeout_secs: u64,
+            ) -> Result<WebResponse, ToolError> {
+                if url == "https://apex.example" {
+                    Ok(WebResponse {
+                        url: "https://www.apex.example/en/".to_string(),
+                        status: 200,
+                        content_type: Some("text/html".to_string()),
+                        body: r#"<!doctype html><html><head><script src="assets/app.js"></script></head></html>"#.to_string(),
+                    })
+                } else if url == "https://www.apex.example/en/assets/app.js" {
+                    Ok(WebResponse {
+                        url: url.to_string(),
+                        status: 200,
+                        content_type: Some("application/javascript".to_string()),
+                        body: r#"export async function load() { return fetch("/api/v1/catalog"); }"#.to_string(),
+                    })
+                } else {
+                    Err(ToolError::new(ErrorKind::Network, format!("unexpected url {url}")))
+                }
+            }
+        }
+
+        let report = inspect_web_frontend_with(
+            "https://apex.example",
+            &WebFrontendOptions::default(),
+            &RedirectFetcher,
+        )
+        .unwrap();
+        assert_eq!(
+            report.bundles_fetched,
+            vec!["https://www.apex.example/en/assets/app.js".to_string()]
+        );
+        assert!(report.endpoints.iter().any(|e| e.path == "/api/v1/catalog"));
     }
 }
