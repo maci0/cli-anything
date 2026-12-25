@@ -6,12 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
 bzip2-rs.workspace = true
 cli-anything-evidence.workspace = true
 cli-anything-ir.workspace = true
 cli-anything-wire.workspace = true
 flate2.workspace = true
 lzma-rust2.workspace = true
+memchr.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true
 oxc_ast_visit.workspace = true

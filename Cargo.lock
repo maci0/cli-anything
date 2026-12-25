@@ -302,12 +302,14 @@ dependencies = [
 name = "cli-anything-inspect"
 version = "0.6.0"
 dependencies = [
+ "aho-corasick",
  "bzip2-rs",
  "cli-anything-evidence",
  "cli-anything-ir",
  "cli-anything-wire",
  "flate2",
  "lzma-rust2",
+ "memchr",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -350,6 +352,7 @@ dependencies = [
  "cli-anything-evidence",
  "cli-anything-ir",
  "flate2",
+ "memchr",
  "rcgen",
  "regex",
  "serde",

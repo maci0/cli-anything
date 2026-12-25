@@ -3103,6 +3103,125 @@ pub fn inspect_native_binary_bytes(
     })
 }
 
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(K);
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for &b in rem {
+                tail = (tail << 8) | u64::from(b);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+
+#[inline]
+fn is_printable_ascii(b: u8) -> bool {
+    (0x20..=0x7e).contains(&b)
+}
+
+#[inline]
+fn all_printable_ascii_u64(w: u64) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO: u64 = 0x2020_2020_2020_2020;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    (w & HI) == 0 && (w.wrapping_sub(LO) & HI) == 0 && (w.wrapping_add(ONE) & HI) == 0
+}
+
+#[inline]
+fn expand_printable_ascii_bounds(bytes: &[u8], pivot: usize) -> (usize, usize) {
+    let len = bytes.len();
+    let mut start = pivot;
+    while start >= 8 {
+        let s = start - 8;
+        let w = u64::from_ne_bytes([
+            bytes[s],
+            bytes[s + 1],
+            bytes[s + 2],
+            bytes[s + 3],
+            bytes[s + 4],
+            bytes[s + 5],
+            bytes[s + 6],
+            bytes[s + 7],
+        ]);
+        if all_printable_ascii_u64(w) {
+            start = s;
+        } else {
+            break;
+        }
+    }
+    while start > 0 && is_printable_ascii(bytes[start - 1]) {
+        start -= 1;
+    }
+
+    let mut end = pivot + 1;
+    while end + 8 <= len {
+        let w = u64::from_ne_bytes([
+            bytes[end],
+            bytes[end + 1],
+            bytes[end + 2],
+            bytes[end + 3],
+            bytes[end + 4],
+            bytes[end + 5],
+            bytes[end + 6],
+            bytes[end + 7],
+        ]);
+        if all_printable_ascii_u64(w) {
+            end += 8;
+        } else {
+            break;
+        }
+    }
+    while end < len && is_printable_ascii(bytes[end]) {
+        end += 1;
+    }
+    (start, end)
+}
+
+#[inline]
+fn slice_contains_oauth_endpoint_ci(slice: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = memchr::memchr(b'/', &slice[pos..]) {
+        let slash = pos + rel;
+        let rest = &slice[slash + 1..];
+        if rest.len() >= 11 && rest[..5].eq_ignore_ascii_case(b"oauth") {
+            let tail = &rest[5..];
+            let after_ver = tail.strip_prefix(b"2").unwrap_or(tail);
+            if (after_ver.len() >= 10 && after_ver[..10].eq_ignore_ascii_case(b"/authorize"))
+                || (after_ver.len() >= 6 && after_ver[..6].eq_ignore_ascii_case(b"/token"))
+            {
+                return true;
+            }
+        }
+        pos = slash + 1;
+    }
+    false
+}
+
 fn scan_printable_ascii_bytes(
     scan_slice: &[u8],
     origins: &mut BTreeSet<String>,
@@ -3110,36 +3229,63 @@ fn scan_printable_ascii_bytes(
     auth_hints: &mut BTreeSet<String>,
 ) {
     const MAX_SEEN_RUNS: usize = 65_536;
-    let need_per_run_auth = scan_native_auth_hints_bytes(scan_slice, auth_hints);
-    let mut seen_runs: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
-    let mut idx = 0usize;
+    let auth_state = scan_native_auth_hints_bytes(scan_slice, auth_hints);
+    let mut has_oauth2 = auth_state.has_oauth2;
+    let mut seen_runs: std::collections::HashSet<&[u8], FxBuildHasher> =
+        std::collections::HashSet::with_hasher(FxBuildHasher::default());
     let len = scan_slice.len();
-    while idx < len {
-        // Advance to start of next printable ASCII run (0x20..=0x7e).
-        while idx < len && !(0x20..=0x7e).contains(&scan_slice[idx]) {
-            idx += 1;
+
+    // Jump directly to `b'/'` via SIMD memchr (32 bytes/cycle), expand enclosing printable
+    // ASCII bounds via 8-byte SWAR, skip past `end`, and deduplicate with FxHasher.
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(rel) = memchr::memchr(b'/', &scan_slice[pos..]) else {
+            break;
+        };
+        let (start, end) = expand_printable_ascii_bounds(scan_slice, pos + rel);
+        pos = end;
+
+        if end - start >= 4 {
+            let slice = &scan_slice[start..end];
+            if seen_runs.contains(slice) {
+                continue;
+            }
+            if seen_runs.len() < MAX_SEEN_RUNS {
+                seen_runs.insert(slice);
+            }
+            if !has_oauth2 && slice.len() >= 12 && slice_contains_oauth_endpoint_ci(slice) {
+                has_oauth2 = true;
+                auth_hints.insert("oauth2".to_string());
+            }
+            if let Ok(run) = std::str::from_utf8(slice) {
+                scan_native_binary_ascii_run(run, origins, endpoints);
+            }
         }
-        let start = idx;
-        while idx < len && (0x20..=0x7e).contains(&scan_slice[idx]) {
-            idx += 1;
-        }
-        if idx - start >= 4 {
-            let slice = &scan_slice[start..idx];
-            let has_slash = slice.contains(&b'/');
-            if has_slash || need_per_run_auth {
-                if seen_runs.contains(slice) {
+    }
+
+    let need_per_run_auth =
+        auth_state.need_bearer_pair || (!has_oauth2 && auth_state.has_auth_code);
+    if need_per_run_auth {
+        let mut seen_auth: std::collections::HashSet<&[u8], FxBuildHasher> =
+            std::collections::HashSet::with_hasher(FxBuildHasher::default());
+        let mut pos = 0usize;
+        while pos < len && auth_hints.len() < 8 {
+            let Some(rel) = memchr::memchr2(b'z', b'Z', &scan_slice[pos..]) else {
+                break;
+            };
+            let (start, end) = expand_printable_ascii_bounds(scan_slice, pos + rel);
+            pos = end;
+
+            if end - start >= 7 {
+                let slice = &scan_slice[start..end];
+                if seen_auth.contains(slice) {
                     continue;
                 }
-                if seen_runs.len() < MAX_SEEN_RUNS {
-                    seen_runs.insert(slice);
+                if seen_auth.len() < MAX_SEEN_RUNS {
+                    seen_auth.insert(slice);
                 }
                 if let Ok(run) = std::str::from_utf8(slice) {
-                    if has_slash {
-                        scan_native_binary_ascii_run(run, origins, endpoints);
-                    }
-                    if need_per_run_auth {
-                        scan_native_auth_hints(run, auth_hints);
-                    }
+                    scan_native_auth_hints(run, auth_hints);
                 }
             }
         }
@@ -3159,10 +3305,7 @@ fn scan_pyinstaller_carchive(
     }
     // Search within the last 2 MiB of the binary (covers Authenticode trailers on Windows PE).
     let search_start = bytes.len().saturating_sub(2 * 1024 * 1024);
-    let Some(rel_cookie) = bytes[search_start..]
-        .windows(PYINSTALLER_MAGIC.len())
-        .rposition(|w| w == PYINSTALLER_MAGIC)
-    else {
+    let Some(rel_cookie) = memchr::memmem::rfind(&bytes[search_start..], PYINSTALLER_MAGIC) else {
         return;
     };
     let cookie_pos = search_start + rel_cookie;
@@ -3285,68 +3428,155 @@ fn filter_source_specific_noise(source_name: &str, endpoints: &mut BTreeSet<Stri
     }
 }
 
-/// Whole-buffer `regex::bytes::RegexSet` (Aho–Corasick literal prefilter + single-pass DFA:
-/// <https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm>) for native binary auth hints.
-/// Scans the binary once instead of invoking a matcher on every printable ASCII run.
-static NATIVE_AUTH_BYTES_SET: std::sync::LazyLock<Option<regex::bytes::RegexSet>> =
-    std::sync::LazyLock::new(|| {
-        regex::bytes::RegexSet::new([
-            r"(?i-u)x-gotify-key",                                   // 0
-            r"(?i-u)x-syncthing-api-key",                            // 1
-            r"(?i-u)x-api-key",                                      // 2
-            r"(?i-u)x-auth-token",                                   // 3
-            r"(?i-u)(?:^|[^a-z0-9_-])api-key(?:$|[^a-z0-9_-])",      // 4
-            r"(?i-u)authorization: bearer",                          // 5
-            r"(?-u)Bearer ",                                         // 6
-            r"(?i-u)authorization",                                  // 7
-            r"(?i-u)bearer",                                         // 8
-            r"(?i-u)(?:authorization: basic|www-authenticate: basic|basic realm=)", // 9
-            r"(?i-u)/oauth2?/(?:authorize|token)",                   // 10
-            r"(?i-u)oauth2",                                         // 11
-            r"(?i-u)authorization_code",                             // 12
-        ])
-        .ok()
-    });
+#[inline]
+fn is_auth_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
 
-/// Scans `bytes` once for native auth hints. Returns `true` only if a same-run pair check
-/// (`authorization`+`bearer` or `oauth2`+`authorization_code`) still needs per-run confirmation.
-fn scan_native_auth_hints_bytes(bytes: &[u8], auth_hints: &mut BTreeSet<String>) -> bool {
-    let Some(set) = NATIVE_AUTH_BYTES_SET.as_ref() else {
-        return true;
-    };
-    let m = set.matches(bytes);
-    if !m.matched_any() {
-        return false;
+struct NativeAuthScanState {
+    has_oauth2: bool,
+    need_bearer_pair: bool,
+    has_auth_code: bool,
+}
+
+/// Scans `bytes` once with SIMD `memchr3(b'-', b'z', b'Z')` for native auth hints.
+/// Avoids case-insensitive regex/NFA overhead while keeping 100% parity with all 13 patterns.
+fn scan_native_auth_hints_bytes(
+    bytes: &[u8],
+    auth_hints: &mut BTreeSet<String>,
+) -> NativeAuthScanState {
+    let len = bytes.len();
+    let mut has_gotify = false;
+    let mut has_syncthing = false;
+    let mut has_x_api_key = false;
+    let mut has_auth_token = false;
+    let mut has_api_key = false;
+    let mut has_bearer = false;
+    let mut has_auth_word = false;
+    let mut has_basic = false;
+    let mut has_auth_code = false;
+
+    for idx in memchr::memchr3_iter(b'-', b'z', b'Z', bytes) {
+        if bytes[idx] == b'-' {
+            if idx == 0 || idx + 1 >= len {
+                continue;
+            }
+            let prev = bytes[idx - 1] | 0x20;
+            let next = bytes[idx + 1] | 0x20;
+            if prev == b'i' && next == b'k' {
+                if (!has_syncthing || !has_x_api_key || !has_api_key)
+                    && idx >= 3
+                    && idx + 4 <= len
+                    && bytes[idx - 3..idx].eq_ignore_ascii_case(b"api")
+                    && bytes[idx + 1..idx + 4].eq_ignore_ascii_case(b"key")
+                {
+                    let start = idx - 3;
+                    let end = idx + 4;
+                    if !has_syncthing
+                        && start >= 12
+                        && bytes[start - 12..start].eq_ignore_ascii_case(b"x-syncthing-")
+                    {
+                        has_syncthing = true;
+                    }
+                    if !has_x_api_key
+                        && start >= 2
+                        && bytes[start - 2..start].eq_ignore_ascii_case(b"x-")
+                    {
+                        has_x_api_key = true;
+                    }
+                    if !has_api_key
+                        && (start == 0 || !is_auth_ident_byte(bytes[start - 1]))
+                        && (end == len || !is_auth_ident_byte(bytes[end]))
+                    {
+                        has_api_key = true;
+                    }
+                }
+            } else if prev == b'x' {
+                let tail = &bytes[idx + 1..];
+                if !has_gotify
+                    && next == b'g'
+                    && tail.len() >= 10
+                    && tail[..10].eq_ignore_ascii_case(b"gotify-key")
+                {
+                    has_gotify = true;
+                } else if !has_auth_token
+                    && next == b'a'
+                    && tail.len() >= 10
+                    && tail[..10].eq_ignore_ascii_case(b"auth-token")
+                {
+                    has_auth_token = true;
+                }
+            } else if !has_basic
+                && prev == b'w'
+                && next == b'a'
+                && idx >= 3
+                && idx + 20 <= len
+                && bytes[idx - 3..idx].eq_ignore_ascii_case(b"www")
+                && bytes[idx + 1..idx + 20].eq_ignore_ascii_case(b"authenticate: basic")
+            {
+                has_basic = true;
+            }
+        } else if (!has_auth_word || !has_bearer || !has_basic || !has_auth_code)
+            && idx >= 7
+            && idx + 6 <= len
+            && (bytes[idx - 1] | 0x20) == b'i'
+            && (bytes[idx + 1] | 0x20) == b'a'
+            && bytes[idx - 7..idx].eq_ignore_ascii_case(b"authori")
+            && bytes[idx + 1..idx + 6].eq_ignore_ascii_case(b"ation")
+        {
+            has_auth_word = true;
+            let tail = &bytes[idx + 6..];
+            if !has_bearer && tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b": bearer") {
+                has_bearer = true;
+            } else if !has_basic && tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b": basic") {
+                has_basic = true;
+            } else if !has_auth_code && tail.len() >= 5 && tail[..5].eq_ignore_ascii_case(b"_code")
+            {
+                has_auth_code = true;
+            }
+        }
     }
-    if m.matched(0) {
+
+    if !has_bearer && memchr::memmem::find(bytes, b"Bearer ").is_some() {
+        has_bearer = true;
+    }
+
+    if !has_basic {
+        for eq_idx in memchr::memchr_iter(b'=', bytes) {
+            if eq_idx >= 11 && bytes[eq_idx - 11..eq_idx].eq_ignore_ascii_case(b"basic realm") {
+                has_basic = true;
+                break;
+            }
+        }
+    }
+
+    if has_gotify {
         auth_hints.insert("header:X-Gotify-Key".to_string());
     }
-    if m.matched(1) {
+    if has_syncthing {
         auth_hints.insert("header:X-Syncthing-API-Key".to_string());
     }
-    if m.matched(2) {
+    if has_x_api_key {
         auth_hints.insert("header:X-API-Key".to_string());
     }
-    if m.matched(3) {
+    if has_auth_token {
         auth_hints.insert("header:X-Auth-Token".to_string());
     }
-    if m.matched(4) {
+    if has_api_key {
         auth_hints.insert("header:api-key".to_string());
     }
-    let has_bearer = m.matched(5) || m.matched(6);
     if has_bearer {
         auth_hints.insert("bearer".to_string());
     }
-    if m.matched(9) {
+    if has_basic {
         auth_hints.insert("basic".to_string());
     }
-    let has_oauth2 = m.matched(10);
-    if has_oauth2 {
-        auth_hints.insert("oauth2".to_string());
+
+    NativeAuthScanState {
+        has_oauth2: auth_hints.contains("oauth2"),
+        need_bearer_pair: !has_bearer && has_auth_word,
+        has_auth_code,
     }
-    let need_bearer_pair = !has_bearer && m.matched(7) && m.matched(8);
-    let need_oauth_pair = !has_oauth2 && m.matched(11) && m.matched(12);
-    need_bearer_pair || need_oauth_pair
 }
 
 /// Single-pass `RegexSet` (Aho–Corasick literal prefilter + multi-pattern DFA:
@@ -6844,20 +7074,62 @@ fn scan_tauri_text(text: &str, assume_tauri: bool, commands: &mut BTreeSet<Strin
     marker
 }
 
-static TAURI_MARKER_BYTES_SET: std::sync::LazyLock<Option<regex::bytes::RegexSet>> =
+fn has_tauri_marker_bytes(bytes: &[u8]) -> bool {
+    static F_DUNDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"__"));
+    static F_IPC: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"ipc"));
+    static F_TAURI_LO: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"tauri"));
+
+    for pos in F_DUNDER.find_iter(bytes) {
+        let rest = &bytes[pos..];
+        if rest.starts_with(b"__cmd__")
+            || rest.starts_with(b"__TAURI__")
+            || rest.starts_with(b"__TAURI_INTERNALS__")
+        {
+            return true;
+        }
+    }
+    for pos in F_IPC.find_iter(bytes) {
+        let rest = &bytes[pos..];
+        if rest.starts_with(b"ipc://localhost") || rest.starts_with(b"ipc.localhost") {
+            return true;
+        }
+    }
+    for pos in F_TAURI_LO.find_iter(bytes) {
+        let rest = &bytes[pos..];
+        if rest.starts_with(b"tauri://")
+            || rest.starts_with(b"tauri_runtime")
+            || (pos >= 1 && bytes[pos - 1] == b'@' && rest.starts_with(b"tauri-apps/"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+static TAURI_RUN_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
     std::sync::LazyLock::new(|| {
-        regex::bytes::RegexSet::new([
-            r"(?-u)__cmd__",
-            r"(?-u)__TAURI__",
-            r"(?-u)__TAURI_INTERNALS__",
-            r"(?-u)ipc://localhost",
-            r"(?-u)ipc\.localhost",
-            r"(?-u)tauri://",
-            r"(?-u)@tauri-apps/",
-            r"(?-u)tauri_runtime",
+        aho_corasick::AhoCorasick::new([
+            b"__cmd__".as_slice(),
+            b"__TAURI__".as_slice(),
+            b"__TAURI_INTERNALS__".as_slice(),
+            b"ipc://localhost".as_slice(),
+            b"ipc.localhost".as_slice(),
+            b"tauri://".as_slice(),
+            b"@tauri-apps/".as_slice(),
+            b"tauri_runtime".as_slice(),
+            b"invoke(".as_slice(),
+            b"invoke (".as_slice(),
         ])
         .ok()
     });
+
+#[inline]
+fn is_tauri_run_byte(b: u8) -> bool {
+    (0x20..=0x7e).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t')
+}
 
 fn scan_tauri_bytes(bytes: &[u8], commands: &mut BTreeSet<String>) -> bool {
     scan_tauri_bytes_with_marker(bytes, false, commands)
@@ -6868,43 +7140,48 @@ fn scan_tauri_bytes_with_marker(
     assume_tauri: bool,
     commands: &mut BTreeSet<String>,
 ) -> bool {
-    if !assume_tauri
-        && let Some(set) = TAURI_MARKER_BYTES_SET.as_ref()
-        && !set.is_match(bytes)
-    {
+    if !assume_tauri && !has_tauri_marker_bytes(bytes) {
         return false;
     }
     let mut found_marker = assume_tauri;
     let mut deferred_runs: Vec<&str> = Vec::new();
-    let mut idx = 0usize;
     let len = bytes.len();
 
-    while idx < len {
-        while idx < len && !(0x20..=0x7e).contains(&bytes[idx]) && !matches!(bytes[idx], b'\n' | b'\r' | b'\t') {
-            idx += 1;
-        }
-        let start = idx;
-        while idx < len && ((0x20..=0x7e).contains(&bytes[idx]) || matches!(bytes[idx], b'\n' | b'\r' | b'\t')) {
-            idx += 1;
-        }
-        if idx - start >= 6
-            && let Ok(run) = std::str::from_utf8(&bytes[start..idx])
-        {
-            if has_tauri_marker(run) {
-                found_marker = true;
+    if let Some(ac) = TAURI_RUN_AC.as_ref() {
+        let mut pos = 0usize;
+        while pos < len {
+            let Some(m) = ac.find(&bytes[pos..]) else {
+                break;
+            };
+            let mut start = pos + m.start();
+            while start > 0 && is_tauri_run_byte(bytes[start - 1]) {
+                start -= 1;
             }
-            if run.contains("__cmd__")
-                || run.contains("__TAURI__")
-                || run.contains("__TAURI_INTERNALS__")
-                || run.contains("ipc://localhost")
-                || run.contains("ipc.localhost")
+            let mut end = pos + m.end();
+            while end < len && is_tauri_run_byte(bytes[end]) {
+                end += 1;
+            }
+            pos = end;
+
+            if end - start >= 6
+                && let Ok(run) = std::str::from_utf8(&bytes[start..end])
             {
-                scan_tauri_text(run, found_marker, commands);
-            } else if run.contains("invoke(") || run.contains("invoke (") {
-                if found_marker {
-                    scan_tauri_text(run, true, commands);
-                } else if deferred_runs.len() < 1024 {
-                    deferred_runs.push(run);
+                if has_tauri_marker(run) {
+                    found_marker = true;
+                }
+                if run.contains("__cmd__")
+                    || run.contains("__TAURI__")
+                    || run.contains("__TAURI_INTERNALS__")
+                    || run.contains("ipc://localhost")
+                    || run.contains("ipc.localhost")
+                {
+                    scan_tauri_text(run, found_marker, commands);
+                } else if run.contains("invoke(") || run.contains("invoke (") {
+                    if found_marker {
+                        scan_tauri_text(run, true, commands);
+                    } else if deferred_runs.len() < 1024 {
+                        deferred_runs.push(run);
+                    }
                 }
             }
         }
@@ -6919,6 +7196,18 @@ fn scan_tauri_bytes_with_marker(
     found_marker
 }
 
+static EMBEDDED_STREAM_MAGIC_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
+    std::sync::LazyLock::new(|| {
+        aho_corasick::AhoCorasick::new([
+            b"\x1f\x8b\x08".as_slice(),
+            b"\x78\x9c".as_slice(),
+            b"\x78\xda".as_slice(),
+            b"\x28\xb5\x2f\xfd".as_slice(),
+            b"\xfd\x37\x7a\x58\x5a\x00".as_slice(),
+        ])
+        .ok()
+    });
+
 /// Bounded scan for embedded gzip (`\x1f\x8b\x08`) and zlib (`\x78\x9c`/`\x78\xda`) streams inside
 /// a binary or container image (SquashFS, UDIF DMG, Tauri embedded frontend).
 fn scan_embedded_compressed_streams<F>(bytes: &[u8], max_total_bytes: usize, mut on_chunk: F) -> usize
@@ -6927,6 +7216,9 @@ where
 {
     let scan_len = bytes.len().min(MAX_EMBEDDED_CONTAINER_SCAN_BYTES);
     let slice = &bytes[..scan_len];
+    let Some(magic_ac) = EMBEDDED_STREAM_MAGIC_AC.as_ref() else {
+        return 0;
+    };
     let mut idx = 0usize;
     let mut total_decompressed = 0usize;
     let mut streams_found = 0usize;
@@ -6940,14 +7232,17 @@ where
             break;
         }
 
-        let is_gzip = slice.get(idx..idx + 3) == Some(&[0x1f, 0x8b, 0x08]);
-        let is_zlib = slice[idx] == 0x78 && matches!(slice[idx + 1], 0x9c | 0xda);
-        let is_zstd = slice.get(idx..idx + 4) == Some(&[0x28, 0xb5, 0x2f, 0xfd]);
-        let is_xz = slice.get(idx..idx + 6) == Some(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
-        if !is_gzip && !is_zlib && !is_zstd && !is_xz {
-            idx += 1;
-            continue;
+        let Some(m) = magic_ac.find(&slice[idx..]) else {
+            break;
+        };
+        idx += m.start();
+        if idx + 2 >= slice.len() {
+            break;
         }
+        let pat = m.pattern().as_usize();
+        let is_gzip = pat == 0;
+        let is_zstd = pat == 3;
+        let is_xz = pat == 4;
 
         attempts += 1;
         let cap = (max_total_bytes - total_decompressed).min(MAX_EMBEDDED_STREAM_DECOMPRESSED_BYTES);
@@ -8205,7 +8500,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// Inspects a Linux `.AppImage` bundle (Type 2 ELF+SquashFS `hsqs`/`sqsh` or Type 1 ELF+ISO9660

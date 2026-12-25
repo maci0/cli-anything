@@ -3,27 +3,103 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::hash::{Hash, Hasher};
+use std::sync::{LazyLock, Mutex};
 
-static UUID_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").ok()
-});
+#[derive(Clone)]
+enum CustomPattern {
+    Literal(String),
+    Regex(Regex),
+}
 
-static TIMESTAMP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})").ok()
-});
+impl CustomPattern {
+    fn compile(pattern: &str) -> Option<Self> {
+        if is_plain_ascii_literal(pattern) && !pattern.is_empty() {
+            Some(Self::Literal(pattern.to_string()))
+        } else {
+            Regex::new(pattern).ok().map(Self::Regex)
+        }
+    }
+
+    fn replace_all<'a>(&self, input: &'a str, replacement: &str) -> Cow<'a, str> {
+        match self {
+            Self::Literal(needle) => replace_literal_cow(input, needle, replacement),
+            Self::Regex(re) => re.replace_all(input, replacement),
+        }
+    }
+}
+
+#[inline]
+fn is_plain_ascii_literal(s: &str) -> bool {
+    s.bytes().all(|b| {
+        b.is_ascii()
+            && !matches!(
+                b,
+                b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|' | b'^' | b'$'
+            )
+    })
+}
+
+fn replace_literal_cow<'a>(input: &'a str, needle: &str, replacement: &str) -> Cow<'a, str> {
+    let haystack = input.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    let Some(first) = memchr::memmem::find(haystack, needle_bytes) else {
+        return Cow::Borrowed(input);
+    };
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut pos = first;
+    loop {
+        out.push_str(&input[cursor..pos]);
+        out.push_str(replacement);
+        cursor = pos + needle_bytes.len();
+        match memchr::memmem::find(&haystack[cursor..], needle_bytes) {
+            Some(rel) => pos = cursor + rel,
+            None => break,
+        }
+    }
+    out.push_str(&input[cursor..]);
+    Cow::Owned(out)
+}
+
+const CUSTOM_REGEX_CACHE_LIMIT: usize = 256;
+
+static CUSTOM_PATTERN_CACHE: LazyLock<Mutex<HashMap<String, Option<CustomPattern>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn get_or_compile_custom(pattern: &str) -> Option<CustomPattern> {
+    if let Ok(mut cache) = CUSTOM_PATTERN_CACHE.lock() {
+        if let Some(entry) = cache.get(pattern) {
+            return entry.clone();
+        }
+        let compiled = CustomPattern::compile(pattern);
+        if cache.len() >= CUSTOM_REGEX_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), compiled.clone());
+        compiled
+    } else {
+        CustomPattern::compile(pattern)
+    }
+}
 
 struct CompiledNormalizer<'a> {
     cfg: &'a NormalizerConfig,
-    custom: Vec<(Regex, String)>,
+    custom: Vec<(CustomPattern, String)>,
 }
 
 impl<'a> CompiledNormalizer<'a> {
     fn new(cfg: &'a NormalizerConfig) -> Self {
+        if cfg.custom_regexes.is_empty() {
+            return Self {
+                cfg,
+                custom: Vec::new(),
+            };
+        }
         let mut custom = Vec::with_capacity(cfg.custom_regexes.len());
         for (name, pattern) in &cfg.custom_regexes {
-            if let Ok(re) = Regex::new(pattern) {
-                custom.push((re, format!("<{name}>")));
+            if let Some(pat) = get_or_compile_custom(pattern) {
+                custom.push((pat, format!("<{name}>")));
             }
         }
         Self { cfg, custom }
@@ -56,20 +132,6 @@ impl Default for NormalizerConfig {
         }
     }
 }
-
-const VOLATILE_HEADERS: &[&str] = &[
-    "date",
-    "x-request-id",
-    "x-trace-id",
-    "cf-ray",
-    "x-amzn-trace-id",
-    "age",
-    "via",
-    "server-timing",
-    "content-length",
-    "host",
-    "connection",
-];
 
 /// Classified wire diff mismatch kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,16 +203,18 @@ pub fn diff_exchanges(
             });
         }
 
-        let exp_target = normalize_target(&exp.request.url, &norm);
-        let act_target = normalize_target(&act.request.url, &norm);
-        if exp_target != act_target {
-            findings.push(WireDiffFinding {
-                exchange_index: i,
-                category: WireDiffCategory::UrlOrQueryMismatch,
-                location: "request.target".to_string(),
-                expected: exp_target,
-                actual: act_target,
-            });
+        if exp.request.url != act.request.url {
+            let exp_target = normalize_target(&exp.request.url, &norm);
+            let act_target = normalize_target(&act.request.url, &norm);
+            if exp_target != act_target {
+                findings.push(WireDiffFinding {
+                    exchange_index: i,
+                    category: WireDiffCategory::UrlOrQueryMismatch,
+                    location: "request.target".to_string(),
+                    expected: exp_target,
+                    actual: act_target,
+                });
+            }
         }
 
         if exp.request.protocol != act.request.protocol {
@@ -242,18 +306,54 @@ fn normalize_target(raw_url: &str, norm: &CompiledNormalizer<'_>) -> String {
     }
 }
 
+#[inline]
+fn is_volatile_header(name: &str) -> bool {
+    match name.len() {
+        3 => name.eq_ignore_ascii_case("age") || name.eq_ignore_ascii_case("via"),
+        4 => name.eq_ignore_ascii_case("date") || name.eq_ignore_ascii_case("host"),
+        6 => name.eq_ignore_ascii_case("cf-ray"),
+        10 => name.eq_ignore_ascii_case("x-trace-id") || name.eq_ignore_ascii_case("connection"),
+        12 => name.eq_ignore_ascii_case("x-request-id"),
+        13 => name.eq_ignore_ascii_case("server-timing"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        15 => name.eq_ignore_ascii_case("x-amzn-trace-id"),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AsciiCi<'a>(&'a str);
+
+impl PartialEq for AsciiCi<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for AsciiCi<'_> {}
+
+impl Hash for AsciiCi<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for &b in self.0.as_bytes() {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+        state.write_u8(0xff);
+    }
+}
+
 fn filter_headers<'a>(
     list: &'a [OrderedHeader],
     cfg: &NormalizerConfig,
 ) -> Vec<&'a OrderedHeader> {
-    list.iter()
-        .filter(|h| {
-            !(cfg.volatile_headers
-                && VOLATILE_HEADERS
-                    .iter()
-                    .any(|v| h.name.eq_ignore_ascii_case(v)))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(list.len());
+    for h in list {
+        if !(cfg.volatile_headers && is_volatile_header(&h.name)) {
+            out.push(h);
+        }
+    }
+    out
 }
 
 fn diff_headers(
@@ -265,23 +365,73 @@ fn diff_headers(
     findings: &mut Vec<WireDiffFinding>,
 ) {
     let cfg = norm.cfg;
+
+    // Zero-allocation fast path when expected and actual headers have identical length,
+    // no volatile headers (or both skip the same indices), distinct names, and matching values.
+    if expected.len() == actual.len() && !cfg.volatile_headers {
+        let all_match_in_order = expected.iter().zip(actual.iter()).all(|(e, a)| {
+            let name_ok = if cfg.strict_header_casing {
+                e.name == a.name
+            } else {
+                e.name.eq_ignore_ascii_case(&a.name)
+            };
+            name_ok
+                && (e.value == a.value
+                    || normalize_text_cow(&e.value, norm) == normalize_text_cow(&a.value, norm))
+        });
+        if all_match_in_order {
+            let has_dup = expected.len() > 1
+                && (1..expected.len()).any(|i| {
+                    expected[..i]
+                        .iter()
+                        .any(|prev| prev.name.eq_ignore_ascii_case(&expected[i].name))
+                });
+            if !has_dup {
+                return;
+            }
+        }
+    }
+
     let exp = filter_headers(expected, cfg);
     let act = filter_headers(actual, cfg);
 
-    // Index actual headers by lowercase name (first occurrence wins, matching `.iter().find`).
-    let mut act_by_lower: HashMap<String, &OrderedHeader> = HashMap::with_capacity(act.len());
-    for ah in &act {
-        act_by_lower
-            .entry(ah.name.to_ascii_lowercase())
-            .or_insert(*ah);
+    // Zero-HashMap fast path when filtered headers match in order and have distinct names.
+    if exp.len() == act.len() {
+        let all_match_in_order = exp.iter().zip(act.iter()).all(|(e, a)| {
+            let name_ok = if cfg.strict_header_casing {
+                e.name == a.name
+            } else {
+                e.name.eq_ignore_ascii_case(&a.name)
+            };
+            name_ok
+                && (e.value == a.value
+                    || normalize_text_cow(&e.value, norm) == normalize_text_cow(&a.value, norm))
+        });
+        if all_match_in_order && exp.len() <= 32 {
+            let has_dup = exp.len() > 1
+                && (1..exp.len()).any(|i| {
+                    exp[..i]
+                        .iter()
+                        .any(|prev| prev.name.eq_ignore_ascii_case(&exp[i].name))
+                });
+            if !has_dup {
+                return;
+            }
+        }
     }
 
-    let mut exp_lower_set: HashSet<String> = HashSet::with_capacity(exp.len());
+    // Index actual headers by ASCII-case-insensitive name (first occurrence wins).
+    let mut act_by_lower: HashMap<AsciiCi<'_>, &OrderedHeader> = HashMap::with_capacity(act.len());
+    for &ah in &act {
+        act_by_lower.entry(AsciiCi(&ah.name)).or_insert(ah);
+    }
+
+    let mut exp_lower_set: HashSet<AsciiCi<'_>> = HashSet::with_capacity(exp.len());
     // Check missing / value / casing
-    for eh in &exp {
-        let lower = eh.name.to_ascii_lowercase();
-        let matched = act_by_lower.get(&lower).copied();
-        exp_lower_set.insert(lower);
+    for &eh in &exp {
+        let key = AsciiCi(&eh.name);
+        let matched = act_by_lower.get(&key).copied();
+        exp_lower_set.insert(key);
         match matched {
             None => findings.push(WireDiffFinding {
                 exchange_index: idx,
@@ -300,24 +450,25 @@ fn diff_headers(
                         actual: ah.name.clone(),
                     });
                 }
-                let ev = normalize_text_cow(&eh.value, norm);
-                let av = normalize_text_cow(&ah.value, norm);
-                if ev != av {
-                    findings.push(WireDiffFinding {
-                        exchange_index: idx,
-                        category: WireDiffCategory::HeaderValueMismatch,
-                        location: format!("{prefix}.{}", eh.name),
-                        expected: ev.into_owned(),
-                        actual: av.into_owned(),
-                    });
+                if eh.value != ah.value {
+                    let ev = normalize_text_cow(&eh.value, norm);
+                    let av = normalize_text_cow(&ah.value, norm);
+                    if ev != av {
+                        findings.push(WireDiffFinding {
+                            exchange_index: idx,
+                            category: WireDiffCategory::HeaderValueMismatch,
+                            location: format!("{prefix}.{}", eh.name),
+                            expected: ev.into_owned(),
+                            actual: av.into_owned(),
+                        });
+                    }
                 }
             }
         }
     }
 
-    for ah in &act {
-        let lower = ah.name.to_ascii_lowercase();
-        if !exp_lower_set.contains(&lower) {
+    for &ah in &act {
+        if !exp_lower_set.contains(&AsciiCi(&ah.name)) {
             findings.push(WireDiffFinding {
                 exchange_index: idx,
                 category: WireDiffCategory::ExtraHeader,
@@ -380,6 +531,7 @@ fn diff_bodies(
                 });
             } else if !norm.cfg.json_key_order
                 && let (Some(er), Some(ar)) = (eraw, araw)
+                && er != ar
                 && normalize_text_cow(er, norm) != normalize_text_cow(ar, norm)
             {
                 findings.push(WireDiffFinding {
@@ -395,22 +547,24 @@ fn diff_bodies(
             WireBody::Text { text: et, .. },
             WireBody::Text { text: at, .. },
         ) => {
-            let en = normalize_text_cow(et, norm);
-            let an = normalize_text_cow(at, norm);
-            if en != an {
-                findings.push(WireDiffFinding {
-                    exchange_index: idx,
-                    category: WireDiffCategory::BodyMismatch,
-                    location: location.to_string(),
-                    expected: en.into_owned(),
-                    actual: an.into_owned(),
-                });
+            if et != at {
+                let en = normalize_text_cow(et, norm);
+                let an = normalize_text_cow(at, norm);
+                if en != an {
+                    findings.push(WireDiffFinding {
+                        exchange_index: idx,
+                        category: WireDiffCategory::BodyMismatch,
+                        location: location.to_string(),
+                        expected: en.into_owned(),
+                        actual: an.into_owned(),
+                    });
+                }
             }
         }
         _ => {
             let es = serde_json::to_string(expected).unwrap_or_default();
             let as_ = serde_json::to_string(actual).unwrap_or_default();
-            if normalize_text_cow(&es, norm) != normalize_text_cow(&as_, norm) {
+            if es != as_ && normalize_text_cow(&es, norm) != normalize_text_cow(&as_, norm) {
                 findings.push(WireDiffFinding {
                     exchange_index: idx,
                     category: WireDiffCategory::BodyMismatch,
@@ -434,7 +588,7 @@ fn json_eq_normalized(
         (serde_json::Value::Bool(x), serde_json::Value::Bool(y)) => x == y,
         (serde_json::Value::Number(x), serde_json::Value::Number(y)) => x == y,
         (serde_json::Value::String(x), serde_json::Value::String(y)) => {
-            normalize_text_cow(x, norm) == normalize_text_cow(y, norm)
+            x == y || normalize_text_cow(x, norm) == normalize_text_cow(y, norm)
         }
         (serde_json::Value::Array(xs), serde_json::Value::Array(ys)) => {
             xs.len() == ys.len()
@@ -444,10 +598,23 @@ fn json_eq_normalized(
                     .all(|(x, y)| json_eq_normalized(x, y, norm))
         }
         (serde_json::Value::Object(xm), serde_json::Value::Object(ym)) => {
-            xm.len() == ym.len()
-                && xm
-                    .iter()
-                    .all(|(k, xv)| ym.get(k).is_some_and(|yv| json_eq_normalized(xv, yv, norm)))
+            if xm.len() != ym.len() {
+                return false;
+            }
+            // serde_json::Map is a sorted BTreeMap by default: lockstep zip is O(N) with zero
+            // tree lookups; fall back to ym.get(k) if preserve_order ever yields different order.
+            for ((kx, xv), (ky, yv)) in xm.iter().zip(ym.iter()) {
+                if kx == ky {
+                    if !json_eq_normalized(xv, yv, norm) {
+                        return false;
+                    }
+                } else {
+                    return xm.iter().all(|(k, v)| {
+                        ym.get(k).is_some_and(|yv2| json_eq_normalized(v, yv2, norm))
+                    });
+                }
+            }
+            true
         }
         _ => false,
     }
@@ -479,22 +646,165 @@ fn normalize_json(val: &serde_json::Value, norm: &CompiledNormalizer<'_>) -> ser
     }
 }
 
+#[inline]
+fn is_uuid_at(bytes: &[u8], start: usize) -> bool {
+    if start + 36 > bytes.len() {
+        return false;
+    }
+    let s = &bytes[start..start + 36];
+    s[8] == b'-'
+        && s[13] == b'-'
+        && s[18] == b'-'
+        && s[23] == b'-'
+        && s[0..8].iter().all(u8::is_ascii_hexdigit)
+        && s[9..13].iter().all(u8::is_ascii_hexdigit)
+        && s[14..18].iter().all(u8::is_ascii_hexdigit)
+        && s[19..23].iter().all(u8::is_ascii_hexdigit)
+        && s[24..36].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn replace_uuids_cow<'a>(input: &'a str) -> Cow<'a, str> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 36 {
+        return Cow::Borrowed(input);
+    }
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut search = 8usize;
+    while search + 28 <= bytes.len() {
+        let Some(rel) = memchr::memchr(b'-', &bytes[search..]) else {
+            break;
+        };
+        let dash = search + rel;
+        let start = dash - 8;
+        if start >= cursor && is_uuid_at(bytes, start) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..start]);
+            buf.push_str("<UUID>");
+            cursor = start + 36;
+            search = cursor + 8;
+        } else {
+            search = dash + 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+#[inline]
+fn match_timestamp_at(bytes: &[u8], start: usize) -> Option<usize> {
+    // Pattern: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})
+    if start + 20 > bytes.len() {
+        return None;
+    }
+    if bytes[start + 4] != b'-'
+        || bytes[start + 7] != b'-'
+        || bytes[start + 10] != b'T'
+        || bytes[start + 13] != b':'
+        || bytes[start + 16] != b':'
+    {
+        return None;
+    }
+    if !(bytes[start].is_ascii_digit()
+        && bytes[start + 1].is_ascii_digit()
+        && bytes[start + 2].is_ascii_digit()
+        && bytes[start + 3].is_ascii_digit()
+        && bytes[start + 5].is_ascii_digit()
+        && bytes[start + 6].is_ascii_digit()
+        && bytes[start + 8].is_ascii_digit()
+        && bytes[start + 9].is_ascii_digit()
+        && bytes[start + 11].is_ascii_digit()
+        && bytes[start + 12].is_ascii_digit()
+        && bytes[start + 14].is_ascii_digit()
+        && bytes[start + 15].is_ascii_digit()
+        && bytes[start + 17].is_ascii_digit()
+        && bytes[start + 18].is_ascii_digit())
+    {
+        return None;
+    }
+    let mut p = start + 19;
+    if p < bytes.len() && bytes[p] == b'.' {
+        p += 1;
+        if p >= bytes.len() || !bytes[p].is_ascii_digit() {
+            return None;
+        }
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+    }
+    if p >= bytes.len() {
+        return None;
+    }
+    if bytes[p] == b'Z' {
+        return Some(p + 1);
+    }
+    if (bytes[p] == b'+' || bytes[p] == b'-')
+        && p + 6 <= bytes.len()
+        && bytes[p + 1].is_ascii_digit()
+        && bytes[p + 2].is_ascii_digit()
+        && bytes[p + 3] == b':'
+        && bytes[p + 4].is_ascii_digit()
+        && bytes[p + 5].is_ascii_digit()
+    {
+        return Some(p + 6);
+    }
+    None
+}
+
+fn replace_timestamps_cow<'a>(input: &'a str) -> Cow<'a, str> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 {
+        return Cow::Borrowed(input);
+    }
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut search = 10usize;
+    while search + 10 <= bytes.len() {
+        let Some(rel) = memchr::memchr(b'T', &bytes[search..]) else {
+            break;
+        };
+        let t_pos = search + rel;
+        let start = t_pos - 10;
+        if start >= cursor
+            && let Some(end) = match_timestamp_at(bytes, start)
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..start]);
+            buf.push_str("<TIMESTAMP>");
+            cursor = end;
+            search = cursor + 10;
+        } else {
+            search = t_pos + 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
 fn normalize_text_cow<'a>(input: &'a str, norm: &CompiledNormalizer<'_>) -> Cow<'a, str> {
     let mut s = Cow::Borrowed(input);
     if norm.cfg.uuids
-        && let Some(re) = UUID_RE.as_ref()
-        && let Cow::Owned(replaced) = re.replace_all(s.as_ref(), "<UUID>")
+        && let Cow::Owned(replaced) = replace_uuids_cow(s.as_ref())
     {
         s = Cow::Owned(replaced);
     }
     if norm.cfg.timestamps
-        && let Some(re) = TIMESTAMP_RE.as_ref()
-        && let Cow::Owned(replaced) = re.replace_all(s.as_ref(), "<TIMESTAMP>")
+        && let Cow::Owned(replaced) = replace_timestamps_cow(s.as_ref())
     {
         s = Cow::Owned(replaced);
     }
-    for (re, placeholder) in &norm.custom {
-        if let Cow::Owned(replaced) = re.replace_all(s.as_ref(), placeholder.as_str()) {
+    for (pat, placeholder) in &norm.custom {
+        if let Cow::Owned(replaced) = pat.replace_all(s.as_ref(), placeholder.as_str()) {
             s = Cow::Owned(replaced);
         }
     }
@@ -521,33 +831,77 @@ pub fn detect_double_run_wildcards(run1: &WireExchange, run2: &WireExchange) -> 
         WireBody::Json { value: v2, .. },
     ) = (&run1.response.body, &run2.response.body)
     {
-        collect_volatile_json("/response/body", v1, v2, &mut volatile);
+        let mut path_buf = String::from("/response/body");
+        collect_volatile_json(&mut path_buf, v1, v2, &mut volatile);
     }
     volatile.into_iter().collect()
 }
 
 fn collect_volatile_json(
-    pointer: &str,
+    pointer: &mut String,
     v1: &serde_json::Value,
     v2: &serde_json::Value,
     out: &mut BTreeSet<String>,
 ) {
     match (v1, v2) {
         (serde_json::Value::Object(m1), serde_json::Value::Object(m2)) => {
+            let base_len = pointer.len();
             for (k, val1) in m1 {
                 if let Some(val2) = m2.get(k) {
-                    collect_volatile_json(&format!("{pointer}/{k}"), val1, val2, out);
+                    pointer.push('/');
+                    pointer.push_str(k);
+                    collect_volatile_json(pointer, val1, val2, out);
+                    pointer.truncate(base_len);
                 }
             }
         }
         (serde_json::Value::Array(a1), serde_json::Value::Array(a2)) => {
+            let base_len = pointer.len();
             for (idx, (i1, i2)) in a1.iter().zip(a2.iter()).enumerate() {
-                collect_volatile_json(&format!("{pointer}/{idx}"), i1, i2, out);
+                use std::fmt::Write as _;
+                pointer.push('/');
+                let _ = write!(pointer, "{idx}");
+                collect_volatile_json(pointer, i1, i2, out);
+                pointer.truncate(base_len);
             }
         }
         _ if v1 != v2 => {
-            out.insert(pointer.to_string());
+            out.insert(pointer.clone());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_and_timestamp_byte_validators_match_expected_forms() {
+        let cfg = NormalizerConfig {
+            custom_regexes: vec![
+                ("TRACE".to_string(), r"trace_id_\d+".to_string()),
+                ("LIT".to_string(), "exact_marker".to_string()),
+            ],
+            ..Default::default()
+        };
+        let norm = CompiledNormalizer::new(&cfg);
+
+        assert_eq!(
+            normalize_text_cow("id=550e8400-e29b-41d4-a716-446655440000!", &norm),
+            "id=<UUID>!"
+        );
+        assert_eq!(
+            normalize_text_cow("bad=550e8400-e29b-41d4-a716-44665544000g", &norm),
+            "bad=550e8400-e29b-41d4-a716-44665544000g"
+        );
+        assert_eq!(
+            normalize_text_cow("t1=2026-12-22T12:34:56Z t2=2026-12-22T12:34:56.789+08:00", &norm),
+            "t1=<TIMESTAMP> t2=<TIMESTAMP>"
+        );
+        assert_eq!(
+            normalize_text_cow("a trace_id_42 and exact_marker end", &norm),
+            "a <TRACE> and <LIT> end"
+        );
     }
 }

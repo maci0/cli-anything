@@ -1306,8 +1306,14 @@ pub(crate) fn extract_js_routes_regex_only(source: &str) -> Vec<String> {
 }
 
 fn collect_js_routes_regex(source: &str, routes: &mut BTreeSet<String>) {
+    let bytes = source.as_bytes();
+    let has_api_or_v = memchr::memmem::find(bytes, b"/api/").is_some()
+        || memchr::memmem::find(bytes, b"/v").is_some();
+
     // 1. Standard single- and double-quoted API paths.
-    if let Some(re) = JS_ROUTE_QUOTED_RE.as_ref() {
+    if has_api_or_v
+        && let Some(re) = JS_ROUTE_QUOTED_RE.as_ref()
+    {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
                 routes.insert(m.as_str().to_string());
@@ -1316,7 +1322,8 @@ fn collect_js_routes_regex(source: &str, routes: &mut BTreeSet<String>) {
     }
 
     // 2. JS template literals (e.g. `/api/v1/users/${userId}/posts` -> `/api/v1/users/{userId}/posts`).
-    if source.contains('`')
+    if has_api_or_v
+        && memchr::memchr(b'`', bytes).is_some()
         && let Some(re) = JS_ROUTE_TEMPLATE_RE.as_ref()
     {
         for cap in re.captures_iter(source) {
@@ -1329,7 +1336,7 @@ fn collect_js_routes_regex(source: &str, routes: &mut BTreeSet<String>) {
     }
 
     // 3. tRPC-style router procedures (e.g. `trpc.todos.list.query` -> `/trpc/todos.list`).
-    if source.contains("trpc.")
+    if memchr::memmem::find(bytes, b"trpc.").is_some()
         && let Some(re) = JS_ROUTE_TRPC_RE.as_ref()
     {
         for cap in re.captures_iter(source) {

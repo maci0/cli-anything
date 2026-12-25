@@ -29,12 +29,14 @@ cli-anything-engine = { path = "crates/cli-anything-engine" }
 cli-anything-mcp = { path = "crates/cli-anything-mcp" }
 
 # Shared external dependencies
+aho-corasick = "1"
 base64 = "0.23"
 bzip2-rs = "0.1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 flate2 = "1"
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "optimization"] }
+memchr = "2"
 oxc_allocator = "0.69"
 oxc_ast = "0.69"
 oxc_ast_visit = "0.69"
@@ -67,7 +69,7 @@ todo = "deny"
 lto = true
 codegen-units = 1
 strip = true
-opt-level = "s"
+opt-level = 3
 
 [profile.dev.package.lzma-rust2]
 opt-level = 3

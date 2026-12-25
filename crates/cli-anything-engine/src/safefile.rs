@@ -84,12 +84,7 @@ const UNIX_OPEN_INPUT_FLAGS: i32 = 0x0004 | 0x1000000; // O_NONBLOCK | O_CLOEXEC
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 const UNIX_OPEN_INPUT_FLAGS: i32 = 0;
 
-/// Opens `path` for reading only if it is a regular file, rejecting symlinks, FIFOs,
-/// sockets, devices, and directories atomically without TOCTOU races.
-///
-/// On Linux and macOS, opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifies
-/// `file.metadata()?.file_type().is_file()` on the opened descriptor (`fstat`).
-pub fn open_read_regular(path: &Path) -> io::Result<File> {
+fn open_read_regular_with_meta(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let mut opts = OpenOptions::new();
     opts.read(true);
 
@@ -131,15 +126,23 @@ pub fn open_read_regular(path: &Path) -> io::Result<File> {
             ),
         ));
     }
-    Ok(file)
+    Ok((file, meta))
+}
+
+/// Opens `path` for reading only if it is a regular file, rejecting symlinks, FIFOs,
+/// sockets, devices, and directories atomically without TOCTOU races.
+///
+/// On Linux and macOS, opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifies
+/// `file.metadata()?.file_type().is_file()` on the opened descriptor (`fstat`).
+pub fn open_read_regular(path: &Path) -> io::Result<File> {
+    open_read_regular_with_meta(path).map(|(file, _)| file)
 }
 
 /// Safely opens `path` via [`open_read_regular`] and reads at most `max_bytes` bytes.
 ///
 /// Returns `ErrorKind::InvalidData` if the file exceeds `max_bytes`.
 pub fn read_regular_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let file = open_read_regular(path)?;
-    let meta = file.metadata()?;
+    let (file, meta) = open_read_regular_with_meta(path)?;
     if meta.len() > max_bytes as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -178,12 +181,7 @@ pub fn read_regular_string_bounded(path: &Path, max_bytes: usize) -> io::Result<
     })
 }
 
-/// Opens a user-supplied input file safely without hanging on FIFOs or reading directories/devices.
-///
-/// Unlike [`open_read_regular`] (which also sets `O_NOFOLLOW` for workspace-internal files), this
-/// allows legitimate user symlinks to regular files while still opening with `O_NONBLOCK | O_CLOEXEC`
-/// and verifying `file.metadata()?.file_type().is_file()` on the open descriptor.
-pub fn open_read_input_regular(path: &Path) -> io::Result<File> {
+fn open_read_input_regular_with_meta(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -204,14 +202,22 @@ pub fn open_read_input_regular(path: &Path) -> io::Result<File> {
             ),
         ));
     }
-    Ok(file)
+    Ok((file, meta))
+}
+
+/// Opens a user-supplied input file safely without hanging on FIFOs or reading directories/devices.
+///
+/// Unlike [`open_read_regular`] (which also sets `O_NOFOLLOW` for workspace-internal files), this
+/// allows legitimate user symlinks to regular files while still opening with `O_NONBLOCK | O_CLOEXEC`
+/// and verifying `file.metadata()?.file_type().is_file()` on the open descriptor.
+pub fn open_read_input_regular(path: &Path) -> io::Result<File> {
+    open_read_input_regular_with_meta(path).map(|(file, _)| file)
 }
 
 /// Safely reads a user-supplied regular input file up to `max_bytes` bytes (rejecting FIFOs,
 /// devices, directories, and oversized files).
 pub fn read_input_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let file = open_read_input_regular(path)?;
-    let meta = file.metadata()?;
+    let (file, meta) = open_read_input_regular_with_meta(path)?;
     if meta.len() > max_bytes as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -599,8 +605,10 @@ impl WorkspaceLock {
             }
         }
 
+        // Ephemeral advisory lockfile (unlinked on Drop); page-cache write is immediately visible
+        // to concurrent processes and crash recovery cleans up dead-PID lockfiles via is_stale_lockfile.
         let pid_line = format!("{}\n", std::process::id());
-        if let Err(source) = file.write_all(pid_line.as_bytes()).and_then(|()| file.sync_all()) {
+        if let Err(source) = file.write_all(pid_line.as_bytes()) {
             drop(file);
             let _ = fs::remove_file(&lock_path);
             release_registry_entry(&lock_path);

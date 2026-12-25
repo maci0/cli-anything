@@ -119,15 +119,14 @@ fn fit_constant(samples: &[(f64, f64)], tolerance: f64) -> Option<NumericFormula
         }
     }
     let raw_c = 0.5 * (min_y + max_y);
-    let c = snap_if_valid(&[raw_c], tolerance, |coeffs| {
+    let (c, err) = snap_if_valid([raw_c], tolerance, |coeffs| {
         max_error(samples, |_| coeffs[0])
     });
-    let err = max_error(samples, |_| c[0]);
     if err <= tolerance {
         Some(NumericFormula {
             family: NumericFamily::Constant,
             expression: format!("y = {}", format_number(c[0])),
-            coefficients: c,
+            coefficients: c.to_vec(),
             max_abs_error: err,
             sample_count: samples.len(),
         })
@@ -141,15 +140,14 @@ fn fit_linear(samples: &[(f64, f64)], tolerance: f64) -> Option<NumericFormula> 
         return None;
     }
     let (a, b) = linear_ols(samples)?;
-    let coeffs = snap_if_valid(&[a, b], tolerance, |c| {
+    let (coeffs, err) = snap_if_valid([a, b], tolerance, |c| {
         max_error(samples, |x| c[0] * x + c[1])
     });
-    let err = max_error(samples, |x| coeffs[0] * x + coeffs[1]);
     if err <= tolerance {
         Some(NumericFormula {
             family: NumericFamily::Linear,
             expression: format_linear_expr(coeffs[0], coeffs[1]),
-            coefficients: coeffs,
+            coefficients: coeffs.to_vec(),
             max_abs_error: err,
             sample_count: samples.len(),
         })
@@ -167,33 +165,51 @@ fn fit_exponential(samples: &[(f64, f64)], tolerance: f64) -> Option<NumericForm
         return None;
     }
     let sign = if first_y > 0.0 { 1.0 } else { -1.0 };
-    let mut log_samples = Vec::with_capacity(samples.len());
-    for &(x, y) in samples {
-        let scaled = y * sign;
-        if scaled <= 0.0 {
-            return None;
-        }
-        let ly = scaled.ln();
-        if !ly.is_finite() {
-            return None;
-        }
-        log_samples.push((x, ly));
-    }
 
-    let (slope, intercept) = linear_ols(&log_samples)?;
+    let mut stack_buf = [(0.0_f64, 0.0_f64); 32];
+    let mut heap_buf = Vec::new();
+    let log_samples: &[(f64, f64)] = if samples.len() <= stack_buf.len() {
+        for (slot, &(x, y)) in stack_buf.iter_mut().zip(samples.iter()) {
+            let scaled = y * sign;
+            if scaled <= 0.0 {
+                return None;
+            }
+            let ly = scaled.ln();
+            if !ly.is_finite() {
+                return None;
+            }
+            *slot = (x, ly);
+        }
+        &stack_buf[..samples.len()]
+    } else {
+        heap_buf.reserve(samples.len());
+        for &(x, y) in samples {
+            let scaled = y * sign;
+            if scaled <= 0.0 {
+                return None;
+            }
+            let ly = scaled.ln();
+            if !ly.is_finite() {
+                return None;
+            }
+            heap_buf.push((x, ly));
+        }
+        &heap_buf
+    };
+
+    let (slope, intercept) = linear_ols(log_samples)?;
     let r = slope.exp();
     let a = sign * intercept.exp();
     if !a.is_finite() || !r.is_finite() || r <= 0.0 {
         return None;
     }
 
-    let coeffs = snap_if_valid(&[a, r], tolerance, |c| {
+    let (coeffs, err) = snap_if_valid([a, r], tolerance, |c| {
         if c[1] <= 0.0 {
             return f64::INFINITY;
         }
         max_error(samples, |x| c[0] * c[1].powf(x))
     });
-    let err = max_error(samples, |x| coeffs[0] * coeffs[1].powf(x));
     if err <= tolerance {
         Some(NumericFormula {
             family: NumericFamily::Exponential,
@@ -202,7 +218,7 @@ fn fit_exponential(samples: &[(f64, f64)], tolerance: f64) -> Option<NumericForm
                 format_number(coeffs[0]),
                 format_number(coeffs[1])
             ),
-            coefficients: coeffs,
+            coefficients: coeffs.to_vec(),
             max_abs_error: err,
             sample_count: samples.len(),
         })
@@ -252,17 +268,14 @@ fn fit_quadratic(samples: &[(f64, f64)], tolerance: f64) -> Option<NumericFormul
         return None;
     }
 
-    let coeffs = snap_if_valid(&[a, b, c], tolerance, |k| {
+    let (coeffs, err) = snap_if_valid([a, b, c], tolerance, |k| {
         max_error(samples, |x| k[0] * x * x + k[1] * x + k[2])
-    });
-    let err = max_error(samples, |x| {
-        coeffs[0] * x * x + coeffs[1] * x + coeffs[2]
     });
     if err <= tolerance {
         Some(NumericFormula {
             family: NumericFamily::Quadratic,
             expression: format_quadratic_expr(coeffs[0], coeffs[1], coeffs[2]),
-            coefficients: coeffs,
+            coefficients: coeffs.to_vec(),
             max_abs_error: err,
             sample_count: samples.len(),
         })
@@ -356,28 +369,30 @@ fn max_error(samples: &[(f64, f64)], eval: impl Fn(f64) -> f64) -> f64 {
 }
 
 /// Snaps floating-point artifacts within `1e-9` of an integer (or zero) if doing so preserves
-/// `max_abs_error <= tolerance`.
-fn snap_if_valid(
-    raw: &[f64],
+/// `max_abs_error <= tolerance`, returning the chosen coefficients and their error.
+fn snap_if_valid<const N: usize>(
+    raw: [f64; N],
     tolerance: f64,
-    eval_error: impl Fn(&[f64]) -> f64,
-) -> Vec<f64> {
-    let snapped: Vec<f64> = raw
-        .iter()
-        .map(|&v| {
-            let rounded = v.round();
-            if (v - rounded).abs() <= 1e-9 {
-                if rounded == 0.0 { 0.0 } else { rounded }
-            } else {
-                v
+    eval_error: impl Fn(&[f64; N]) -> f64,
+) -> ([f64; N], f64) {
+    let mut snapped = raw;
+    let mut changed = false;
+    for v in &mut snapped {
+        let rounded = v.round();
+        if (*v - rounded).abs() <= 1e-9 {
+            let target = if rounded == 0.0 { 0.0 } else { rounded };
+            if target != *v {
+                *v = target;
+                changed = true;
             }
-        })
-        .collect();
-
-    if eval_error(&snapped) <= tolerance {
-        snapped
+        }
+    }
+    let snapped_err = eval_error(&snapped);
+    if snapped_err <= tolerance || !changed {
+        (snapped, snapped_err)
     } else {
-        raw.to_vec()
+        let raw_err = eval_error(&raw);
+        (raw, raw_err)
     }
 }
 
@@ -469,6 +484,17 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
     if samples.is_empty() {
         return None;
     }
+    let borrowed: Vec<(&str, &str)> = samples
+        .iter()
+        .map(|(s, d)| (s.as_str(), d.as_str()))
+        .collect();
+    infer_string_transform_slices(&borrowed)
+}
+
+fn infer_string_transform_slices(samples: &[(&str, &str)]) -> Option<StringTransform> {
+    if samples.is_empty() {
+        return None;
+    }
     let sample_count = samples.len();
 
     if samples.iter().all(|(src, dst)| dst == src) {
@@ -535,7 +561,7 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
             && dst
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            && *dst == sha256_hex(src.as_bytes())
+            && dst.as_bytes() == sha256_hex_bytes(src.as_bytes()).as_slice()
     }) {
         return Some(StringTransform {
             kind: StringTransformKind::Sha256Hex,
@@ -545,11 +571,11 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
     }
 
     // AffixWrap: dst == prefix + src + suffix
-    if let Some((s0, d0)) = samples.first()
+    if let Some(&(s0, d0)) = samples.first()
         && !s0.is_empty()
         && d0.len() > s0.len()
     {
-        for (pos, _) in d0.match_indices(s0.as_str()) {
+        for (pos, _) in d0.match_indices(s0) {
             let prefix = &d0[..pos];
             let suffix = &d0[pos + s0.len()..];
             if prefix.is_empty() && suffix.is_empty() {
@@ -557,7 +583,7 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
             }
             if samples
                 .iter()
-                .all(|(src, dst)| !src.is_empty() && matches_affix(dst, prefix, src, suffix))
+                .all(|&(src, dst)| !src.is_empty() && matches_affix(dst, prefix, src, suffix))
             {
                 let prefix_owned = prefix.to_owned();
                 let suffix_owned = suffix.to_owned();
@@ -575,21 +601,23 @@ pub fn infer_string_transform(samples: &[(String, String)]) -> Option<StringTran
     }
 
     // Sha256HexAffix: dst == prefix + sha256_hex(src) + suffix
-    if let Some((s0, d0)) = samples.first()
+    if let Some(&(s0, d0)) = samples.first()
         && d0.len() > 64
     {
-        let h0 = sha256_hex(s0.as_bytes());
-        for (pos, _) in d0.match_indices(h0.as_str()) {
+        let h0_bytes = sha256_hex_bytes(s0.as_bytes());
+        let h0 = std::str::from_utf8(&h0_bytes).unwrap_or("");
+        for (pos, _) in d0.match_indices(h0) {
             let prefix = &d0[..pos];
             let suffix = &d0[pos + h0.len()..];
             if prefix.is_empty() && suffix.is_empty() {
                 continue;
             }
-            if samples.iter().all(|(src, dst)| {
+            if samples.iter().all(|&(src, dst)| {
                 dst.len() == prefix.len() + 64 + suffix.len()
                     && dst.starts_with(prefix)
                     && dst.ends_with(suffix)
-                    && dst[prefix.len()..prefix.len() + 64] == sha256_hex(src.as_bytes())
+                    && dst.as_bytes()[prefix.len()..prefix.len() + 64]
+                        == sha256_hex_bytes(src.as_bytes())
             }) {
                 let prefix_owned = prefix.to_owned();
                 let suffix_owned = suffix.to_owned();
@@ -625,15 +653,20 @@ fn format_affix_expr(prefix: &str, core: &str, suffix: &str) -> String {
     }
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+fn sha256_hex_bytes(data: &[u8]) -> [u8; 64] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    let mut out = [0u8; 64];
+    for (i, b) in digest.into_iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
     out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let bytes = sha256_hex_bytes(data);
+    String::from_utf8(bytes.to_vec()).unwrap_or_default()
 }
 
 /// Concrete rule payload recovered by Tier 2 symbolic regression.
@@ -675,32 +708,45 @@ fn recover_numeric_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Reco
     let mut by_route: BTreeMap<(String, String), Vec<BTreeMap<String, f64>>> = BTreeMap::new();
 
     for ex in exchanges {
-        let (path, query_pairs) = parse_path_and_query(&ex.request.url);
+        let has_query = ex.request.url.as_bytes().contains(&b'?');
         let mut numeric_fields = BTreeMap::new();
-        for (k, v) in query_pairs {
-            if let Ok(num) = v.trim().parse::<f64>()
-                && num.is_finite()
-            {
-                numeric_fields.insert(format!("query:{k}"), num);
+        let mut parsed_path: Option<String> = None;
+
+        if has_query {
+            let (path, query_pairs) = parse_path_and_query(&ex.request.url);
+            parsed_path = Some(path);
+            for (k, v) in query_pairs {
+                if let Ok(num) = v.trim().parse::<f64>()
+                    && num.is_finite()
+                {
+                    numeric_fields.insert(format!("query:{k}"), num);
+                }
             }
         }
         for hdr in &ex.request.headers {
-            let name_lc = hdr.name.to_ascii_lowercase();
-            if is_ignored_numeric_header(&name_lc) {
+            if is_ignored_numeric_header_ci(&hdr.name) {
                 continue;
             }
             if let Ok(num) = hdr.value.trim().parse::<f64>()
                 && num.is_finite()
             {
-                numeric_fields.insert(format!("request.header:{name_lc}"), num);
+                numeric_fields.insert(
+                    format!("request.header:{}", hdr.name.to_ascii_lowercase()),
+                    num,
+                );
             }
         }
         if numeric_fields.len() >= 2 {
+            let path = parsed_path.unwrap_or_else(|| parse_path_only(&ex.request.url));
             by_route
                 .entry((ex.request.method.to_ascii_uppercase(), path))
                 .or_default()
                 .push(numeric_fields);
         }
+    }
+
+    if by_route.is_empty() {
+        return;
     }
 
     let mut emitted_pairs: BTreeSet<(String, String)> = BTreeSet::new();
@@ -709,16 +755,18 @@ fn recover_numeric_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Reco
         if records.len() < 2 {
             continue;
         }
-        let mut all_keys: BTreeSet<String> = BTreeSet::new();
+        let mut all_keys: BTreeSet<&str> = BTreeSet::new();
         for rec in records {
-            all_keys.extend(rec.keys().cloned());
+            for k in rec.keys() {
+                all_keys.insert(k.as_str());
+            }
         }
-        let keys: Vec<String> = all_keys.into_iter().collect();
+        let keys: Vec<&str> = all_keys.into_iter().collect();
 
         for i in 0..keys.len() {
             for j in (i + 1)..keys.len() {
-                let k_a = &keys[i];
-                let k_b = &keys[j];
+                let k_a = keys[i];
+                let k_b = keys[j];
                 let (src_key, dst_key) = choose_numeric_direction(k_a, k_b);
                 if emitted_pairs.contains(&(src_key.to_owned(), dst_key.to_owned())) {
                     continue;
@@ -790,8 +838,23 @@ fn has_variance(mut iter: impl Iterator<Item = f64>) -> bool {
     iter.any(|v| (v - first).abs() > 1e-12)
 }
 
-fn is_ignored_numeric_header(name_lc: &str) -> bool {
-    matches!(name_lc, "content-length" | "upgrade-insecure-requests" | "dnt")
+#[inline]
+fn is_ignored_numeric_header_ci(name: &str) -> bool {
+    match name.len() {
+        3 => name.eq_ignore_ascii_case("dnt"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        25 => name.eq_ignore_ascii_case("upgrade-insecure-requests"),
+        _ => false,
+    }
+}
+
+fn parse_path_only(raw_url: &str) -> String {
+    let parsed = url::Url::parse(raw_url)
+        .or_else(|_| url::Url::parse(&format!("http://localhost{}", ensure_leading_slash(raw_url))));
+    match parsed {
+        Ok(u) => u.path().to_owned(),
+        Err(_) => raw_url.to_owned(),
+    }
 }
 
 fn parse_path_and_query(raw_url: &str) -> (String, Vec<(String, String)>) {
@@ -819,14 +882,20 @@ fn ensure_leading_slash(s: &str) -> String {
 }
 
 fn recover_string_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<RecoveredRule>) {
-    let mut transition_samples: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    let mut transition_samples: BTreeMap<(String, String), Vec<(&str, &str)>> = BTreeMap::new();
 
     // 1. Sequential response -> next request derivations.
     for pair in exchanges.windows(2) {
         let prev = &pair[0];
         let next = &pair[1];
-        let sources = extract_response_strings(prev);
         let targets = extract_request_strings(next);
+        if targets.is_empty() {
+            continue;
+        }
+        let sources = extract_response_strings(prev);
+        if sources.is_empty() {
+            continue;
+        }
         for (src_key, src_val) in &sources {
             if src_val.is_empty() {
                 continue;
@@ -838,7 +907,7 @@ fn recover_string_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Recov
                 transition_samples
                     .entry((src_key.clone(), dst_key.clone()))
                     .or_default()
-                    .push((src_val.clone(), dst_val.clone()));
+                    .push((*src_val, *dst_val));
             }
         }
     }
@@ -846,7 +915,13 @@ fn recover_string_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Recov
     // 2. Same-exchange cookie -> header derivations (e.g. double-submit CSRF cookie -> header).
     for ex in exchanges {
         let cookies = extract_request_cookies(ex);
+        if cookies.is_empty() {
+            continue;
+        }
         let headers = extract_request_headers(ex);
+        if headers.is_empty() {
+            continue;
+        }
         for (src_key, src_val) in &cookies {
             if src_val.is_empty() {
                 continue;
@@ -858,7 +933,7 @@ fn recover_string_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Recov
                 transition_samples
                     .entry((src_key.clone(), dst_key.clone()))
                     .or_default()
-                    .push((src_val.clone(), dst_val.clone()));
+                    .push((*src_val, *dst_val));
             }
         }
     }
@@ -873,7 +948,7 @@ fn recover_string_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Recov
         {
             continue;
         }
-        if let Some(transform) = infer_string_transform(&samples) {
+        if let Some(transform) = infer_string_transform_slices(&samples) {
             out.push(RecoveredRule {
                 tier: ResolutionTier::SymbolicRegression,
                 source: src_key,
@@ -886,75 +961,86 @@ fn recover_string_exchange_rules(exchanges: &[WireExchange], out: &mut Vec<Recov
     }
 }
 
-fn extract_response_strings(ex: &WireExchange) -> BTreeMap<String, String> {
+fn extract_response_strings(ex: &WireExchange) -> BTreeMap<String, &str> {
     let mut out = BTreeMap::new();
     for hdr in &ex.response.headers {
-        let name_lc = hdr.name.to_ascii_lowercase();
-        if name_lc == "set-cookie" {
+        if hdr.name.eq_ignore_ascii_case("set-cookie") {
             if let Some(kv) = hdr.value.split(';').next()
                 && let Some((ck, cv)) = kv.split_once('=')
             {
                 let ck_trim = ck.trim();
                 let cv_trim = cv.trim();
                 if !ck_trim.is_empty() && !cv_trim.is_empty() {
-                    out.insert(format!("response.cookie:{ck_trim}"), cv_trim.to_owned());
+                    out.insert(format!("response.cookie:{ck_trim}"), cv_trim);
                 }
             }
-        } else if !is_ignored_string_header(&name_lc) {
-            out.insert(format!("response.header:{name_lc}"), hdr.value.clone());
+        } else if !is_ignored_string_header_ci(&hdr.name) {
+            out.insert(
+                format!("response.header:{}", hdr.name.to_ascii_lowercase()),
+                hdr.value.as_str(),
+            );
         }
     }
 
     if let WireBody::Json { value, .. } = &ex.response.body {
-        collect_json_strings(value, "", 0, &mut out);
+        let mut path_buf = String::from("response.json:");
+        collect_json_strings(value, &mut path_buf, 0, &mut out);
     }
     out
 }
 
-fn collect_json_strings(
-    value: &serde_json::Value,
-    pointer: &str,
+fn collect_json_strings<'a>(
+    value: &'a serde_json::Value,
+    path_buf: &mut String,
     depth: usize,
-    out: &mut BTreeMap<String, String>,
+    out: &mut BTreeMap<String, &'a str>,
 ) {
     if depth > 2 {
         return;
     }
     if let serde_json::Value::Object(map) = value {
+        let base_len = path_buf.len();
         for (k, v) in map {
-            let next_ptr = format!("{pointer}/{k}");
+            path_buf.push('/');
+            path_buf.push_str(k);
             match v {
                 serde_json::Value::String(s) if !s.is_empty() => {
-                    out.insert(format!("response.json:{next_ptr}"), s.clone());
+                    out.insert(path_buf.clone(), s.as_str());
                 }
                 serde_json::Value::Object(_) => {
-                    collect_json_strings(v, &next_ptr, depth + 1, out);
+                    collect_json_strings(v, path_buf, depth + 1, out);
                 }
                 _ => {}
             }
+            path_buf.truncate(base_len);
         }
     }
 }
 
-fn extract_request_strings(ex: &WireExchange) -> BTreeMap<String, String> {
+fn extract_request_strings(ex: &WireExchange) -> BTreeMap<String, &str> {
     let mut out = extract_request_headers(ex);
-    out.extend(extract_request_cookies(ex));
+    let cookies = extract_request_cookies(ex);
+    if !cookies.is_empty() {
+        out.extend(cookies);
+    }
     out
 }
 
-fn extract_request_headers(ex: &WireExchange) -> BTreeMap<String, String> {
+fn extract_request_headers(ex: &WireExchange) -> BTreeMap<String, &str> {
     let mut out = BTreeMap::new();
     for hdr in &ex.request.headers {
-        let name_lc = hdr.name.to_ascii_lowercase();
-        if name_lc == "cookie" || is_ignored_string_header(&name_lc) {
+        if hdr.name.eq_ignore_ascii_case("cookie") || is_ignored_string_header_ci(&hdr.name) {
             continue;
         }
-        out.insert(format!("request.header:{name_lc}"), hdr.value.clone());
+        out.insert(
+            format!("request.header:{}", hdr.name.to_ascii_lowercase()),
+            hdr.value.as_str(),
+        );
     }
     out
 }
 
-fn extract_request_cookies(ex: &WireExchange) -> BTreeMap<String, String> {
+fn extract_request_cookies(ex: &WireExchange) -> BTreeMap<String, &str> {
     let mut out = BTreeMap::new();
     for hdr in &ex.request.headers {
         if hdr.name.eq_ignore_ascii_case("cookie") {
@@ -963,7 +1049,7 @@ fn extract_request_cookies(ex: &WireExchange) -> BTreeMap<String, String> {
                     let ck_trim = ck.trim();
                     let cv_trim = cv.trim();
                     if !ck_trim.is_empty() && !cv_trim.is_empty() {
-                        out.insert(format!("request.cookie:{ck_trim}"), cv_trim.to_owned());
+                        out.insert(format!("request.cookie:{ck_trim}"), cv_trim);
                     }
                 }
             }
@@ -972,23 +1058,22 @@ fn extract_request_cookies(ex: &WireExchange) -> BTreeMap<String, String> {
     out
 }
 
-fn is_ignored_string_header(name_lc: &str) -> bool {
-    matches!(
-        name_lc,
-        "host"
-            | "content-type"
-            | "content-length"
-            | "accept"
-            | "accept-encoding"
-            | "accept-language"
-            | "user-agent"
-            | "connection"
-            | "date"
-            | "server"
-            | "cache-control"
-            | "vary"
-            | "transfer-encoding"
-    )
+#[inline]
+fn is_ignored_string_header_ci(name: &str) -> bool {
+    match name.len() {
+        4 => name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("date")
+            || name.eq_ignore_ascii_case("vary"),
+        6 => name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("server"),
+        10 => name.eq_ignore_ascii_case("user-agent") || name.eq_ignore_ascii_case("connection"),
+        12 => name.eq_ignore_ascii_case("content-type"),
+        13 => name.eq_ignore_ascii_case("cache-control"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        15 => name.eq_ignore_ascii_case("accept-encoding")
+            || name.eq_ignore_ascii_case("accept-language"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

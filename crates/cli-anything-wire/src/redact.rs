@@ -1,5 +1,5 @@
 use cli_anything_ir::{OrderedHeader, RedactionRecord, WireBody, WireExchange};
-use regex::Regex;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Deterministic session-scoped secret scrubber applied BEFORE captured frames hit disk.
@@ -12,32 +12,45 @@ pub struct Redactor {
     value_map: BTreeMap<String, String>,
 }
 
-const SENSITIVE_HEADERS: &[&str] = &[
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-api-key",
-    "api-key",
-    "x-auth-token",
-    "x-csrf-token",
-    "x-xsrf-token",
-    "x-amz-security-token",
-];
+#[inline]
+fn is_sensitive_header_ci(name: &str) -> bool {
+    match name.len() {
+        6 => name.eq_ignore_ascii_case("cookie"),
+        7 => name.eq_ignore_ascii_case("api-key"),
+        9 => name.eq_ignore_ascii_case("x-api-key"),
+        10 => name.eq_ignore_ascii_case("set-cookie"),
+        12 => {
+            name.eq_ignore_ascii_case("x-auth-token")
+                || name.eq_ignore_ascii_case("x-csrf-token")
+                || name.eq_ignore_ascii_case("x-xsrf-token")
+        }
+        13 => name.eq_ignore_ascii_case("authorization"),
+        19 => name.eq_ignore_ascii_case("proxy-authorization"),
+        20 => name.eq_ignore_ascii_case("x-amz-security-token"),
+        _ => false,
+    }
+}
 
-const SENSITIVE_KEYS: &[&str] = &[
-    "password",
-    "passwd",
-    "secret",
-    "client_secret",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "api_key",
-    "apikey",
-    "token",
-    "private_key",
-];
+#[inline]
+fn is_sensitive_key_ci(name: &str) -> bool {
+    match name.len() {
+        5 => name.eq_ignore_ascii_case("token"),
+        6 => {
+            name.eq_ignore_ascii_case("passwd")
+                || name.eq_ignore_ascii_case("secret")
+                || name.eq_ignore_ascii_case("apikey")
+        }
+        7 => name.eq_ignore_ascii_case("api_key"),
+        8 => name.eq_ignore_ascii_case("password") || name.eq_ignore_ascii_case("id_token"),
+        11 => name.eq_ignore_ascii_case("private_key"),
+        12 => name.eq_ignore_ascii_case("access_token"),
+        13 => {
+            name.eq_ignore_ascii_case("client_secret")
+                || name.eq_ignore_ascii_case("refresh_token")
+        }
+        _ => false,
+    }
+}
 
 impl Redactor {
     pub fn new() -> Self {
@@ -72,23 +85,26 @@ impl Redactor {
         records: &mut Vec<RedactionRecord>,
     ) {
         for h in headers.iter_mut() {
-            let lower = h.name.to_ascii_lowercase();
-            if SENSITIVE_HEADERS.contains(&lower.as_str()) {
-                if lower == "authorization" || lower == "proxy-authorization" {
-                    let parts: Vec<&str> = h.value.splitn(2, ' ').collect();
-                    let (scheme, raw) = if parts.len() == 2 {
-                        (format!("{} ", parts[0]), parts[1])
-                    } else {
-                        (String::new(), h.value.as_str())
+            if is_sensitive_header_ci(&h.name) {
+                if h.name.eq_ignore_ascii_case("authorization")
+                    || h.name.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    let (scheme, raw) = match h.value.split_once(' ') {
+                        Some((s, r)) => (Some(s), r),
+                        None => (None, h.value.as_str()),
                     };
                     if !raw.starts_with("<REDACTED:") {
-                        let cat = if scheme.trim().eq_ignore_ascii_case("bearer") {
+                        let cat = if scheme.is_some_and(|s| s.trim().eq_ignore_ascii_case("bearer"))
+                        {
                             "BEARER"
                         } else {
                             "AUTH"
                         };
                         let ph = self.placeholder_for(cat, raw);
-                        h.value = format!("{scheme}{ph}");
+                        h.value = match scheme {
+                            Some(s) => format!("{s} {ph}"),
+                            None => ph.clone(),
+                        };
                         records.push(RedactionRecord {
                             location: format!("{prefix}.{}", h.name),
                             category: cat.to_ascii_lowercase(),
@@ -96,7 +112,11 @@ impl Redactor {
                         });
                     }
                 } else if !h.value.starts_with("<REDACTED:") {
-                    let cat = if lower.contains("cookie") { "COOKIE" } else { "HEADER" };
+                    let cat = if h.name.len() == 6 || h.name.len() == 10 {
+                        "COOKIE"
+                    } else {
+                        "HEADER"
+                    };
                     let ph = self.placeholder_for(cat, &h.value);
                     h.value = ph.clone();
                     records.push(RedactionRecord {
@@ -118,6 +138,9 @@ impl Redactor {
     }
 
     fn scrub_url_query(&mut self, url_str: &mut String, records: &mut Vec<RedactionRecord>) {
+        if !url_str.as_bytes().contains(&b'?') {
+            return;
+        }
         let Ok(mut parsed) = url::Url::parse(url_str) else {
             return;
         };
@@ -131,10 +154,7 @@ impl Redactor {
         let mut changed = false;
         let mut new_pairs = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
-            let lower = k.to_ascii_lowercase();
-            if (SENSITIVE_KEYS.contains(&lower.as_str()) || looks_like_jwt(&v))
-                && !v.starts_with("<REDACTED:")
-            {
+            if (is_sensitive_key_ci(&k) || looks_like_jwt(&v)) && !v.starts_with("<REDACTED:") {
                 let ph = self.placeholder_for("QUERY_SECRET", &v);
                 records.push(RedactionRecord {
                     location: format!("request.query.{k}"),
@@ -162,7 +182,8 @@ impl Redactor {
         match body {
             WireBody::Json { value, raw } => {
                 let before = records.len();
-                self.scrub_json_value(prefix, value, records);
+                let mut path_buf = prefix.to_string();
+                self.scrub_json_value(&mut path_buf, value, records);
                 if records.len() > before {
                     *raw = serde_json::to_string(value).ok();
                 }
@@ -170,9 +191,7 @@ impl Redactor {
             WireBody::FormUrlEncoded { fields, raw } => {
                 let before = records.len();
                 for (k, v) in fields.iter_mut() {
-                    if SENSITIVE_KEYS.contains(&k.to_ascii_lowercase().as_str())
-                        && !v.starts_with("<REDACTED:")
-                    {
+                    if is_sensitive_key_ci(k) && !v.starts_with("<REDACTED:") {
                         let ph = self.placeholder_for("FORM_SECRET", v);
                         *v = ph.clone();
                         records.push(RedactionRecord {
@@ -204,16 +223,17 @@ impl Redactor {
 
     fn scrub_json_value(
         &mut self,
-        path: &str,
+        path: &mut String,
         value: &mut serde_json::Value,
         records: &mut Vec<RedactionRecord>,
     ) {
         match value {
             serde_json::Value::Object(map) => {
+                let base_len = path.len();
                 for (k, v) in map.iter_mut() {
-                    let child_path = format!("{path}.{k}");
-                    let lower = k.to_ascii_lowercase();
-                    if SENSITIVE_KEYS.contains(&lower.as_str()) {
+                    path.push('.');
+                    path.push_str(k);
+                    if is_sensitive_key_ci(k) {
                         if let serde_json::Value::String(s) = v
                             && !s.is_empty()
                             && !s.starts_with("<REDACTED:")
@@ -221,26 +241,31 @@ impl Redactor {
                             let ph = self.placeholder_for("SECRET", s);
                             *s = ph.clone();
                             records.push(RedactionRecord {
-                                location: child_path,
+                                location: path.clone(),
                                 category: "json_secret".to_string(),
                                 placeholder: ph,
                             });
                         }
                     } else {
-                        self.scrub_json_value(&child_path, v, records);
+                        self.scrub_json_value(path, v, records);
                     }
+                    path.truncate(base_len);
                 }
             }
             serde_json::Value::Array(items) => {
+                let base_len = path.len();
                 for (idx, item) in items.iter_mut().enumerate() {
-                    self.scrub_json_value(&format!("{path}[{idx}]"), item, records);
+                    use std::fmt::Write as _;
+                    let _ = write!(path, "[{idx}]");
+                    self.scrub_json_value(path, item, records);
+                    path.truncate(base_len);
                 }
             }
             serde_json::Value::String(s) if looks_like_jwt(s) && !s.starts_with("<REDACTED:") => {
                 let ph = self.placeholder_for("JWT", s);
                 *s = ph.clone();
                 records.push(RedactionRecord {
-                    location: path.to_string(),
+                    location: path.clone(),
                     category: "jwt".to_string(),
                     placeholder: ph,
                 });
@@ -250,14 +275,263 @@ impl Redactor {
     }
 }
 
+#[inline]
 fn looks_like_jwt(s: &str) -> bool {
     let trimmed = s.trim();
     if !trimmed.starts_with("eyJ") {
         return false;
     }
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    parts.len() == 3 && parts[0].len() >= 8 && parts[1].len() >= 8
+    let mut parts = trimmed.split('.');
+    let Some(p0) = parts.next() else {
+        return false;
+    };
+    let Some(p1) = parts.next() else {
+        return false;
+    };
+    let Some(_p2) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none() && p0.len() >= 8 && p1.len() >= 8
 }
+
+// ---------------------------------------------------------------------------
+// Byte-class helpers (pure arithmetic for LLVM auto-vectorization)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_clean_ascii_byte(b: u8, strip_newlines_tabs: bool) -> bool {
+    if strip_newlines_tabs {
+        b.wrapping_sub(0x20) < 0x5f
+    } else {
+        b.wrapping_sub(0x20) < 0x5f || b == b'\n' || b == b'\r' || b == b'\t'
+    }
+}
+
+#[inline]
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+#[inline]
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+#[inline]
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
+}
+
+// ---------------------------------------------------------------------------
+// Hand-written secret pattern validators
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn match_jwt_at(bytes: &[u8], start: usize) -> Option<usize> {
+    // eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*
+    if start + 23 > bytes.len() || &bytes[start..start + 3] != b"eyJ" {
+        return None;
+    }
+    let mut p = start + 3;
+    let seg1_start = p;
+    while p < bytes.len() && is_b64url_byte(bytes[p]) {
+        p += 1;
+    }
+    if p - seg1_start < 10 || p >= bytes.len() || bytes[p] != b'.' {
+        return None;
+    }
+    p += 1;
+    let seg2_start = p;
+    while p < bytes.len() && is_b64url_byte(bytes[p]) {
+        p += 1;
+    }
+    if p - seg2_start < 8 || p >= bytes.len() || bytes[p] != b'.' {
+        return None;
+    }
+    p += 1;
+    while p < bytes.len() && is_b64url_byte(bytes[p]) {
+        p += 1;
+    }
+    Some(p)
+}
+
+#[inline]
+fn match_gh_token_at(bytes: &[u8], start: usize) -> Option<usize> {
+    // gh[pousr]_[A-Za-z0-9]{20,}
+    if start + 24 > bytes.len()
+        || bytes[start] != b'g'
+        || bytes[start + 1] != b'h'
+        || !matches!(bytes[start + 2], b'p' | b'o' | b'u' | b's' | b'r')
+        || bytes[start + 3] != b'_'
+    {
+        return None;
+    }
+    let mut p = start + 4;
+    while p < bytes.len() && bytes[p].is_ascii_alphanumeric() {
+        p += 1;
+    }
+    if p - (start + 4) >= 20 { Some(p) } else { None }
+}
+
+#[inline]
+fn match_github_pat_at(bytes: &[u8], start: usize) -> Option<usize> {
+    // github_pat_[A-Za-z0-9_]{20,}
+    const PFX: &[u8] = b"github_pat_";
+    if start + PFX.len() + 20 > bytes.len() || &bytes[start..start + PFX.len()] != PFX {
+        return None;
+    }
+    let mut p = start + PFX.len();
+    while p < bytes.len() && is_word_byte(bytes[p]) {
+        p += 1;
+    }
+    if p - (start + PFX.len()) >= 20 {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn match_akia_at(bytes: &[u8], start: usize) -> Option<usize> {
+    // AKIA[0-9A-Z]{16}
+    if start + 20 > bytes.len() || &bytes[start..start + 4] != b"AKIA" {
+        return None;
+    }
+    if bytes[start + 4..start + 20]
+        .iter()
+        .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+    {
+        Some(start + 20)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn match_stripe_key_at(bytes: &[u8], start: usize, live_only: bool) -> Option<usize> {
+    // sk_(?:live|test)_[A-Za-z0-9]{16,}
+    if start + 24 > bytes.len() {
+        return None;
+    }
+    let slice = &bytes[start..start + 8];
+    let ok = if live_only {
+        slice == b"sk_live_"
+    } else {
+        slice == b"sk_live_" || slice == b"sk_test_"
+    };
+    if !ok {
+        return None;
+    }
+    let mut p = start + 8;
+    while p < bytes.len() && bytes[p].is_ascii_alphanumeric() {
+        p += 1;
+    }
+    if p - (start + 8) >= 16 { Some(p) } else { None }
+}
+
+#[inline]
+fn match_sk_dash_at(bytes: &[u8], start: usize) -> Option<usize> {
+    // sk-[A-Za-z0-9_-]{20,}
+    if start + 23 > bytes.len() || &bytes[start..start + 3] != b"sk-" {
+        return None;
+    }
+    let mut p = start + 3;
+    while p < bytes.len() && is_b64url_byte(bytes[p]) {
+        p += 1;
+    }
+    if p - (start + 3) >= 20 { Some(p) } else { None }
+}
+
+#[inline]
+fn match_slack_token_at(bytes: &[u8], start: usize) -> Option<usize> {
+    // xox[baprs]-[A-Za-z0-9-]{10,}
+    if start + 15 > bytes.len()
+        || &bytes[start..start + 3] != b"xox"
+        || !matches!(bytes[start + 3], b'b' | b'a' | b'p' | b'r' | b's')
+        || bytes[start + 4] != b'-'
+    {
+        return None;
+    }
+    let mut p = start + 5;
+    while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'-') {
+        p += 1;
+    }
+    if p - (start + 5) >= 10 { Some(p) } else { None }
+}
+
+#[inline]
+fn match_pem_marker_at(bytes: &[u8], start: usize, prefix: &[u8]) -> Option<usize> {
+    // Matches `{prefix}[A-Z ]*PRIVATE KEY-----`
+    if start + prefix.len() + 16 > bytes.len() || &bytes[start..start + prefix.len()] != prefix {
+        return None;
+    }
+    let mut p = start + prefix.len();
+    while p < bytes.len() && (bytes[p].is_ascii_uppercase() || bytes[p] == b' ') {
+        p += 1;
+    }
+    if p + 5 <= bytes.len()
+        && &bytes[p..p + 5] == b"-----"
+        && p >= start + prefix.len() + 11
+        && &bytes[p - 11..p] == b"PRIVATE KEY"
+    {
+        Some(p + 5)
+    } else {
+        None
+    }
+}
+
+/// Given `k_pos` pointing at `b'K'` inside `PRIVATE KEY-----`, validates
+/// `-----BEGIN [A-Z ]*PRIVATE KEY-----` and returns `(header_start, header_end)`.
+#[inline]
+fn match_pem_header_from_k(bytes: &[u8], k_pos: usize) -> Option<(usize, usize)> {
+    if k_pos < 19
+        || k_pos + 8 > bytes.len()
+        || &bytes[k_pos..k_pos + 8] != b"KEY-----"
+        || &bytes[k_pos - 8..k_pos] != b"PRIVATE "
+    {
+        return None;
+    }
+    let mut p = k_pos - 8;
+    while p > 0 && (bytes[p - 1].is_ascii_uppercase() || bytes[p - 1] == b' ') {
+        p -= 1;
+    }
+    if p >= 5
+        && p + 6 <= k_pos - 8
+        && &bytes[p - 5..p] == b"-----"
+        && &bytes[p..p + 6] == b"BEGIN "
+    {
+        Some((p - 5, k_pos + 8))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn match_pem_block_from_header_end(bytes: &[u8], header_end: usize) -> Option<usize> {
+    let mut search = header_end;
+    while let Some(rel) = memchr::memmem::find(&bytes[search..], b"-----END ") {
+        let end_pos = search + rel;
+        if let Some(block_end) = match_pem_marker_at(bytes, end_pos, b"-----END ") {
+            return Some(block_end);
+        }
+        search = end_pos + 9;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Unredacted secret scanner (single AVX2 memchr3 pass over J, _, K)
+// ---------------------------------------------------------------------------
 
 const SCAN_SECRET_LABELS: &[&str] = &[
     "jwt",
@@ -267,40 +541,53 @@ const SCAN_SECRET_LABELS: &[&str] = &[
     "private_key_pem",
 ];
 
-static SCAN_SECRET_SET: std::sync::LazyLock<Option<regex::RegexSet>> =
-    std::sync::LazyLock::new(|| {
-        regex::RegexSet::new([
-            r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
-            r"gh[pousr]_[A-Za-z0-9]{20,}",
-            r"AKIA[0-9A-Z]{16}",
-            r"sk_live_[A-Za-z0-9]{16,}",
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-        ])
-        .ok()
-    });
+fn scan_bytes_for_secrets(bytes: &[u8], matched: &mut [bool; 5]) {
+    // Every pattern contains one of {b'J', b'_', b'K'}:
+    // - JWT (`eyJ`) -> b'J'
+    // - GitHub (`gh[pousr]_`) & Stripe (`sk_live_`) -> b'_'
+    // - AWS (`AKIA`) & PEM (`-----BEGIN ...PRIVATE KEY-----`) -> b'K'
+    for pos in memchr::memchr3_iter(b'J', b'_', b'K', bytes) {
+        match bytes[pos] {
+            b'J' if !matched[0] && pos >= 2 && match_jwt_at(bytes, pos - 2).is_some() => {
+                matched[0] = true;
+            }
+            b'_' => {
+                if !matched[1] && pos >= 3 && match_gh_token_at(bytes, pos - 3).is_some() {
+                    matched[1] = true;
+                }
+                if !matched[3] && pos >= 7 && match_stripe_key_at(bytes, pos - 7, true).is_some() {
+                    matched[3] = true;
+                }
+            }
+            b'K' => {
+                if !matched[2] && pos >= 1 && match_akia_at(bytes, pos - 1).is_some() {
+                    matched[2] = true;
+                }
+                if !matched[4] && match_pem_header_from_k(bytes, pos).is_some() {
+                    matched[4] = true;
+                }
+            }
+            _ => {}
+        }
+        if matched[0] && matched[1] && matched[2] && matched[3] && matched[4] {
+            break;
+        }
+    }
+}
 
 /// Scans arbitrary text (cassette, source, or diff) for unredacted secret patterns.
 ///
-/// Uses a compiled `RegexSet` (Aho–Corasick literal prefilter + single-pass multi-pattern DFA:
-/// <https://en.wikipedia.org/wiki/Aho%E2%80%93Corasick_algorithm>) instead of per-call `Regex::new`.
-/// Hardened against G-04 control-character / ANSI escape token-join evasion by scanning both
-/// the raw content and a sanitized copy with ANSI CSI/OSC sequences and control characters stripped.
+/// Uses a single-pass AVX2 `memchr3` prefilter + hand-written byte validators instead of
+/// regexes. Hardened against G-04 control-character / ANSI escape token-join evasion by
+/// scanning both the raw content and a sanitized copy with ANSI CSI/OSC sequences and
+/// control characters stripped.
 pub fn scan_for_unredacted_secrets(content: &str) -> Vec<String> {
-    let Some(set) = SCAN_SECRET_SET.as_ref() else {
-        return Vec::new();
-    };
     let mut matched = [false; 5];
-    for idx in set.matches(content).iter() {
-        if let Some(slot) = matched.get_mut(idx) {
-            *slot = true;
-        }
-    }
-    if let std::borrow::Cow::Owned(stripped) = strip_control_chars_cow(content, true) {
-        for idx in set.matches(&stripped).iter() {
-            if let Some(slot) = matched.get_mut(idx) {
-                *slot = true;
-            }
-        }
+    scan_bytes_for_secrets(content.as_bytes(), &mut matched);
+    if !(matched[0] && matched[1] && matched[2] && matched[3] && matched[4])
+        && let Cow::Owned(stripped) = strip_control_chars_cow(content, true)
+    {
+        scan_bytes_for_secrets(stripped.as_bytes(), &mut matched);
     }
     let mut hits = Vec::new();
     for (idx, is_hit) in matched.iter().enumerate() {
@@ -313,26 +600,72 @@ pub fn scan_for_unredacted_secrets(content: &str) -> Vec<String> {
     hits
 }
 
+// ---------------------------------------------------------------------------
+// Fast SIMD-vectorizable control-character & ANSI escape stripping
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_unicode_stripped_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
+}
+
 fn needs_control_strip(input: &str, strip_newlines_tabs: bool) -> bool {
-    // Fast ASCII byte scan; fall back to char check only on non-ASCII bytes.
     let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x80 {
-            if (b < 0x20 || b == 0x7f)
-                && (strip_newlines_tabs || !matches!(b, b'\n' | b'\r' | b'\t'))
-            {
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    let mut i = 0usize;
+    if strip_newlines_tabs {
+        for chunk in chunks {
+            let mut ok = true;
+            for &b in chunk {
+                ok &= b.wrapping_sub(0x20) < 0x5f;
+            }
+            if !ok {
+                for (off, &b) in chunk.iter().enumerate() {
+                    if b.wrapping_sub(0x20) >= 0x5f {
+                        if b < 0x80 {
+                            return true;
+                        }
+                        return input[i + off..].chars().any(|c| {
+                            matches!(c, '\n' | '\r' | '\t') || is_unicode_stripped_char(c)
+                        });
+                    }
+                }
+            }
+            i += 16;
+        }
+    } else {
+        for chunk in chunks {
+            let mut ok = true;
+            for &b in chunk {
+                ok &= (b.wrapping_sub(0x20) < 0x5f) | (b == b'\n') | (b == b'\r') | (b == b'\t');
+            }
+            if !ok {
+                for (off, &b) in chunk.iter().enumerate() {
+                    if !is_clean_ascii_byte(b, false) {
+                        if b < 0x80 {
+                            return true;
+                        }
+                        return input[i + off..].chars().any(|c| {
+                            !matches!(c, '\n' | '\r' | '\t') && is_unicode_stripped_char(c)
+                        });
+                    }
+                }
+            }
+            i += 16;
+        }
+    }
+
+    let rem_start = bytes.len() - remainder.len();
+    for (off, &b) in remainder.iter().enumerate() {
+        if !is_clean_ascii_byte(b, strip_newlines_tabs) {
+            if b < 0x80 {
                 return true;
             }
-            i += 1;
-        } else {
-            return input[i..].chars().any(|c| {
+            return input[rem_start + off..].chars().any(|c| {
                 if matches!(c, '\n' | '\r' | '\t') {
                     strip_newlines_tabs
                 } else {
-                    c.is_control()
-                        || matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
+                    is_unicode_stripped_char(c)
                 }
             });
         }
@@ -340,42 +673,124 @@ fn needs_control_strip(input: &str, strip_newlines_tabs: bool) -> bool {
     false
 }
 
-fn strip_control_chars_cow(input: &str, strip_newlines_tabs: bool) -> std::borrow::Cow<'_, str> {
-    if !needs_control_strip(input, strip_newlines_tabs) {
-        return std::borrow::Cow::Borrowed(input);
+/// Returns true if every byte in `bytes` is printable ASCII (`0x20..0x7f`) or `b'\n'`.
+fn is_ascii_printable_or_lf(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let mut ok = true;
+        for &b in chunk {
+            ok &= (b.wrapping_sub(0x20) < 0x5f) | (b == b'\n');
+        }
+        if !ok {
+            return false;
+        }
     }
-    let has_esc = input.as_bytes().contains(&0x1b);
-    let no_ansi = if has_esc {
-        let no_osc = match RE_ANSI_OSC.as_ref() {
-            Some(re) => re.replace_all(input, ""),
-            None => std::borrow::Cow::Borrowed(input),
-        };
-        match RE_ANSI_CSI.as_ref() {
-            Some(re) => match re.replace_all(&no_osc, "") {
-                std::borrow::Cow::Borrowed(_) => no_osc,
-                std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
-            },
-            None => no_osc,
+    remainder
+        .iter()
+        .all(|&b| b.wrapping_sub(0x20) < 0x5f || b == b'\n')
+}
+
+/// Attempts to match an ANSI OSC (`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`) or CSI
+/// (`\x1b\[[0-9;]*[A-Za-z]`) escape sequence starting at `pos` where `bytes[pos] == 0x1b`.
+#[inline]
+fn match_ansi_escape_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    let next = *bytes.get(pos + 1)?;
+    if next == b']' {
+        let mut j = pos + 2;
+        while j < bytes.len() {
+            match bytes[j] {
+                0x07 => return Some(j + 1),
+                0x1b => {
+                    if bytes.get(j + 1) == Some(&b'\\') {
+                        return Some(j + 2);
+                    }
+                    return None;
+                }
+                _ => j += 1,
+            }
+        }
+        None
+    } else if next == b'[' {
+        let mut j = pos + 2;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            Some(j + 1)
+        } else {
+            None
         }
     } else {
-        std::borrow::Cow::Borrowed(input)
-    };
-    let mut out = String::with_capacity(no_ansi.len());
-    for c in no_ansi.chars() {
-        if matches!(c, '\n' | '\r' | '\t') {
-            if !strip_newlines_tabs {
-                out.push(c);
-            }
-            continue;
-        }
-        if c.is_control()
-            || matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}')
-        {
-            continue;
-        }
-        out.push(c);
+        None
     }
-    std::borrow::Cow::Owned(out)
+}
+
+fn strip_control_chars_cow(input: &str, strip_newlines_tabs: bool) -> Cow<'_, str> {
+    if !needs_control_strip(input, strip_newlines_tabs) {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+
+    // Fast path for normal multi-line ASCII text when stripping newlines (e.g. secret scanning):
+    // use AVX2 memchr to skip directly between `\n` bytes and copy slices in bulk.
+    if strip_newlines_tabs && is_ascii_printable_or_lf(bytes) {
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        for nl in memchr::memchr_iter(b'\n', bytes) {
+            out.push_str(&input[cursor..nl]);
+            cursor = nl + 1;
+        }
+        out.push_str(&input[cursor..]);
+        return Cow::Owned(out);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i + 16 <= bytes.len() {
+            let mut ok = true;
+            for &b in &bytes[i..i + 16] {
+                ok &= is_clean_ascii_byte(b, strip_newlines_tabs);
+            }
+            if !ok {
+                break;
+            }
+            i += 16;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let b = bytes[i];
+        if is_clean_ascii_byte(b, strip_newlines_tabs) {
+            i += 1;
+            continue;
+        }
+        if b < 0x80 {
+            out.push_str(&input[chunk_start..i]);
+            if b == 0x1b
+                && let Some(end) = match_ansi_escape_at(bytes, i)
+            {
+                i = end;
+            } else {
+                i += 1;
+            }
+            chunk_start = i;
+        } else if let Some(c) = input[i..].chars().next() {
+            let clen = c.len_utf8();
+            if is_unicode_stripped_char(c) {
+                out.push_str(&input[chunk_start..i]);
+                i += clen;
+                chunk_start = i;
+            } else {
+                i += clen;
+            }
+        } else {
+            break;
+        }
+    }
+    out.push_str(&input[chunk_start..]);
+    Cow::Owned(out)
 }
 
 /// Strips ANSI CSI/OSC escape sequences, ASCII & Unicode control characters
@@ -384,188 +799,490 @@ pub fn strip_control_chars(input: &str) -> String {
     strip_control_chars_cow(input, false).into_owned()
 }
 
-static RE_ANSI_CSI: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").ok());
-static RE_ANSI_OSC: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").ok());
+// ---------------------------------------------------------------------------
+// AVX2 memchr / memmem secret redactor
+// ---------------------------------------------------------------------------
 
-const PAT_URL_USERINFO: &str = r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@?#]+)@";
-const PAT_PEM_BLOCK: &str =
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----";
-const PAT_PEM_HEADER: &str = r"-----BEGIN [A-Z ]*PRIVATE KEY-----";
-const PAT_JWT: &str = r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*";
-const PAT_ISSUED_TOKEN: &str = r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk_(?:live|test)_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})";
-const PAT_AUTH_SCHEME: &str = r"(?i)\b(Bearer|Basic)\s+([^\s,;]+)";
-const PAT_KV_SECRET: &str = r#"(?i)(^|[^A-Za-z0-9_-]|--)(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|authorization|password|passwd|secret|token)(\s*[=:]\s*)([^\s"'&,;]+)"#;
-const PAT_EMAIL: &str = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b";
+#[derive(Clone, Copy)]
+struct RedactEdit {
+    start: usize,
+    end: usize,
+    priority: u8,
+    replacement: &'static str,
+}
 
-/// Single-pass multi-pattern prefilter (`RegexSet` with Aho–Corasick literal prefiltering)
-/// so clean text skips all 8 `Regex::replace_all` passes in one scan.
-static REDACT_SECRET_SET: std::sync::LazyLock<Option<regex::RegexSet>> =
-    std::sync::LazyLock::new(|| {
-        regex::RegexSet::new([
-            PAT_URL_USERINFO,
-            PAT_PEM_BLOCK,
-            PAT_PEM_HEADER,
-            PAT_JWT,
-            PAT_ISSUED_TOKEN,
-            PAT_AUTH_SCHEME,
-            PAT_KV_SECRET,
-            PAT_EMAIL,
-        ])
-        .ok()
-    });
+#[inline]
+fn match_url_userinfo_at_at(bytes: &[u8], at_pos: usize) -> Option<usize> {
+    // Pattern: ([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@?#]+)@
+    // Returns start of userinfo (immediately after `://`).
+    let mut p = at_pos;
+    while p > 0 {
+        let b = bytes[p - 1];
+        if b == b'/' || b == b'@' || b == b'?' || b == b'#' || is_ascii_ws(b) {
+            break;
+        }
+        p -= 1;
+    }
+    if p == at_pos || p < 4 || &bytes[p - 3..p] != b"://" {
+        return None;
+    }
+    let scheme_end = p - 3;
+    let mut s = scheme_end;
+    while s > 0 {
+        let b = bytes[s - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-') {
+            s -= 1;
+        } else {
+            break;
+        }
+    }
+    // Trim leading non-alpha bytes so scheme starts with [A-Za-z]
+    while s < scheme_end && !bytes[s].is_ascii_alphabetic() {
+        s += 1;
+    }
+    if s < scheme_end { Some(p) } else { None }
+}
 
-static RE_URL_USERINFO: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(PAT_URL_USERINFO).ok());
-static RE_PEM_BLOCK: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(PAT_PEM_BLOCK).ok());
-static RE_PEM_HEADER: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(PAT_PEM_HEADER).ok());
-static RE_JWT: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(PAT_JWT).ok());
-static RE_ISSUED_TOKEN: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(PAT_ISSUED_TOKEN).ok());
-static RE_AUTH_SCHEME: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(PAT_AUTH_SCHEME).ok());
-static RE_KV_SECRET: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(PAT_KV_SECRET).ok());
-static RE_EMAIL: std::sync::LazyLock<Option<Regex>> =
-    std::sync::LazyLock::new(|| Regex::new(PAT_EMAIL).ok());
+#[inline]
+fn match_email_at_at(bytes: &[u8], at_pos: usize) -> Option<(usize, usize)> {
+    // Pattern: \b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b
+    let mut local_start = at_pos;
+    while local_start > 0 && is_email_local_byte(bytes[local_start - 1]) {
+        local_start -= 1;
+    }
+    if local_start == at_pos {
+        return None;
+    }
+    // Enforce leading \b: since bytes[local_start - 1] is not in [A-Za-z0-9._%+-], it is not
+    // an ASCII word char, so the match must begin on a word char [A-Za-z0-9_].
+    while local_start < at_pos && !is_word_byte(bytes[local_start]) {
+        local_start += 1;
+    }
+    if local_start == at_pos {
+        return None;
+    }
+
+    let mut dom_end = at_pos + 1;
+    while dom_end < bytes.len() && is_email_domain_byte(bytes[dom_end]) {
+        dom_end += 1;
+    }
+    // Trim trailing non-alpha bytes (dots, hyphens, digits) to find valid TLD `[A-Za-z]{2,}\b`.
+    while dom_end > at_pos + 1 && !bytes[dom_end - 1].is_ascii_alphabetic() {
+        dom_end -= 1;
+    }
+    // Enforce trailing \b: next byte must not be a word byte.
+    if dom_end < bytes.len() && is_word_byte(bytes[dom_end]) {
+        return None;
+    }
+    let mut tld_start = dom_end;
+    while tld_start > at_pos + 1 && bytes[tld_start - 1].is_ascii_alphabetic() {
+        tld_start -= 1;
+    }
+    if dom_end - tld_start < 2 || tld_start <= at_pos + 2 || bytes[tld_start - 1] != b'.' {
+        return None;
+    }
+    Some((local_start, dom_end))
+}
+
+#[inline]
+fn match_auth_scheme_at(bytes: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
+    // Pattern: (?i)\b(Bearer|Basic)\s+([^\s,;]+)
+    // Returns (ws_start, val_end) so we keep `$1` and replace `[ws_start..val_end]` with " <REDACTED:AUTH>".
+    if start > 0 && is_word_byte(bytes[start - 1]) {
+        return None;
+    }
+    let mut p = end;
+    while p < bytes.len() && is_ascii_ws(bytes[p]) {
+        p += 1;
+    }
+    if p == end || p >= bytes.len() {
+        return None;
+    }
+    let val_start = p;
+    while p < bytes.len() && !is_ascii_ws(bytes[p]) && bytes[p] != b',' && bytes[p] != b';' {
+        p += 1;
+    }
+    if p == val_start {
+        return None;
+    }
+    if bytes[val_start..p].starts_with(b"<REDACTED") {
+        return None;
+    }
+    Some((end, p))
+}
+
+#[inline]
+fn match_prefix_before_opt_sep(bytes: &[u8], pos: usize, prefix_lower: &[u8]) -> Option<usize> {
+    let plen = prefix_lower.len();
+    // Try with separator `_` or `-`
+    if pos > plen
+        && (bytes[pos - 1] == b'_' || bytes[pos - 1] == b'-')
+        && bytes[pos - 1 - plen..pos - 1].eq_ignore_ascii_case(prefix_lower)
+    {
+        return Some(pos - 1 - plen);
+    }
+    // Try without separator
+    if pos >= plen && bytes[pos - plen..pos].eq_ignore_ascii_case(prefix_lower) {
+        return Some(pos - plen);
+    }
+    None
+}
+
+#[inline]
+fn is_kv_prefix_boundary(bytes: &[u8], key_start: usize) -> bool {
+    if key_start == 0 {
+        return true;
+    }
+    let prev = bytes[key_start - 1];
+    if !is_b64url_byte(prev) {
+        return true;
+    }
+    key_start >= 2 && prev == b'-' && bytes[key_start - 2] == b'-'
+}
+
+#[inline]
+fn match_kv_secret_at_sep(bytes: &[u8], sep_pos: usize) -> Option<(usize, usize)> {
+    // Pattern: (?i)(^|[^A-Za-z0-9_-]|--)(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|authorization|password|passwd|secret|token)(\s*[=:]\s*)([^\s"'&,;]+)
+    // Triggered at `=` or `:` (`sep_pos`); rejects non-matching keys in 1 byte check.
+    let mut key_end = sep_pos;
+    if key_end < 5 {
+        return None;
+    }
+    // Fast-path: check immediate preceding byte before whitespace loop.
+    let mut last = bytes[key_end - 1];
+    if is_ascii_ws(last) {
+        key_end -= 1;
+        while key_end > 0 && is_ascii_ws(bytes[key_end - 1]) {
+            key_end -= 1;
+        }
+        if key_end < 5 {
+            return None;
+        }
+        last = bytes[key_end - 1];
+    }
+    let key_start = match last | 0x20 {
+        b'y' => {
+            // `api[_-]?key` or `private[_-]?key`
+            if !bytes[key_end - 3..key_end].eq_ignore_ascii_case(b"key") {
+                return None;
+            }
+            let base = key_end - 3;
+            match_prefix_before_opt_sep(bytes, base, b"api")
+                .or_else(|| match_prefix_before_opt_sep(bytes, base, b"private"))?
+        }
+        b'n' => {
+            // `(access|refresh|id)?[_-]?token` or `authorization`
+            if bytes[key_end - 5..key_end].eq_ignore_ascii_case(b"token") {
+                let base = key_end - 5;
+                let candidate = match_prefix_before_opt_sep(bytes, base, b"access")
+                    .or_else(|| match_prefix_before_opt_sep(bytes, base, b"refresh"))
+                    .or_else(|| match_prefix_before_opt_sep(bytes, base, b"id"));
+                match candidate {
+                    Some(ks) if is_kv_prefix_boundary(bytes, ks) => ks,
+                    _ => base,
+                }
+            } else if key_end >= 13
+                && bytes[key_end - 13..key_end].eq_ignore_ascii_case(b"authorization")
+            {
+                key_end - 13
+            } else {
+                return None;
+            }
+        }
+        b't' => {
+            // `(client[_-]?)?secret`
+            if key_end < 6 || !bytes[key_end - 6..key_end].eq_ignore_ascii_case(b"secret") {
+                return None;
+            }
+            let base = key_end - 6;
+            match match_prefix_before_opt_sep(bytes, base, b"client") {
+                Some(ks) if is_kv_prefix_boundary(bytes, ks) => ks,
+                _ => base,
+            }
+        }
+        b'd' => {
+            // `password` or `passwd`
+            if key_end >= 8 && bytes[key_end - 8..key_end].eq_ignore_ascii_case(b"password") {
+                key_end - 8
+            } else if key_end >= 6 && bytes[key_end - 6..key_end].eq_ignore_ascii_case(b"passwd") {
+                key_end - 6
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    if !is_kv_prefix_boundary(bytes, key_start) {
+        return None;
+    }
+
+    let mut p = sep_pos + 1;
+    while p < bytes.len() && is_ascii_ws(bytes[p]) {
+        p += 1;
+    }
+    let val_start = p;
+    while p < bytes.len()
+        && !is_ascii_ws(bytes[p])
+        && !matches!(bytes[p], b'"' | b'\'' | b'&' | b',' | b';')
+    {
+        p += 1;
+    }
+    if p == val_start {
+        return None;
+    }
+    if bytes[val_start..p].starts_with(b"<REDACTED") {
+        return None;
+    }
+    Some((val_start, p))
+}
+
+fn collect_redact_edits(bytes: &[u8], include_emails: bool) -> Vec<RedactEdit> {
+    let mut edits = Vec::new();
+
+    // 1. AVX2 memchr3 scan for J (JWT), _ (GitHub/Stripe tokens), K (AWS AKIA / PEM).
+    for pos in memchr::memchr3_iter(b'J', b'_', b'K', bytes) {
+        match bytes[pos] {
+            b'J' if pos >= 2 => {
+                if let Some(jwt_end) = match_jwt_at(bytes, pos - 2) {
+                    edits.push(RedactEdit {
+                        start: pos - 2,
+                        end: jwt_end,
+                        priority: 3,
+                        replacement: "<REDACTED:JWT>",
+                    });
+                }
+            }
+            b'_' => {
+                if pos >= 3
+                    && let Some(tok_end) = match_gh_token_at(bytes, pos - 3)
+                {
+                    edits.push(RedactEdit {
+                        start: pos - 3,
+                        end: tok_end,
+                        priority: 4,
+                        replacement: "<REDACTED:TOKEN>",
+                    });
+                } else if pos >= 10
+                    && let Some(tok_end) = match_github_pat_at(bytes, pos - 10)
+                {
+                    edits.push(RedactEdit {
+                        start: pos - 10,
+                        end: tok_end,
+                        priority: 4,
+                        replacement: "<REDACTED:TOKEN>",
+                    });
+                } else if pos >= 7
+                    && let Some(tok_end) = match_stripe_key_at(bytes, pos - 7, false)
+                {
+                    edits.push(RedactEdit {
+                        start: pos - 7,
+                        end: tok_end,
+                        priority: 4,
+                        replacement: "<REDACTED:TOKEN>",
+                    });
+                }
+            }
+            b'K' => {
+                if pos >= 1
+                    && let Some(tok_end) = match_akia_at(bytes, pos - 1)
+                {
+                    edits.push(RedactEdit {
+                        start: pos - 1,
+                        end: tok_end,
+                        priority: 4,
+                        replacement: "<REDACTED:TOKEN>",
+                    });
+                } else if let Some((hdr_start, hdr_end)) = match_pem_header_from_k(bytes, pos) {
+                    if let Some(block_end) = match_pem_block_from_header_end(bytes, hdr_end) {
+                        edits.push(RedactEdit {
+                            start: hdr_start,
+                            end: block_end,
+                            priority: 1,
+                            replacement: "<REDACTED:PRIVATE_KEY>",
+                        });
+                    } else {
+                        edits.push(RedactEdit {
+                            start: hdr_start,
+                            end: hdr_end,
+                            priority: 2,
+                            replacement: "<REDACTED:PRIVATE_KEY>",
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. AVX2 memmem scans for `sk-` and `xox` issued tokens.
+    for pos in memchr::memmem::find_iter(bytes, b"sk-") {
+        if let Some(tok_end) = match_sk_dash_at(bytes, pos) {
+            edits.push(RedactEdit {
+                start: pos,
+                end: tok_end,
+                priority: 4,
+                replacement: "<REDACTED:TOKEN>",
+            });
+        }
+    }
+    for pos in memchr::memmem::find_iter(bytes, b"xox") {
+        if let Some(tok_end) = match_slack_token_at(bytes, pos) {
+            edits.push(RedactEdit {
+                start: pos,
+                end: tok_end,
+                priority: 4,
+                replacement: "<REDACTED:TOKEN>",
+            });
+        }
+    }
+
+    // 3. AVX2 memchr scan for `@` (URL userinfo + email).
+    for at_pos in memchr::memchr_iter(b'@', bytes) {
+        if let Some(userinfo_start) = match_url_userinfo_at_at(bytes, at_pos) {
+            edits.push(RedactEdit {
+                start: userinfo_start,
+                end: at_pos + 1,
+                priority: 0,
+                replacement: "",
+            });
+        }
+        if include_emails
+            && let Some((es, ee)) = match_email_at_at(bytes, at_pos)
+        {
+            edits.push(RedactEdit {
+                start: es,
+                end: ee,
+                priority: 7,
+                replacement: "<REDACTED:EMAIL>",
+            });
+        }
+    }
+
+    // 4. AVX2 memchr2 scan for `Bearer`/`Basic` auth schemes.
+    for pos in memchr::memchr2_iter(b'b', b'B', bytes) {
+        let Some(&second) = bytes.get(pos + 1) else {
+            break;
+        };
+        let end = match second {
+            b'e' | b'E'
+                if pos + 6 < bytes.len()
+                    && bytes[pos + 2..pos + 6].eq_ignore_ascii_case(b"arer") =>
+            {
+                pos + 6
+            }
+            b'a' | b'A'
+                if pos + 5 < bytes.len()
+                    && bytes[pos + 2..pos + 5].eq_ignore_ascii_case(b"sic") =>
+            {
+                pos + 5
+            }
+            _ => continue,
+        };
+        if let Some((ws_start, val_end)) = match_auth_scheme_at(bytes, pos, end) {
+            edits.push(RedactEdit {
+                start: ws_start,
+                end: val_end,
+                priority: 5,
+                replacement: " <REDACTED:AUTH>",
+            });
+        }
+    }
+
+    // 5. AVX2 memchr2 scan for `=` / `:` KV secrets.
+    for sep_pos in memchr::memchr2_iter(b'=', b':', bytes) {
+        if sep_pos >= 5 {
+            let prev = bytes[sep_pos - 1];
+            if !matches!(prev | 0x20, b'y' | b'n' | b't' | b'd') && !is_ascii_ws(prev) {
+                continue;
+            }
+            if let Some((vs, ve)) = match_kv_secret_at_sep(bytes, sep_pos) {
+                edits.push(RedactEdit {
+                    start: vs,
+                    end: ve,
+                    priority: 6,
+                    replacement: "<REDACTED:SECRET>",
+                });
+            }
+        }
+    }
+
+    edits
+}
+
+/// Applies non-overlapping edits in priority order and returns `(output, needs_recheck)`.
+/// `needs_recheck` is false when no deletion (priority 0) or partial non-whitespace overlap
+/// occurred, proving the output is already at fixed point without a redundant second scan.
+fn apply_redact_edits(input: &str, mut edits: Vec<RedactEdit>) -> (String, bool) {
+    let bytes = input.as_bytes();
+    let mut needs_recheck = false;
+    let already_disjoint = edits.windows(2).all(|w| w[0].end <= w[1].start);
+    let selected: Vec<RedactEdit> = if already_disjoint {
+        for e in &edits {
+            if e.priority == 0 {
+                needs_recheck = true;
+            }
+        }
+        edits
+    } else {
+        edits.sort_by_key(|e| (e.priority, e.start));
+        let mut accepted: Vec<RedactEdit> = Vec::with_capacity(edits.len());
+        for edit in edits {
+            let idx = accepted.partition_point(|a| a.end <= edit.start);
+            let overlap = accepted.get(idx).filter(|a| a.start < edit.end);
+            if let Some(winner) = overlap {
+                // If a KV/Auth rule had non-whitespace value bytes before the higher-priority
+                // token it overlapped (e.g. `token=prefix_AKIA...`), the prefix remains
+                // unredacted and needs a second pass. Pure leading whitespace (e.g. `Bearer eyJ...`)
+                // leaves the value starting with `<REDACTED:...>` so no recheck is needed.
+                if (edit.priority == 5 || edit.priority == 6)
+                    && edit.start < winner.start
+                    && bytes[edit.start..winner.start]
+                        .iter()
+                        .any(|&b| !is_ascii_ws(b))
+                {
+                    needs_recheck = true;
+                }
+            } else {
+                if edit.priority == 0 {
+                    needs_recheck = true;
+                }
+                accepted.insert(idx, edit);
+            }
+        }
+        accepted
+    };
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for edit in selected {
+        if edit.start >= cursor && edit.end <= input.len() {
+            out.push_str(&input[cursor..edit.start]);
+            out.push_str(edit.replacement);
+            cursor = edit.end;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    (out, needs_recheck)
+}
 
 fn redact_secrets_once_cow(
     input: &str,
     include_emails: bool,
     already_stripped: bool,
-) -> std::borrow::Cow<'_, str> {
-    let mut s = if already_stripped {
-        std::borrow::Cow::Borrowed(input)
+) -> (Cow<'_, str>, bool) {
+    let s = if already_stripped {
+        Cow::Borrowed(input)
     } else {
         strip_control_chars_cow(input, false)
     };
 
-    let matched = if let Some(set) = REDACT_SECRET_SET.as_ref() {
-        let m = set.matches(s.as_ref());
-        if !m.matched_any() || (!include_emails && m.iter().all(|idx| idx == 7)) {
-            return s;
-        }
-        Some(m)
-    } else {
-        None
-    };
-
-    let want = |idx: usize| matched.as_ref().is_none_or(|m| m.matched(idx));
-
-    if want(0)
-        && let Some(re) = RE_URL_USERINFO.as_ref()
-        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "$1")
-    {
-        s = std::borrow::Cow::Owned(rep);
+    let edits = collect_redact_edits(s.as_ref().as_bytes(), include_emails);
+    if edits.is_empty() {
+        return (s, false);
     }
-    if want(1)
-        && let Some(re) = RE_PEM_BLOCK.as_ref()
-        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:PRIVATE_KEY>")
-    {
-        s = std::borrow::Cow::Owned(rep);
-    }
-    if want(2)
-        && let Some(re) = RE_PEM_HEADER.as_ref()
-        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:PRIVATE_KEY>")
-    {
-        s = std::borrow::Cow::Owned(rep);
-    }
-    if want(3)
-        && let Some(re) = RE_JWT.as_ref()
-        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:JWT>")
-    {
-        s = std::borrow::Cow::Owned(rep);
-    }
-    if want(4)
-        && let Some(re) = RE_ISSUED_TOKEN.as_ref()
-        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:TOKEN>")
-    {
-        s = std::borrow::Cow::Owned(rep);
-    }
-    if want(5)
-        && let Some(re) = RE_AUTH_SCHEME.as_ref()
-        && let Some(rep) = replace_unredacted_auth_scheme(re, s.as_ref())
-    {
-        s = std::borrow::Cow::Owned(rep);
-    }
-    if want(6)
-        && let Some(re) = RE_KV_SECRET.as_ref()
-        && let Some(rep) = replace_unredacted_kv_secret(re, s.as_ref())
-    {
-        s = std::borrow::Cow::Owned(rep);
-    }
-    if include_emails
-        && want(7)
-        && let Some(re) = RE_EMAIL.as_ref()
-        && let std::borrow::Cow::Owned(rep) = re.replace_all(s.as_ref(), "<REDACTED:EMAIL>")
-    {
-        s = std::borrow::Cow::Owned(rep);
-    }
-    s
-}
-
-fn replace_unredacted_auth_scheme(re: &Regex, input: &str) -> Option<String> {
-    let mut out: Option<String> = None;
-    let mut last = 0usize;
-    for caps in re.captures_iter(input) {
-        let Some(m) = caps.get(0) else {
-            continue;
-        };
-        let val = caps.get(2).map_or("", |g| g.as_str());
-        if val.starts_with("<REDACTED") {
-            continue;
-        }
-        let scheme = caps.get(1).map_or("", |g| g.as_str());
-        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-        buf.push_str(&input[last..m.start()]);
-        buf.push_str(scheme);
-        buf.push_str(" <REDACTED:AUTH>");
-        last = m.end();
-    }
-    if let Some(mut buf) = out {
-        buf.push_str(&input[last..]);
-        Some(buf)
-    } else {
-        None
-    }
-}
-
-fn replace_unredacted_kv_secret(re: &Regex, input: &str) -> Option<String> {
-    let mut out: Option<String> = None;
-    let mut last = 0usize;
-    for caps in re.captures_iter(input) {
-        let Some(m) = caps.get(0) else {
-            continue;
-        };
-        let val = caps.get(4).map_or("", |g| g.as_str());
-        if val.starts_with("<REDACTED") {
-            continue;
-        }
-        let prefix = caps.get(1).map_or("", |g| g.as_str());
-        let key = caps.get(2).map_or("", |g| g.as_str());
-        let sep = caps.get(3).map_or("", |g| g.as_str());
-        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-        buf.push_str(&input[last..m.start()]);
-        buf.push_str(prefix);
-        buf.push_str(key);
-        buf.push_str(sep);
-        buf.push_str("<REDACTED:SECRET>");
-        last = m.end();
-    }
-    if let Some(mut buf) = out {
-        buf.push_str(&input[last..]);
-        Some(buf)
-    } else {
-        None
-    }
-}
-
-fn redact_secrets_once(input: &str, include_emails: bool) -> String {
-    redact_secrets_once_cow(input, include_emails, false).into_owned()
+    let (out, needs_recheck) = apply_redact_edits(s.as_ref(), edits);
+    (Cow::Owned(out), needs_recheck)
 }
 
 /// Sanitizes control characters and redacts secrets, URL userinfo, and email addresses
@@ -574,50 +1291,84 @@ fn redact_secrets_once(input: &str, include_emails: bool) -> String {
 ///
 /// Guaranteed idempotent: `redact(&redact(x)) == redact(x)`.
 pub fn redact(input: &str) -> String {
-    let mut current = strip_control_chars_cow(input, false).into_owned();
-    for _ in 0..8 {
-        match redact_secrets_once_cow(&current, true, true) {
-            std::borrow::Cow::Borrowed(_) => break,
-            std::borrow::Cow::Owned(next) => {
+    let stripped = strip_control_chars_cow(input, false);
+    let (first, mut needs_recheck) = redact_secrets_once_cow(stripped.as_ref(), true, true);
+    let mut current = match first {
+        Cow::Borrowed(_) => return stripped.into_owned(),
+        Cow::Owned(next) => next,
+    };
+    if !needs_recheck {
+        return current;
+    }
+    for _ in 0..7 {
+        let (res, recheck) = redact_secrets_once_cow(&current, true, true);
+        needs_recheck = recheck;
+        match res {
+            Cow::Borrowed(_) => break,
+            Cow::Owned(next) => {
                 if next == current {
                     break;
                 }
                 current = next;
+                if !needs_recheck {
+                    break;
+                }
             }
         }
     }
     current
 }
 
+#[inline]
 fn is_sensitive_argv_flag(flag: &str) -> bool {
-    matches!(
-        flag.to_ascii_lowercase().as_str(),
-        "--api-key"
-            | "--apikey"
-            | "--key"
-            | "--token"
-            | "--secret"
-            | "--password"
-            | "--passwd"
-            | "--authorization"
-            | "--auth"
-            | "--access-token"
-            | "--refresh-token"
-            | "--client-secret"
-            | "--id-token"
-            | "--private-key"
-            | "--bearer"
-    )
+    match flag.len() {
+        5 => flag.eq_ignore_ascii_case("--key"),
+        6 => flag.eq_ignore_ascii_case("--auth"),
+        7 => flag.eq_ignore_ascii_case("--token"),
+        8 => {
+            flag.eq_ignore_ascii_case("--secret")
+                || flag.eq_ignore_ascii_case("--passwd")
+                || flag.eq_ignore_ascii_case("--apikey")
+                || flag.eq_ignore_ascii_case("--bearer")
+        }
+        9 => flag.eq_ignore_ascii_case("--api-key"),
+        10 => flag.eq_ignore_ascii_case("--password") || flag.eq_ignore_ascii_case("--id-token"),
+        13 => flag.eq_ignore_ascii_case("--private-key"),
+        14 => flag.eq_ignore_ascii_case("--access-token"),
+        15 => {
+            flag.eq_ignore_ascii_case("--authorization")
+                || flag.eq_ignore_ascii_case("--refresh-token")
+                || flag.eq_ignore_ascii_case("--client-secret")
+        }
+        _ => false,
+    }
 }
 
 fn redact_argv_token(raw: &str) -> String {
-    let mut current = raw.to_string();
-    for _ in 0..8 {
-        let next = redact_secrets_once(&current, false);
-        if next == current {
-            break;
+    let stripped = strip_control_chars_cow(raw, false);
+    let (first, mut needs_recheck) = redact_secrets_once_cow(stripped.as_ref(), false, true);
+    let mut current = match first {
+        Cow::Borrowed(_) => return stripped.into_owned(),
+        Cow::Owned(next) => next,
+    };
+    if !needs_recheck {
+        return current;
+    }
+    for _ in 0..7 {
+        let (res, recheck) = redact_secrets_once_cow(&current, false, true);
+        needs_recheck = recheck;
+        match res {
+            Cow::Borrowed(_) => break,
+            Cow::Owned(next) => {
+                if next == current {
+                    break;
+                }
+                current = next;
+                if !needs_recheck {
+                    break;
+                }
+            }
         }
-        current = next;
     }
     current
 }
@@ -671,61 +1422,107 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
     out
 }
 
-fn shorten_home_prefix(input: &str, home_dir: &str) -> String {
+fn shorten_home_prefix_cow<'a>(input: &'a str, home_dir: &str) -> Cow<'a, str> {
     let trimmed = home_dir.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
-    let with_slash = format!("{trimmed}/");
-    let mut s = input.replace(&with_slash, "~/");
-    let with_backslash = format!("{trimmed}\\");
-    s = s.replace(&with_backslash, "~/");
+    let haystack = input.as_bytes();
+    let needle = trimmed.as_bytes();
+    let Some(first) = memchr::memmem::find(haystack, needle) else {
+        return Cow::Borrowed(input);
+    };
 
-    // Also replace standalone `$HOME` occurrences not followed by path/identifier chars.
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s.as_str();
-    while let Some(idx) = rest.find(trimmed) {
-        out.push_str(&rest[..idx]);
-        let after_idx = idx + trimmed.len();
-        let next_char = rest[after_idx..].chars().next();
-        let is_boundary = match next_char {
-            None => true,
-            Some(c) => !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')),
-        };
-        if is_boundary {
-            out.push('~');
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut pos = first;
+    loop {
+        let after_idx = pos + needle.len();
+        let next_byte = haystack.get(after_idx).copied();
+        if next_byte == Some(b'/') {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..pos]);
+            buf.push_str("~/");
+            cursor = after_idx + 1;
+        } else if next_byte == Some(b'\\') {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..pos]);
+            buf.push_str("~/");
+            cursor = after_idx + 1;
         } else {
-            out.push_str(trimmed);
+            let is_boundary = match input[after_idx..].chars().next() {
+                None => true,
+                Some(c) => !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')),
+            };
+            if is_boundary {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[cursor..pos]);
+                buf.push('~');
+                cursor = after_idx;
+            }
         }
-        rest = &rest[after_idx..];
+        let next_search = cursor.max(after_idx);
+        match memchr::memmem::find(&haystack[next_search..], needle) {
+            Some(rel) => pos = next_search + rel,
+            None => break,
+        }
     }
-    out.push_str(rest);
-    out
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 /// Scrubs privacy-sensitive text by stripping control characters, shortening `$HOME`
 /// prefixes to `~/`, and redacting email addresses (`user@host`) and secrets to fixed point.
 pub fn scrub_privacy_text(input: &str, home_dir: Option<&str>) -> String {
-    let mut current = strip_control_chars_cow(input, false).into_owned();
-    for _ in 0..8 {
-        let after_home = if let Some(home) = home_dir {
-            let trimmed = home.trim_end_matches('/');
-            if !trimmed.is_empty() && current.contains(trimmed) {
-                std::borrow::Cow::Owned(shorten_home_prefix(&current, home))
-            } else {
-                std::borrow::Cow::Borrowed(current.as_str())
+    let stripped = strip_control_chars_cow(input, false);
+    let home_has_tilde = home_dir.is_some_and(|h| h.as_bytes().contains(&b'~'));
+
+    let after_home = match home_dir {
+        Some(home) => shorten_home_prefix_cow(stripped.as_ref(), home),
+        None => Cow::Borrowed(stripped.as_ref()),
+    };
+    let (redacted, needs_recheck) = match redact_secrets_once_cow(after_home.as_ref(), true, true) {
+        (Cow::Borrowed(_), _) => (None, false),
+        (Cow::Owned(s), recheck) => (Some(s), recheck),
+    };
+    let mut current = match (after_home, redacted) {
+        (Cow::Borrowed(_), None) => return stripped.into_owned(),
+        (Cow::Owned(s), None) => {
+            if !home_has_tilde {
+                return s;
             }
-        } else {
-            std::borrow::Cow::Borrowed(current.as_str())
+            s
+        }
+        (_, Some(s)) => {
+            if !needs_recheck && !home_has_tilde && home_dir.is_none_or(|h| {
+                let trimmed = h.trim_end_matches(['/', '\\']);
+                trimmed.is_empty() || memchr::memmem::find(s.as_bytes(), trimmed.as_bytes()).is_none()
+            }) {
+                return s;
+            }
+            s
+        }
+    };
+
+    for _ in 0..7 {
+        let after_home = match home_dir {
+            Some(home) => shorten_home_prefix_cow(&current, home),
+            None => Cow::Borrowed(current.as_str()),
         };
         let redacted = match redact_secrets_once_cow(after_home.as_ref(), true, true) {
-            std::borrow::Cow::Borrowed(_) => None,
-            std::borrow::Cow::Owned(s) => Some(s),
+            (Cow::Borrowed(_), _) => None,
+            (Cow::Owned(s), _) => Some(s),
         };
         let next = match (after_home, redacted) {
-            (std::borrow::Cow::Borrowed(_), None) => break,
+            (Cow::Borrowed(_), None) => break,
             (_, Some(s)) => s,
-            (std::borrow::Cow::Owned(s), None) => s,
+            (Cow::Owned(s), None) => s,
         };
         if next == current {
             break;
@@ -864,5 +1661,41 @@ mod tests {
         assert!(!scrubbed.contains("example.com"), "got: {scrubbed}");
         assert!(scrubbed.contains("<REDACTED:EMAIL>"), "got: {scrubbed}");
         assert_eq!(scrub_privacy_text(&scrubbed, Some(home)), scrubbed);
+    }
+
+    #[test]
+    fn redact_preserves_rule_precedence_and_edge_cases() {
+        let jwt = [
+            "eyJ",
+            "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkJlbmNoIn0.",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ]
+        .concat();
+        assert_eq!(
+            redact(&format!("Authorization: Bearer {jwt}")),
+            "Authorization: <REDACTED:SECRET> <REDACTED:JWT>"
+        );
+        assert_eq!(
+            redact("Authorization: Bearer my_secret_token"),
+            "Authorization: <REDACTED:SECRET> <REDACTED:AUTH>"
+        );
+        assert_eq!(
+            redact("https://alice:s3cr3t@api.example.com/v1/items"),
+            "https://api.example.com/v1/items"
+        );
+        assert_eq!(
+            redact("api_key=alice@example.com"),
+            "api_key=<REDACTED:SECRET>"
+        );
+        let pem = [
+            "-----BEGIN ",
+            "RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END ",
+            "RSA PRIVATE KEY-----",
+        ]
+        .concat();
+        assert_eq!(redact(&pem), "<REDACTED:PRIVATE_KEY>");
+        let pem_hdr = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        assert_eq!(redact(&pem_hdr), "<REDACTED:PRIVATE_KEY>");
     }
 }

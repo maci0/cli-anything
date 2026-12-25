@@ -16,7 +16,9 @@ pub use clispec::{
     Effects, ErrorSpec, FieldType, GlobalArg, OutcomeSpec, OutputDefaults, OutputField, OutputKind,
     PaginationSpec, PaginationStyle, Severity, validate_clispec,
 };
-pub use export::{compile_target_to_clispec, render_opencli_json, render_usage_kdl};
+pub use export::{
+    compile_target_to_clispec, render_opencli_json, render_opencli_json_pretty, render_usage_kdl,
+};
 pub use target::{AuthFlow, EndpointSpec, ParamLocation, ParamSpec, PolicyMode, TargetKind, TargetSpec};
 pub use wire::{
     ContentEncoding, MultipartPart, OrderedHeader, RedactionRecord, StreamFrame, TransportProtocol,

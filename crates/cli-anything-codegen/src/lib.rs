@@ -12,12 +12,12 @@ mod skill;
 
 use cli_anything_evidence::{ErrorKind, ToolError};
 use cli_anything_ir::{
-    TargetSpec, compile_target_to_clispec, render_opencli_json, render_usage_kdl,
+    TargetSpec, compile_target_to_clispec, render_opencli_json_pretty, render_usage_kdl,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub use codegen::enrich_clispec;
+pub use codegen::{enrich_clispec, enrich_clispec_in_place};
 pub use dist::{DistArtifacts, generate_dist_artifacts};
 pub use skill::{
     SkillBudget, SkillLintFinding, SkillLintReport, lint_skill, lint_skill_against_clispec,
@@ -44,16 +44,25 @@ pub fn generate_workspace_artifacts(
 ) -> Result<GeneratedArtifacts, ToolError> {
     validate_cli_name(&target.cli_name)?;
 
-    let spec = codegen::enrich_clispec(target, &compile_target_to_clispec(target));
-    let mut clispec_json = serde_json::to_string_pretty(&spec).map_err(|e| {
+    let mut spec = compile_target_to_clispec(target);
+    codegen::enrich_clispec_in_place(target, &mut spec);
+
+    let mut clispec_buf = Vec::with_capacity(4096 + spec.commands.len() * 1024);
+    serde_json::to_writer_pretty(&mut clispec_buf, &spec).map_err(|e| {
         ToolError::new(
             ErrorKind::Internal,
             format!("failed to serialize clispec v0.3 document: {e}"),
         )
     })?;
+    let mut clispec_json = String::from_utf8(clispec_buf).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("clispec v0.3 serialization produced non-UTF-8: {e}"),
+        )
+    })?;
+
     let usage_kdl = render_usage_kdl(&spec);
-    let opencli_val = render_opencli_json(&spec);
-    let mut opencli_json = serde_json::to_string_pretty(&opencli_val).map_err(|e| {
+    let mut opencli_json = render_opencli_json_pretty(&spec).map_err(|e| {
         ToolError::new(
             ErrorKind::Internal,
             format!("failed to serialize opencli document: {e}"),
@@ -76,6 +85,17 @@ pub fn generate_workspace_artifacts(
     let skill_dir = cli_dir.join("skills").join(&target.cli_name);
     let refs_dir = skill_dir.join("references");
 
+    for dir in [&specs_dir, &src_dir, &tests_dir, &refs_dir] {
+        if !dir.is_dir() {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                ToolError::new(
+                    ErrorKind::Internal,
+                    format!("failed to create directory '{}': {e}", dir.display()),
+                )
+            })?;
+        }
+    }
+
     let clispec_path = specs_dir.join("clispec.v0.3.json");
     let usage_path = specs_dir.join("usage.kdl");
     let opencli_path = specs_dir.join("opencli.json");
@@ -87,14 +107,14 @@ pub fn generate_workspace_artifacts(
 
     let mut files_written = Vec::with_capacity(8);
 
-    write_artifact(&clispec_path, &clispec_json, out_root, &mut files_written)?;
-    write_artifact(&usage_path, &usage_kdl, out_root, &mut files_written)?;
-    write_artifact(&opencli_path, &opencli_json, out_root, &mut files_written)?;
-    write_artifact(&cargo_path, &cargo_toml, out_root, &mut files_written)?;
-    write_artifact(&main_path, &main_rs, out_root, &mut files_written)?;
-    write_artifact(&conformance_path, &conformance_rs, out_root, &mut files_written)?;
-    write_artifact(&skill_path, &skill_md, out_root, &mut files_written)?;
-    write_artifact(&workflows_path, &workflows_md, out_root, &mut files_written)?;
+    write_artifact_ready(&clispec_path, &clispec_json, out_root, &mut files_written)?;
+    write_artifact_ready(&usage_path, &usage_kdl, out_root, &mut files_written)?;
+    write_artifact_ready(&opencli_path, &opencli_json, out_root, &mut files_written)?;
+    write_artifact_ready(&cargo_path, &cargo_toml, out_root, &mut files_written)?;
+    write_artifact_ready(&main_path, &main_rs, out_root, &mut files_written)?;
+    write_artifact_ready(&conformance_path, &conformance_rs, out_root, &mut files_written)?;
+    write_artifact_ready(&skill_path, &skill_md, out_root, &mut files_written)?;
+    write_artifact_ready(&workflows_path, &workflows_md, out_root, &mut files_written)?;
 
     Ok(GeneratedArtifacts {
         cli_dir,
@@ -137,6 +157,15 @@ pub(crate) fn write_artifact(
             )
         })?;
     }
+    write_artifact_ready(path, content, out_root, files_written)
+}
+
+fn write_artifact_ready(
+    path: &Path,
+    content: &str,
+    out_root: &Path,
+    files_written: &mut Vec<String>,
+) -> Result<(), ToolError> {
     std::fs::write(path, content).map_err(|e| {
         ToolError::new(
             ErrorKind::Internal,

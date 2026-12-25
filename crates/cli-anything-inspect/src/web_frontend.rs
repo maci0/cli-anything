@@ -28,12 +28,14 @@ use cli_anything_ir::{
     AuthFlow, ContentEncoding, EndpointSpec, OrderedHeader, ParamLocation, ParamSpec, PolicyMode,
     TargetKind, TargetSpec, TransportProtocol, WireBody, WireExchange, WireRequest, WireResponse,
 };
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use cli_anything_wire::Redactor;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Instant;
 
 /// Default cumulative byte budget across all speculative JS bundle fetches (16 MiB).
@@ -1769,9 +1771,21 @@ fn extract_dynamic_chunk_urls_raw(
     source: &str,
     entry_host: &str,
 ) -> Vec<String> {
+    static EXT_PREFILTER: LazyLock<Option<AhoCorasick>> =
+        LazyLock::new(|| AhoCorasick::new([".js", ".mjs", ".ts", ".mts"]).ok());
+    static FRAMEWORK_PREFIX_PREFILTER: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
+        AhoCorasick::new(["/_nuxt/", "/_assets/", "/_app/immutable/", "/assets/", "/build/"]).ok()
+    });
     static DYNAMIC_IMPORT_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static RELATIVE_FROM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static FRAMEWORK_CHUNK_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let src_bytes = source.as_bytes();
+    if let Some(ac) = EXT_PREFILTER.as_ref()
+        && ac.find(src_bytes).is_none()
+    {
+        return Vec::new();
+    }
 
     let Ok(base) = url::Url::parse(bundle_url) else {
         return Vec::new();
@@ -1780,34 +1794,52 @@ fn extract_dynamic_chunk_urls_raw(
     let mut out = Vec::new();
     let mut seen_spans: BTreeSet<(usize, usize)> = BTreeSet::new();
 
+    let has_import = memchr::memmem::find(src_bytes, b"import").is_some();
+    let has_from = memchr::memmem::find(src_bytes, b"from").is_some();
+    let has_framework = FRAMEWORK_PREFIX_PREFILTER
+        .as_ref()
+        .is_none_or(|ac| ac.find(src_bytes).is_some());
+
     let regexes = [
         // Dynamic ES import("./chunk.js"), import('../nodes/1.js'), import(`./route.ts`)
-        DYNAMIC_IMPORT_RE
-            .get_or_init(|| {
-                Regex::new(
-                    r#"\bimport\s*\(\s*["'`]([^"'`\s()${}]+\.(?:m?js|m?ts)(?:\?[^"'`\s()#]*)?(?:#[^"'`\s()]*)?)["'`]\s*\)"#,
-                )
-                .ok()
-            })
-            .as_ref(),
+        if has_import {
+            DYNAMIC_IMPORT_RE
+                .get_or_init(|| {
+                    Regex::new(
+                        r#"\bimport\s*\(\s*["'`]([^"'`\s()${}]+\.(?:m?js|m?ts)(?:\?[^"'`\s()#]*)?(?:#[^"'`\s()]*)?)["'`]\s*\)"#,
+                    )
+                    .ok()
+                })
+                .as_ref()
+        } else {
+            None
+        },
         // Static relative ES imports: from"./chunks/api.js" or from '../chunks/api.ts'
-        RELATIVE_FROM_RE
-            .get_or_init(|| {
-                Regex::new(
-                    r#"\bfrom\s*["'](\.\.?/[^"'\s]+\.(?:m?js|m?ts)(?:\?[^"'\s#]*)?(?:#[^"'\s]*)?)["']"#,
-                )
-                .ok()
-            })
-            .as_ref(),
+        if has_from {
+            RELATIVE_FROM_RE
+                .get_or_init(|| {
+                    Regex::new(
+                        r#"\bfrom\s*["'](\.\.?/[^"'\s]+\.(?:m?js|m?ts)(?:\?[^"'\s#]*)?(?:#[^"'\s]*)?)["']"#,
+                    )
+                    .ok()
+                })
+                .as_ref()
+        } else {
+            None
+        },
         // Vite / Nuxt / SvelteKit / Remix absolute chunk paths: "/_nuxt/foo.js", "/assets/bar.ts", "/build/baz.js", "/_app/immutable/..."
-        FRAMEWORK_CHUNK_RE
-            .get_or_init(|| {
-                Regex::new(
-                    r#"["'](/(?:_nuxt|_assets|_app/immutable|assets|build)/[A-Za-z0-9_./-]+\.(?:m?js|m?ts)(?:\?[^"'\s#]*)?(?:#[^"'\s]*)?)["']"#,
-                )
-                .ok()
-            })
-            .as_ref(),
+        if has_framework {
+            FRAMEWORK_CHUNK_RE
+                .get_or_init(|| {
+                    Regex::new(
+                        r#"["'](/(?:_nuxt|_assets|_app/immutable|assets|build)/[A-Za-z0-9_./-]+\.(?:m?js|m?ts)(?:\?[^"'\s#]*)?(?:#[^"'\s]*)?)["']"#,
+                    )
+                    .ok()
+                })
+                .as_ref()
+        } else {
+            None
+        },
     ];
 
     for re in regexes.into_iter().flatten() {
@@ -1867,44 +1899,109 @@ struct SpaAuthSignals {
 
 impl SpaAuthSignals {
     fn scan_source(&mut self, source: &str) {
+        const PATTERNS: [&str; 18] = [
+            "accounts.google.com/gsi/client",
+            "accounts.google.com/o/oauth2",
+            "oauth2.googleapis.com/token",
+            "apis.google.com/js/platform.js",
+            "github.com/login/oauth/authorize",
+            "github.com/login/oauth/access_token",
+            "login.microsoftonline.com/",
+            "login.live.com/oauth20_authorize",
+            "appleid.apple.com/auth/authorize",
+            "appleid.cdn-apple.com/appleauth",
+            "discord.com/api/oauth2/authorize",
+            "discord.com/oauth2/authorize",
+            "googleapis.com/auth/",
+            "x-xsrf-token",
+            "x-csrf-token",
+            "x-csrftoken",
+            "bearer",
+            "credentials",
+        ];
+        static AUTH_AC: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .match_kind(MatchKind::LeftmostFirst)
+                .build(PATTERNS)
+                .ok()
+        });
         static BEARER_RE: OnceLock<Option<Regex>> = OnceLock::new();
-        static CSRF_RE: OnceLock<Option<Regex>> = OnceLock::new();
         static CREDS_RE: OnceLock<Option<Regex>> = OnceLock::new();
         static GOOGLE_SCOPE_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-        if !self.has_google_oauth
-            && (source.contains("accounts.google.com/gsi/client")
-                || source.contains("accounts.google.com/o/oauth2")
-                || source.contains("oauth2.googleapis.com/token")
-                || source.contains("apis.google.com/js/platform.js"))
-        {
-            self.has_google_oauth = true;
+        let mut saw_google_scopes = false;
+        let mut saw_bearer = false;
+        let mut saw_creds = false;
+
+        if let Some(ac) = AUTH_AC.as_ref() {
+            let bytes = source.as_bytes();
+            for m in ac.find_iter(bytes) {
+                let pid = m.pattern().as_usize();
+                match pid {
+                    0..=3 => {
+                        if !self.has_google_oauth
+                            && &source[m.start()..m.end()] == PATTERNS[pid]
+                        {
+                            self.has_google_oauth = true;
+                        }
+                    }
+                    4..=5 => {
+                        if !self.has_github_oauth
+                            && &source[m.start()..m.end()] == PATTERNS[pid]
+                        {
+                            self.has_github_oauth = true;
+                        }
+                    }
+                    6..=7 => {
+                        if !self.has_microsoft_oauth
+                            && &source[m.start()..m.end()] == PATTERNS[pid]
+                        {
+                            self.has_microsoft_oauth = true;
+                        }
+                    }
+                    8..=9 => {
+                        if !self.has_apple_oauth
+                            && &source[m.start()..m.end()] == PATTERNS[pid]
+                        {
+                            self.has_apple_oauth = true;
+                        }
+                    }
+                    10..=11 => {
+                        if !self.has_discord_oauth
+                            && &source[m.start()..m.end()] == PATTERNS[pid]
+                        {
+                            self.has_discord_oauth = true;
+                        }
+                    }
+                    12 => {
+                        if &source[m.start()..m.end()] == PATTERNS[12] {
+                            saw_google_scopes = true;
+                        }
+                    }
+                    13 => {
+                        if self.csrf_header.is_none() {
+                            self.csrf_header = Some("X-XSRF-TOKEN".to_string());
+                        }
+                    }
+                    14 => {
+                        if self.csrf_header.is_none() {
+                            self.csrf_header = Some("X-CSRF-Token".to_string());
+                        }
+                    }
+                    15 => {
+                        if self.csrf_header.is_none() {
+                            self.csrf_header = Some("X-CSRFToken".to_string());
+                        }
+                    }
+                    16 => saw_bearer = true,
+                    17 => saw_creds = true,
+                    _ => {}
+                }
+            }
         }
-        if !self.has_github_oauth
-            && (source.contains("github.com/login/oauth/authorize")
-                || source.contains("github.com/login/oauth/access_token"))
-        {
-            self.has_github_oauth = true;
-        }
-        if !self.has_microsoft_oauth
-            && (source.contains("login.microsoftonline.com/")
-                || source.contains("login.live.com/oauth20_authorize"))
-        {
-            self.has_microsoft_oauth = true;
-        }
-        if !self.has_apple_oauth
-            && (source.contains("appleid.apple.com/auth/authorize")
-                || source.contains("appleid.cdn-apple.com/appleauth"))
-        {
-            self.has_apple_oauth = true;
-        }
-        if !self.has_discord_oauth
-            && (source.contains("discord.com/api/oauth2/authorize")
-                || source.contains("discord.com/oauth2/authorize"))
-        {
-            self.has_discord_oauth = true;
-        }
-        if source.contains("googleapis.com/auth/")
+
+        if saw_google_scopes
             && let Some(re) = GOOGLE_SCOPE_RE
                 .get_or_init(|| {
                     Regex::new(r#"https://www\.googleapis\.com/auth/[A-Za-z0-9._-]+"#).ok()
@@ -1917,7 +2014,7 @@ impl SpaAuthSignals {
             }
         }
 
-        if !self.has_bearer_header {
+        if !self.has_bearer_header && saw_bearer {
             // Look for explicit `Authorization: Bearer ...` or `"Bearer " + ...` / `` `Bearer ${...}` ``
             let has_bearer = BEARER_RE
                 .get_or_init(|| {
@@ -1933,22 +2030,7 @@ impl SpaAuthSignals {
             }
         }
 
-        if self.csrf_header.is_none()
-            && let Some(m) = CSRF_RE
-                .get_or_init(|| Regex::new(r#"(?i)x-xsrf-token|x-csrf-token|x-csrftoken"#).ok())
-                .as_ref()
-                .and_then(|re| re.find(source))
-        {
-            let matched = m.as_str().to_ascii_lowercase();
-            let canonical = match matched.as_str() {
-                "x-xsrf-token" => "X-XSRF-TOKEN",
-                "x-csrf-token" => "X-CSRF-Token",
-                _ => "X-CSRFToken",
-            };
-            self.csrf_header = Some(canonical.to_string());
-        }
-
-        if !self.has_credentials_include {
+        if !self.has_credentials_include && saw_creds {
             let has_creds = CREDS_RE
                 .get_or_init(|| {
                     Regex::new(
@@ -2144,6 +2226,9 @@ fn extract_declared_api_origins(source: &str, entry_host: &str) -> BTreeSet<Stri
     static DECLARED_ORIGIN_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     let mut origins = BTreeSet::new();
+    if memchr::memmem::find(source.as_bytes(), b"://").is_none() {
+        return origins;
+    }
     let Some(base_dom) = registrable_domain(entry_host) else {
         return origins;
     };
@@ -2280,6 +2365,40 @@ fn push_trpc_or_plain_candidate(
     });
 }
 
+/// Matches the leading API prefix after `/` (`api`, `v[0-9]+`, `graphql`, `trpc`, optional `xrpc`, `_next/data`),
+/// returning the byte index immediately after the matched prefix.
+fn match_api_prefix(bytes: &[u8], after_slash: usize, allow_xrpc: bool) -> Option<usize> {
+    let rest = bytes.get(after_slash..)?;
+    if rest.starts_with(b"api") {
+        return Some(after_slash + 3);
+    }
+    if rest.starts_with(b"v") && rest.len() >= 2 && rest[1].is_ascii_digit() {
+        let mut idx = after_slash + 2;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        return Some(idx);
+    }
+    if rest.starts_with(b"graphql") {
+        return Some(after_slash + 7);
+    }
+    if rest.starts_with(b"trpc") {
+        return Some(after_slash + 4);
+    }
+    if allow_xrpc && rest.starts_with(b"xrpc") {
+        return Some(after_slash + 4);
+    }
+    if rest.starts_with(b"_next/data") {
+        return Some(after_slash + 10);
+    }
+    None
+}
+
+#[inline]
+fn is_quoted_api_seg_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b':' | b'{' | b'}' | b'-')
+}
+
 /// Minified-bundle fallback extractor handling `fetch`, `XMLHttpRequest.open`, quoted/template
 /// `/api/...`, `/v1/...`, `/graphql`, `/trpc/...`, `/_next/data/...`, SvelteKit `/__data.json`,
 /// WebSocket/EventSource URLs, and cross-origin `https://api.<site>/...`.
@@ -2288,9 +2407,11 @@ fn extract_minified_bundle_endpoints(
     entry_origin: &str,
     entry_host: &str,
 ) -> Vec<JsEndpointCandidate> {
+    static QUOTE_SLASH_AC: LazyLock<Option<AhoCorasick>> =
+        LazyLock::new(|| AhoCorasick::new(["\"/", "'/", "`/"]).ok());
+    static ATPROTO_PREFILTER: LazyLock<Option<AhoCorasick>> =
+        LazyLock::new(|| AhoCorasick::new(["app.bsky.", "com.atproto.", "chat.bsky."]).ok());
     static XHR_OPEN_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static QUOTED_API_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static TEMPLATE_API_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static SVELTEKIT_DATA_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static ABS_API_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static CROSS_ORIGIN_API_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -2299,10 +2420,11 @@ fn extract_minified_bundle_endpoints(
     static NEW_SSE_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static ATPROTO_NSID_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
+    let src_bytes = source.as_bytes();
     let mut out = Vec::new();
 
     // 1. XMLHttpRequest.open("METHOD", "/path" or `template`)
-    if source.contains(".open(")
+    if memchr::memmem::find(src_bytes, b".open(").is_some()
         && let Some(re) = XHR_OPEN_RE
             .get_or_init(|| {
                 Regex::new(
@@ -2326,39 +2448,95 @@ fn extract_minified_bundle_endpoints(
         }
     }
 
-    // 2. Quoted relative API paths: "/api/...", "/v1/...", "/graphql", "/trpc/...", "/xrpc/...", "/_next/data/..."
-    if let Some(re) = QUOTED_API_RE
-        .get_or_init(|| {
-            Regex::new(
-                r#"["'](/(?:api|v[0-9]+|graphql|trpc|xrpc|_next/data)(?:/[A-Za-z0-9_.,:{}-]+)*)["']"#,
-            )
-            .ok()
-        })
-        .as_ref()
-    {
-        for cap in re.captures_iter(source) {
-            if let Some(m) = cap.get(1) {
-                let raw_path = m.as_str();
-                if raw_path.len() <= 220 {
-                    let method = infer_default_web_method(raw_path);
-                    push_trpc_or_plain_candidate(
-                        &mut out,
-                        method,
-                        raw_path.to_string(),
-                        "string_literal",
-                    );
+    // 2 & 3. Single-pass SIMD scan for quoted relative API paths ("/api/...", '/v1/...', etc.)
+    //        and template literal API paths (`/api/v1/crates/${name}/versions`), deduplicating
+    //        repeated raw literals before any normalization or String allocation.
+    if let Some(ac) = QUOTE_SLASH_AC.as_ref() {
+        let mut seen_quoted: HashSet<&str> = HashSet::new();
+        let mut seen_template: HashSet<&str> = HashSet::new();
+        let mut cursor = 0usize;
+        while let Some(m) = ac.find(&src_bytes[cursor..]) {
+            let start = cursor + m.start();
+            let slash_pos = start + 1;
+            let pid = m.pattern().as_usize();
+            if pid == 2 {
+                // Template literal starting with `` `/ ``
+                if let Some(after_prefix) = match_api_prefix(src_bytes, slash_pos + 1, false) {
+                    let end_opt = if src_bytes.get(after_prefix) == Some(&b'`') {
+                        Some(after_prefix)
+                    } else if src_bytes.get(after_prefix) == Some(&b'/') {
+                        let scan_from = after_prefix + 1;
+                        memchr::memchr3(b'`', b'\r', b'\n', &src_bytes[scan_from..]).and_then(
+                            |rel| {
+                                let end = scan_from + rel;
+                                (rel >= 1 && src_bytes[end] == b'`').then_some(end)
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(end) = end_opt {
+                        let raw_m = &source[slash_pos..end];
+                        if raw_m.len() <= 220 && seen_template.insert(raw_m) {
+                            let normalized = normalize_template_placeholders(raw_m);
+                            let method = infer_default_web_method(&normalized);
+                            push_trpc_or_plain_candidate(
+                                &mut out,
+                                method,
+                                normalized,
+                                "template_literal",
+                            );
+                        }
+                        cursor = end + 1;
+                        continue;
+                    }
+                }
+            } else {
+                // Quoted path starting with `"/` or `'/`
+                if let Some(after_prefix) = match_api_prefix(src_bytes, slash_pos + 1, true) {
+                    let mut idx = after_prefix;
+                    let mut valid = true;
+                    while idx < src_bytes.len() && src_bytes[idx] == b'/' {
+                        idx += 1;
+                        let seg_start = idx;
+                        while idx < src_bytes.len() && is_quoted_api_seg_byte(src_bytes[idx]) {
+                            idx += 1;
+                        }
+                        if idx == seg_start {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid && matches!(src_bytes.get(idx), Some(b'"' | b'\'')) {
+                        let raw_path = &source[slash_pos..idx];
+                        if raw_path.len() <= 220 && seen_quoted.insert(raw_path) {
+                            let method = infer_default_web_method(raw_path);
+                            push_trpc_or_plain_candidate(
+                                &mut out,
+                                method,
+                                raw_path.to_string(),
+                                "string_literal",
+                            );
+                        }
+                        cursor = idx + 1;
+                        continue;
+                    }
                 }
             }
+            cursor = start + 2;
         }
     }
 
     // 2b. ATProto / Bluesky XRPC NSIDs (`app.bsky.*`, `com.atproto.*`, `chat.bsky.*`) -> `/xrpc/<nsid>`
-    if let Some(re) = ATPROTO_NSID_RE
-        .get_or_init(|| {
-            Regex::new(r#"["']((?:app\.bsky|com\.atproto|chat\.bsky)\.[a-z][a-z0-9]*\.[a-zA-Z][a-zA-Z0-9]*)["']"#)
-                .ok()
-        })
+    if ATPROTO_PREFILTER
         .as_ref()
+        .is_none_or(|ac| ac.find(src_bytes).is_some())
+        && let Some(re) = ATPROTO_NSID_RE
+            .get_or_init(|| {
+                Regex::new(r#"["']((?:app\.bsky|com\.atproto|chat\.bsky)\.[a-z][a-z0-9]*\.[a-zA-Z][a-zA-Z0-9]*)["']"#)
+                    .ok()
+            })
+            .as_ref()
     {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
@@ -2388,32 +2566,8 @@ fn extract_minified_bundle_endpoints(
         }
     }
 
-    // 3. Template literal API paths: `/api/v1/crates/${name}/versions`, `/api/trpc/${proc}`
-    if let Some(re) = TEMPLATE_API_RE
-        .get_or_init(|| {
-            Regex::new(r#"`(/(?:api|v[0-9]+|graphql|trpc|_next/data)(?:/[^`\r\n]+)?)`"#).ok()
-        })
-        .as_ref()
-    {
-        for cap in re.captures_iter(source) {
-            if let Some(m) = cap.get(1) {
-                let raw_m = m.as_str();
-                if raw_m.len() <= 220 {
-                    let normalized = normalize_template_placeholders(raw_m);
-                    let method = infer_default_web_method(&normalized);
-                    push_trpc_or_plain_candidate(
-                        &mut out,
-                        method,
-                        normalized,
-                        "template_literal",
-                    );
-                }
-            }
-        }
-    }
-
     // 3b. SvelteKit `/__data.json` data routes (quoted or template literal)
-    if source.contains("__data.json")
+    if memchr::memmem::find(src_bytes, b"__data.json").is_some()
         && let Some(re) = SVELTEKIT_DATA_RE
             .get_or_init(|| {
                 Regex::new(r#"["'`]((?:/[A-Za-z0-9_.:{}$-]+)*/__data\.json)["'`]"#).ok()
@@ -2437,14 +2591,16 @@ fn extract_minified_bundle_endpoints(
 
     // 4. Cross-origin or same-origin absolute API URLs:
     //    https://api.<site>/..., https://<host>/api/..., https://<host>/v1/..., https://<host>/graphql, https://<host>/trpc/...
-    if let Some(re) = ABS_API_URL_RE
-        .get_or_init(|| {
-            Regex::new(
-                r#"["'`](https?://[A-Za-z0-9.-]+(?::[0-9]+)?/(?:api|v[0-9]+|graphql|trpc|[A-Za-z0-9_.-]+/api)(?:/[^"'`\s\r\n]+)?)["'`]"#,
-            )
-            .ok()
-        })
-        .as_ref()
+    let has_scheme = memchr::memmem::find(src_bytes, b"://").is_some();
+    if has_scheme
+        && let Some(re) = ABS_API_URL_RE
+            .get_or_init(|| {
+                Regex::new(
+                    r#"["'`](https?://[A-Za-z0-9.-]+(?::[0-9]+)?/(?:api|v[0-9]+|graphql|trpc|[A-Za-z0-9_.-]+/api)(?:/[^"'`\s\r\n]+)?)["'`]"#,
+                )
+                .ok()
+            })
+            .as_ref()
     {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
@@ -2465,7 +2621,9 @@ fn extract_minified_bundle_endpoints(
     }
 
     // 5. Cross-origin `https://api.<registrable-domain>/...` even without `/api/` prefix.
-    if let Some(base_domain) = registrable_domain(entry_host)
+    if has_scheme
+        && memchr::memmem::find(src_bytes, b"://api.").is_some()
+        && let Some(base_domain) = registrable_domain(entry_host)
         && let Some(re) = CROSS_ORIGIN_API_RE
             .get_or_init(|| {
                 Regex::new(
@@ -2497,7 +2655,9 @@ fn extract_minified_bundle_endpoints(
     }
 
     // 6. WebSocket (`ws://`, `wss://`) URLs and `new WebSocket(...)` / `new EventSource(...)` fallbacks.
-    if (source.contains("ws://") || source.contains("wss://"))
+    if has_scheme
+        && (memchr::memmem::find(src_bytes, b"ws://").is_some()
+            || memchr::memmem::find(src_bytes, b"wss://").is_some())
         && let Some(re) = WS_URL_RE
             .get_or_init(|| {
                 Regex::new(r#"["'`](wss?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[^"'`\s\r\n]*)?)["'`]"#).ok()
@@ -2520,11 +2680,12 @@ fn extract_minified_bundle_endpoints(
             }
         }
     }
-    if let Some(re) = NEW_WS_RE
-        .get_or_init(|| {
-            Regex::new(r#"\bnew\s+(?:(?:window|globalThis)\.)?WebSocket\s*\(\s*["'`]([^"'`\r\n]+)["'`]"#).ok()
-        })
-        .as_ref()
+    if memchr::memmem::find(src_bytes, b"WebSocket").is_some()
+        && let Some(re) = NEW_WS_RE
+            .get_or_init(|| {
+                Regex::new(r#"\bnew\s+(?:(?:window|globalThis)\.)?WebSocket\s*\(\s*["'`]([^"'`\r\n]+)["'`]"#).ok()
+            })
+            .as_ref()
     {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
@@ -2539,11 +2700,12 @@ fn extract_minified_bundle_endpoints(
             }
         }
     }
-    if let Some(re) = NEW_SSE_RE
-        .get_or_init(|| {
-            Regex::new(r#"\bnew\s+(?:(?:window|globalThis)\.)?EventSource\s*\(\s*["'`]([^"'`\r\n]+)["'`]"#).ok()
-        })
-        .as_ref()
+    if memchr::memmem::find(src_bytes, b"EventSource").is_some()
+        && let Some(re) = NEW_SSE_RE
+            .get_or_init(|| {
+                Regex::new(r#"\bnew\s+(?:(?:window|globalThis)\.)?EventSource\s*\(\s*["'`]([^"'`\r\n]+)["'`]"#).ok()
+            })
+            .as_ref()
     {
         for cap in re.captures_iter(source) {
             if let Some(m) = cap.get(1) {
@@ -2704,31 +2866,28 @@ fn is_noisy_host(host: &str, entry_host: &str) -> bool {
 
 fn is_docs_placeholder_segment(seg: &str) -> bool {
     // SCREAMING_SNAKE_CASE documentation placeholders such as `RECORD_ID`, `USER_ID`, `API_KEY`.
-    if seg.len() >= 4
-        && seg.contains('_')
-        && seg
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        && seg.chars().any(|c| c.is_ascii_uppercase())
+    let bytes = seg.as_bytes();
+    if bytes.len() >= 4
+        && bytes.contains(&b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+        && bytes.iter().any(u8::is_ascii_uppercase)
     {
         return true;
     }
-    let lower = seg.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "myapp"
-            | "my-app"
-            | "my_app"
-            | "your-app"
-            | "your_app"
-            | "your-domain"
-            | "your_domain"
-            | "your-project"
-            | "your_project"
-            | "your-org"
-            | "your_org"
-            | "placeholder"
-    )
+    seg.eq_ignore_ascii_case("myapp")
+        || seg.eq_ignore_ascii_case("my-app")
+        || seg.eq_ignore_ascii_case("my_app")
+        || seg.eq_ignore_ascii_case("your-app")
+        || seg.eq_ignore_ascii_case("your_app")
+        || seg.eq_ignore_ascii_case("your-domain")
+        || seg.eq_ignore_ascii_case("your_domain")
+        || seg.eq_ignore_ascii_case("your-project")
+        || seg.eq_ignore_ascii_case("your_project")
+        || seg.eq_ignore_ascii_case("your-org")
+        || seg.eq_ignore_ascii_case("your_org")
+        || seg.eq_ignore_ascii_case("placeholder")
 }
 
 fn is_plausible_api_origin_url(raw: &str, entry_origin: &str, entry_host: &str) -> bool {
@@ -2813,16 +2972,17 @@ fn singularize_parent_noun(raw_seg: &str) -> String {
 /// Infers `POST` for GraphQL and mutating auth/action leaf paths when no explicit HTTP method
 /// was captured from a JS bundle literal.
 fn infer_default_web_method(path: &str) -> &'static str {
-    let clean = path.split(['?', '#']).next().unwrap_or(path);
-    let lower = clean.trim_end_matches('/').to_ascii_lowercase();
-    if lower == "/graphql" || lower.ends_with("/graphql") {
-        return "POST";
-    }
-    let leaf = lower.rsplit('/').next().unwrap_or("");
-    if matches!(
-        leaf,
-        "logout" | "sign-out" | "subscribe" | "confirm" | "ingest" | "feedback" | "extend"
-    ) {
+    let clean = path.split(['?', '#']).next().unwrap_or(path).trim_end_matches('/');
+    let leaf = clean.rsplit('/').next().unwrap_or("");
+    if leaf.eq_ignore_ascii_case("graphql")
+        || leaf.eq_ignore_ascii_case("logout")
+        || leaf.eq_ignore_ascii_case("sign-out")
+        || leaf.eq_ignore_ascii_case("subscribe")
+        || leaf.eq_ignore_ascii_case("confirm")
+        || leaf.eq_ignore_ascii_case("ingest")
+        || leaf.eq_ignore_ascii_case("feedback")
+        || leaf.eq_ignore_ascii_case("extend")
+    {
         "POST"
     } else {
         "GET"
@@ -2903,7 +3063,8 @@ fn normalize_and_filter_api_candidate(
     }
 
     let is_ws_scheme = without_query.starts_with("ws://") || without_query.starts_with("wss://");
-    let (origin_opt, raw_path) = if without_query.starts_with("http://")
+    let (origin_opt, raw_path): (Option<String>, Cow<'_, str>) = if without_query
+        .starts_with("http://")
         || without_query.starts_with("https://")
         || is_ws_scheme
     {
@@ -2925,30 +3086,42 @@ fn normalize_and_filter_api_candidate(
             .replace("%7D", "}")
             .replace("%7b", "{")
             .replace("%7d", "}");
-        (Some(origin), unescaped_path)
+        (Some(origin), Cow::Owned(unescaped_path))
     } else if without_query.starts_with('/') {
-        (None, without_query.to_string())
+        (None, Cow::Borrowed(without_query))
     } else {
         return None;
     };
 
     // Collapse duplicate slashes and trim trailing slash (except root).
-    let mut clean = String::with_capacity(raw_path.len());
-    let mut prev_slash = false;
-    for ch in raw_path.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                clean.push(ch);
+    let clean: Cow<'_, str> = if raw_path.contains("//") {
+        let mut s = String::with_capacity(raw_path.len());
+        let mut prev_slash = false;
+        for ch in raw_path.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    s.push(ch);
+                }
+                prev_slash = true;
+            } else {
+                s.push(ch);
+                prev_slash = false;
             }
-            prev_slash = true;
-        } else {
-            clean.push(ch);
-            prev_slash = false;
         }
-    }
-    while clean.len() > 1 && clean.ends_with('/') {
-        clean.pop();
-    }
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        Cow::Owned(s)
+    } else {
+        let trimmed_slash = raw_path.trim_end_matches('/');
+        if trimmed_slash.is_empty() {
+            Cow::Borrowed("/")
+        } else if trimmed_slash.len() == raw_path.len() {
+            raw_path
+        } else {
+            Cow::Owned(trimmed_slash.to_string())
+        }
+    };
 
     if clean == "/" || clean.len() < 2 {
         if is_ws_scheme && clean == "/" {
@@ -2958,8 +3131,8 @@ fn normalize_and_filter_api_candidate(
     }
 
     // Reject paths with whitespace or non-URL characters (except `{}` and `:` for params).
-    if !clean.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '{' | '}' | ':')
+    if !clean.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b'{' | b'}' | b':')
     }) {
         return None;
     }

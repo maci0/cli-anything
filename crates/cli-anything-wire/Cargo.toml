@@ -10,6 +10,7 @@ base64.workspace = true
 cli-anything-evidence.workspace = true
 cli-anything-ir.workspace = true
 flate2.workspace = true
+memchr.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 regex.workspace = true
 serde.workspace = true

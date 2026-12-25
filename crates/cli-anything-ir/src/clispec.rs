@@ -1,6 +1,6 @@
 use cli_anything_evidence::ErrorKind;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// `clispec` v0.3 schema document (https://clispec.dev/).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -351,19 +351,19 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
         });
     }
 
-    let global_arg_names: BTreeSet<&str> = doc.global_args.iter().map(|g| g.name.as_str()).collect();
     for garg in &doc.global_args {
         if let Some(def) = &garg.default {
             validate_arg_default(
-                &format!("$.global_args[{}].default", garg.name),
+                || format!("$.global_args[{}].default", garg.name),
                 &garg.arg_type,
                 def,
                 &mut findings,
             );
         }
     }
-    let mut error_kinds = BTreeSet::new();
-    let mut error_codes: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
+    let mut error_kinds: HashSet<&str> = HashSet::with_capacity(doc.errors.len());
+    let mut first_error_code: BTreeMap<i32, &str> = BTreeMap::new();
+    let mut dup_error_codes: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
 
     for err in &doc.errors {
         if err.exit_code <= 0 || err.exit_code > 125 {
@@ -375,18 +375,26 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
             });
         }
         error_kinds.insert(err.kind.as_str());
-        error_codes.entry(err.exit_code).or_default().push(err.kind.as_str());
+        if let Some(&prev) = first_error_code.get(&err.exit_code) {
+            dup_error_codes
+                .entry(err.exit_code)
+                .or_insert_with(|| vec![prev])
+                .push(err.kind.as_str());
+        } else {
+            first_error_code.insert(err.exit_code, err.kind.as_str());
+        }
     }
 
-    for (code, kinds) in &error_codes {
-        if kinds.len() > 1 {
-            findings.push(ConformanceFinding {
-                code: "LINT001".to_string(),
-                severity: Severity::Warning,
-                path: "$.errors".to_string(),
-                message: format!("exit_code {code} is shared by multiple error kinds: {}", kinds.join(", ")),
-            });
-        }
+    for (code, kinds) in &dup_error_codes {
+        findings.push(ConformanceFinding {
+            code: "LINT001".to_string(),
+            severity: Severity::Warning,
+            path: "$.errors".to_string(),
+            message: format!(
+                "exit_code {code} is shared by multiple error kinds: {}",
+                kinds.join(", ")
+            ),
+        });
     }
 
     let mut outcome_codes = BTreeSet::new();
@@ -399,7 +407,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                 message: format!("duplicate outcome exit code {}", outcome.code),
             });
         }
-        if error_codes.contains_key(&outcome.code) {
+        if first_error_code.contains_key(&outcome.code) {
             findings.push(ConformanceFinding {
                 code: "SPEC006".to_string(),
                 severity: Severity::Error,
@@ -421,11 +429,11 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
         });
     }
 
-    let mut seen_commands = BTreeSet::new();
+    let mut seen_commands: HashSet<&str> = HashSet::with_capacity(doc.commands.len());
     let mut has_schema_cmd = false;
 
     for cmd in &doc.commands {
-        let cpath = format!("$.commands[{}]", cmd.name);
+        let cpath = || format!("$.commands[{}]", cmd.name);
         if cmd.name == "schema" {
             has_schema_cmd = true;
         }
@@ -433,7 +441,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
             findings.push(ConformanceFinding {
                 code: "SPEC008".to_string(),
                 severity: Severity::Error,
-                path: cpath.clone(),
+                path: cpath(),
                 message: format!("malformed command path '{}'", cmd.name),
             });
         }
@@ -441,7 +449,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
             findings.push(ConformanceFinding {
                 code: "SPEC009".to_string(),
                 severity: Severity::Error,
-                path: cpath.clone(),
+                path: cpath(),
                 message: format!("duplicate command name '{}'", cmd.name),
             });
         }
@@ -449,13 +457,14 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
             findings.push(ConformanceFinding {
                 code: "SPEC010".to_string(),
                 severity: Severity::Error,
-                path: cpath.clone(),
+                path: cpath(),
                 message: "command description must not be empty".to_string(),
             });
         }
 
-        let cmd_args: BTreeSet<&str> = cmd.args.iter().map(|a| a.name.as_str()).collect();
-        let arg_exists = |arg: &str| cmd_args.contains(arg) || global_arg_names.contains(arg);
+        let arg_exists = |arg: &str| {
+            cmd.args.iter().any(|a| a.name == arg) || doc.global_args.iter().any(|g| g.name == arg)
+        };
 
         // Output kind key exclusivity and capability rules.
         match cmd.output_kind {
@@ -464,7 +473,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                     findings.push(ConformanceFinding {
                         code: "SPEC011".to_string(),
                         severity: Severity::Error,
-                        path: cpath.clone(),
+                        path: cpath(),
                         message: "data command must not declare stream_format".to_string(),
                     });
                 }
@@ -472,7 +481,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                     findings.push(ConformanceFinding {
                         code: "SPEC012".to_string(),
                         severity: Severity::Error,
-                        path: cpath.clone(),
+                        path: cpath(),
                         message: "data command must not declare media_type".to_string(),
                     });
                 }
@@ -480,15 +489,16 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                     findings.push(ConformanceFinding {
                         code: "SPEC013".to_string(),
                         severity: Severity::Error,
-                        path: cpath.clone(),
-                        message: "data command must declare output_fields or stdout_schema".to_string(),
+                        path: cpath(),
+                        message: "data command must declare output_fields or stdout_schema"
+                            .to_string(),
                     });
                 }
                 match cmd.cardinality {
                     None => findings.push(ConformanceFinding {
                         code: "SPEC014".to_string(),
                         severity: Severity::Error,
-                        path: cpath.clone(),
+                        path: cpath(),
                         message: "data command must declare cardinality".to_string(),
                     }),
                     Some(Cardinality::Unbounded) => {
@@ -496,23 +506,27 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                             None => findings.push(ConformanceFinding {
                                 code: "SPEC015".to_string(),
                                 severity: Severity::Error,
-                                path: cpath.clone(),
+                                path: cpath(),
                                 message: "unbounded command must declare pagination".to_string(),
                             }),
-                            Some(pag) => validate_pagination(&cpath, pag, &arg_exists, &mut findings),
+                            Some(pag) => {
+                                validate_pagination(&cmd.name, pag, &arg_exists, &mut findings);
+                            }
                         }
                         match &cmd.fields_arg {
                             None => findings.push(ConformanceFinding {
                                 code: "SPEC016".to_string(),
                                 severity: Severity::Error,
-                                path: cpath.clone(),
+                                path: cpath(),
                                 message: "unbounded command must declare fields_arg".to_string(),
                             }),
                             Some(farg) if !arg_exists(farg) => findings.push(ConformanceFinding {
                                 code: "SPEC017".to_string(),
                                 severity: Severity::Error,
-                                path: cpath.clone(),
-                                message: format!("fields_arg '{farg}' is not declared in args or global_args"),
+                                path: cpath(),
+                                message: format!(
+                                    "fields_arg '{farg}' is not declared in args or global_args"
+                                ),
                             }),
                             _ => {}
                         }
@@ -522,20 +536,26 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                             findings.push(ConformanceFinding {
                                 code: "LINT002".to_string(),
                                 severity: Severity::Warning,
-                                path: cpath.clone(),
-                                message: "wide record (>10 output_fields) should consider --fields".to_string(),
+                                path: cpath(),
+                                message: "wide record (>10 output_fields) should consider --fields"
+                                    .to_string(),
                             });
                         }
                     }
                 }
             }
             OutputKind::Stream => {
-                if cmd.cardinality.is_some() || cmd.pagination.is_some() || cmd.media_type.is_some() {
+                if cmd.cardinality.is_some()
+                    || cmd.pagination.is_some()
+                    || cmd.media_type.is_some()
+                {
                     findings.push(ConformanceFinding {
                         code: "SPEC018".to_string(),
                         severity: Severity::Error,
-                        path: cpath.clone(),
-                        message: "stream command must not declare cardinality, pagination, or media_type".to_string(),
+                        path: cpath(),
+                        message:
+                            "stream command must not declare cardinality, pagination, or media_type"
+                                .to_string(),
                     });
                 }
             }
@@ -544,7 +564,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                     findings.push(ConformanceFinding {
                         code: "SPEC019".to_string(),
                         severity: Severity::Error,
-                        path: cpath.clone(),
+                        path: cpath(),
                         message: "opaque command must declare media_type".to_string(),
                     });
                 }
@@ -556,7 +576,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                     findings.push(ConformanceFinding {
                         code: "SPEC020".to_string(),
                         severity: Severity::Error,
-                        path: cpath.clone(),
+                        path: cpath(),
                         message: "opaque command must not declare cardinality, pagination, stream_format, or output_fields".to_string(),
                     });
                 }
@@ -569,16 +589,20 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                 findings.push(ConformanceFinding {
                     code: "SPEC021".to_string(),
                     severity: Severity::Error,
-                    path: cpath.clone(),
-                    message: format!("confirmation_bypass_arg '{barg}' not found in args or global_args"),
+                    path: cpath(),
+                    message: format!(
+                        "confirmation_bypass_arg '{barg}' not found in args or global_args"
+                    ),
                 });
             }
             if !error_kinds.contains("confirmation_required") {
                 findings.push(ConformanceFinding {
                     code: "SPEC022".to_string(),
                     severity: Severity::Error,
-                    path: cpath.clone(),
-                    message: "confirmation_bypass_arg requires 'confirmation_required' in top-level errors".to_string(),
+                    path: cpath(),
+                    message:
+                        "confirmation_bypass_arg requires 'confirmation_required' in top-level errors"
+                            .to_string(),
                 });
             }
         }
@@ -587,7 +611,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
             findings.push(ConformanceFinding {
                 code: "SPEC023".to_string(),
                 severity: Severity::Error,
-                path: cpath.clone(),
+                path: cpath(),
                 message: "requires_tty requires 'tty_required' in top-level errors".to_string(),
             });
         }
@@ -597,7 +621,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                 findings.push(ConformanceFinding {
                     code: "SPEC024".to_string(),
                     severity: Severity::Error,
-                    path: cpath.clone(),
+                    path: cpath(),
                     message: "read_only command must not declare idempotency_key_arg".to_string(),
                 });
             }
@@ -605,15 +629,17 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                 findings.push(ConformanceFinding {
                     code: "SPEC025".to_string(),
                     severity: Severity::Error,
-                    path: cpath.clone(),
-                    message: format!("idempotency_key_arg '{iarg}' not found in args or global_args"),
+                    path: cpath(),
+                    message: format!(
+                        "idempotency_key_arg '{iarg}' not found in args or global_args"
+                    ),
                 });
             }
         } else if cmd.effects == Effects::NonIdempotent {
             findings.push(ConformanceFinding {
                 code: "LINT003".to_string(),
                 severity: Severity::Warning,
-                path: cpath.clone(),
+                path: cpath(),
                 message: "non_idempotent command has no idempotency_key_arg".to_string(),
             });
         }
@@ -623,8 +649,10 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
                 findings.push(ConformanceFinding {
                     code: "SPEC026".to_string(),
                     severity: Severity::Error,
-                    path: cpath.clone(),
-                    message: format!("dangling error reference '{err_ref}' not declared in top-level errors"),
+                    path: cpath(),
+                    message: format!(
+                        "dangling error reference '{err_ref}' not declared in top-level errors"
+                    ),
                 });
             }
         }
@@ -632,7 +660,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
         for arg in &cmd.args {
             if let Some(def) = &arg.default {
                 validate_arg_default(
-                    &format!("{cpath}.args[{}].default", arg.name),
+                    || format!("$.commands[{}].args[{}].default", cmd.name, arg.name),
                     &arg.arg_type,
                     def,
                     &mut findings,
@@ -641,7 +669,7 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
         }
 
         for field in &cmd.output_fields {
-            validate_output_field(&cpath, field, &mut findings);
+            validate_output_field(&cmd.name, field, &mut findings);
         }
     }
 
@@ -669,16 +697,17 @@ pub fn validate_clispec(doc: &CliSpecDocument) -> ConformanceReport {
 }
 
 fn validate_pagination<F: Fn(&str) -> bool>(
-    cpath: &str,
+    cmd_name: &str,
     pag: &PaginationSpec,
     arg_exists: &F,
     findings: &mut Vec<ConformanceFinding>,
 ) {
+    let cpath = || format!("$.commands[{cmd_name}]");
     match pag.style {
         PaginationStyle::None => findings.push(ConformanceFinding {
             code: "SPEC028".to_string(),
             severity: Severity::Error,
-            path: cpath.to_string(),
+            path: cpath(),
             message: "unbounded command cannot use pagination style 'none'".to_string(),
         }),
         PaginationStyle::Cursor => {
@@ -686,7 +715,7 @@ fn validate_pagination<F: Fn(&str) -> bool>(
                 findings.push(ConformanceFinding {
                     code: "SPEC029".to_string(),
                     severity: Severity::Error,
-                    path: cpath.to_string(),
+                    path: cpath(),
                     message: "cursor pagination requires cursor_field".to_string(),
                 });
             }
@@ -694,13 +723,13 @@ fn validate_pagination<F: Fn(&str) -> bool>(
                 None => findings.push(ConformanceFinding {
                     code: "SPEC030".to_string(),
                     severity: Severity::Error,
-                    path: cpath.to_string(),
+                    path: cpath(),
                     message: "cursor pagination requires cursor_arg".to_string(),
                 }),
                 Some(arg) if !arg_exists(arg) => findings.push(ConformanceFinding {
                     code: "SPEC031".to_string(),
                     severity: Severity::Error,
-                    path: cpath.to_string(),
+                    path: cpath(),
                     message: format!("cursor_arg '{arg}' not declared in args or global_args"),
                 }),
                 _ => {}
@@ -710,13 +739,13 @@ fn validate_pagination<F: Fn(&str) -> bool>(
             None => findings.push(ConformanceFinding {
                 code: "SPEC032".to_string(),
                 severity: Severity::Error,
-                path: cpath.to_string(),
+                path: cpath(),
                 message: "offset pagination requires offset_arg".to_string(),
             }),
             Some(arg) if !arg_exists(arg) => findings.push(ConformanceFinding {
                 code: "SPEC033".to_string(),
                 severity: Severity::Error,
-                path: cpath.to_string(),
+                path: cpath(),
                 message: format!("offset_arg '{arg}' not declared in args or global_args"),
             }),
             _ => {}
@@ -727,13 +756,13 @@ fn validate_pagination<F: Fn(&str) -> bool>(
             None => findings.push(ConformanceFinding {
                 code: "SPEC034".to_string(),
                 severity: Severity::Error,
-                path: cpath.to_string(),
+                path: cpath(),
                 message: "pagination requires limit_arg".to_string(),
             }),
             Some(arg) if !arg_exists(arg) => findings.push(ConformanceFinding {
                 code: "SPEC035".to_string(),
                 severity: Severity::Error,
-                path: cpath.to_string(),
+                path: cpath(),
                 message: format!("limit_arg '{arg}' not declared in args or global_args"),
             }),
             _ => {}
@@ -741,12 +770,16 @@ fn validate_pagination<F: Fn(&str) -> bool>(
     }
 }
 
-fn validate_output_field(cpath: &str, field: &OutputField, findings: &mut Vec<ConformanceFinding>) {
+fn validate_output_field(
+    cmd_name: &str,
+    field: &OutputField,
+    findings: &mut Vec<ConformanceFinding>,
+) {
     if field.field_type == FieldType::Array && field.items.is_none() {
         findings.push(ConformanceFinding {
             code: "SPEC036".to_string(),
             severity: Severity::Error,
-            path: format!("{cpath}.output_fields.{}", field.name),
+            path: format!("$.commands[{cmd_name}].output_fields.{}", field.name),
             message: "array output field must declare 'items'".to_string(),
         });
     }
@@ -754,7 +787,7 @@ fn validate_output_field(cpath: &str, field: &OutputField, findings: &mut Vec<Co
         findings.push(ConformanceFinding {
             code: "SPEC037".to_string(),
             severity: Severity::Error,
-            path: format!("{cpath}.output_fields.{}", field.name),
+            path: format!("$.commands[{cmd_name}].output_fields.{}", field.name),
             message: "non-array output field must not declare 'items'".to_string(),
         });
     }
@@ -762,13 +795,13 @@ fn validate_output_field(cpath: &str, field: &OutputField, findings: &mut Vec<Co
         findings.push(ConformanceFinding {
             code: "SPEC038".to_string(),
             severity: Severity::Error,
-            path: format!("{cpath}.output_fields.{}", field.name),
+            path: format!("$.commands[{cmd_name}].output_fields.{}", field.name),
             message: "non-object output field must not declare 'fields'".to_string(),
         });
     }
     if let Some(children) = &field.fields {
         for child in children {
-            validate_output_field(cpath, child, findings);
+            validate_output_field(cmd_name, child, findings);
         }
     }
 }
@@ -797,19 +830,25 @@ pub fn is_valid_duration_syntax(s: &str) -> bool {
 }
 
 fn is_non_finite_float_string(s: &str) -> bool {
-    matches!(
-        s.trim().to_ascii_lowercase().as_str(),
-        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
-    )
+    let t = s.trim();
+    t.eq_ignore_ascii_case("nan")
+        || t.eq_ignore_ascii_case("+nan")
+        || t.eq_ignore_ascii_case("-nan")
+        || t.eq_ignore_ascii_case("inf")
+        || t.eq_ignore_ascii_case("+inf")
+        || t.eq_ignore_ascii_case("-inf")
+        || t.eq_ignore_ascii_case("infinity")
+        || t.eq_ignore_ascii_case("+infinity")
+        || t.eq_ignore_ascii_case("-infinity")
 }
 
-fn validate_arg_default(
-    path: &str,
+fn validate_arg_default<F: Fn() -> String>(
+    make_path: F,
     arg_type: &str,
     default: &serde_json::Value,
     findings: &mut Vec<ConformanceFinding>,
 ) {
-    let ty = arg_type.trim().to_ascii_lowercase();
+    let ty = arg_type.trim();
 
     // 1. Float/number non-finite check (NaN / ±Inf).
     match default {
@@ -820,7 +859,7 @@ fn validate_arg_default(
                 findings.push(ConformanceFinding {
                     code: "SPEC039".to_string(),
                     severity: Severity::Error,
-                    path: path.to_string(),
+                    path: make_path(),
                     message: format!("non-finite float default '{n}' (NaN/Inf) is forbidden"),
                 });
             }
@@ -830,7 +869,7 @@ fn validate_arg_default(
                     findings.push(ConformanceFinding {
                         code: "SPEC040".to_string(),
                         severity: Severity::Error,
-                        path: path.to_string(),
+                        path: make_path(),
                         message: format!(
                             "integer default {i} is outside IEEE-754 safe integer range [{IEEE754_SAFE_INT_MIN}, {IEEE754_SAFE_INT_MAX}]"
                         ),
@@ -842,7 +881,7 @@ fn validate_arg_default(
                 findings.push(ConformanceFinding {
                     code: "SPEC040".to_string(),
                     severity: Severity::Error,
-                    path: path.to_string(),
+                    path: make_path(),
                     message: format!(
                         "integer default {u} exceeds IEEE-754 safe integer maximum {IEEE754_SAFE_INT_MAX}"
                     ),
@@ -850,13 +889,17 @@ fn validate_arg_default(
             }
         }
         serde_json::Value::String(s)
-            if matches!(ty.as_str(), "number" | "float" | "double" | "f32" | "f64")
+            if (ty.eq_ignore_ascii_case("number")
+                || ty.eq_ignore_ascii_case("float")
+                || ty.eq_ignore_ascii_case("double")
+                || ty.eq_ignore_ascii_case("f32")
+                || ty.eq_ignore_ascii_case("f64"))
                 && is_non_finite_float_string(s) =>
         {
             findings.push(ConformanceFinding {
                 code: "SPEC039".to_string(),
                 severity: Severity::Error,
-                path: path.to_string(),
+                path: make_path(),
                 message: format!("non-finite float default '{s}' (NaN/Inf) is forbidden"),
             });
         }
@@ -864,15 +907,13 @@ fn validate_arg_default(
     }
 
     // 3. Duration-typed default syntax check: ^\d+(ms|s|m|h|d)$
-    if ty == "duration" {
-        let valid = default
-            .as_str()
-            .is_some_and(is_valid_duration_syntax);
+    if ty.eq_ignore_ascii_case("duration") {
+        let valid = default.as_str().is_some_and(is_valid_duration_syntax);
         if !valid {
             findings.push(ConformanceFinding {
                 code: "SPEC041".to_string(),
                 severity: Severity::Error,
-                path: path.to_string(),
+                path: make_path(),
                 message: format!(
                     "duration default '{default}' must be a non-negative duration string matching ^\\d+(ms|s|m|h|d)$"
                 ),

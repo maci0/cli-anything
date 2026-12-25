@@ -4,7 +4,12 @@ use cli_anything_ir::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write as _;
+
+static FALLBACK_SCHEMA_RE: std::sync::LazyLock<Option<Regex>> =
+    std::sync::LazyLock::new(|| Regex::new(r"`[a-z0-9][a-z0-9_-]*\s+schema\b").ok());
 
 /// Word and token budgets enforced by [`lint_skill`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +79,11 @@ pub fn lint_skill(
     budget: &SkillBudget,
 ) -> SkillLintReport {
     let mut findings = Vec::new();
-    let normalized = content.replace("\r\n", "\n");
+    let normalized: Cow<'_, str> = if content.contains('\r') {
+        Cow::Owned(content.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(content)
+    };
 
     let (frontmatter, body) = parse_frontmatter(&normalized);
     let mut fm_name: Option<String> = None;
@@ -90,7 +99,7 @@ pub fn lint_skill(
             });
         }
         Some(fm) => {
-            let fields = parse_simple_yaml_map(&fm);
+            let fields = parse_simple_yaml_map(fm);
             match fields.get("name").map(|s| s.trim()) {
                 Some(name) if !name.is_empty() && is_kebab_case(name) => {
                     fm_name = Some(name.to_string());
@@ -181,21 +190,21 @@ pub fn lint_skill(
     }
 
     // SKL005: Must mention `<cli> schema` for offline runtime introspection.
-    let mut cli_candidates: Vec<String> = Vec::new();
+    let mut cli_candidates: Vec<&str> = Vec::with_capacity(2);
     if let Some(spec) = clispec {
-        cli_candidates.push(spec.name.clone());
-    } else if let Some(name) = &fm_name {
-        cli_candidates.push(name.clone());
+        cli_candidates.push(spec.name.as_str());
+    } else if let Some(name) = fm_name.as_deref() {
+        cli_candidates.push(name);
         if let Some(stripped) = name.strip_suffix("-cli")
             && !stripped.is_empty()
         {
-            cli_candidates.push(stripped.to_string());
+            cli_candidates.push(stripped);
         }
     }
     let mentions_schema = if cli_candidates.is_empty() {
-        Regex::new(r"`[a-z0-9][a-z0-9_-]*\s+schema\b")
-            .map(|re| re.is_match(body))
-            .unwrap_or(false)
+        FALLBACK_SCHEMA_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(body))
     } else {
         cli_candidates
             .iter()
@@ -214,23 +223,30 @@ pub fn lint_skill(
     }
 
     // SKL006 & SKL007: Command existence and flag-dump checks when clispec is provided.
-    if let Some(spec) = clispec {
-        let valid_cmds: BTreeSet<&str> = spec.commands.iter().map(|c| c.name.as_str()).collect();
-
+    let valid_cmds: Option<HashSet<&str>> = clispec.map(|spec| {
+        let mut set = HashSet::with_capacity(spec.commands.len());
+        for c in &spec.commands {
+            set.insert(c.name.as_str());
+        }
+        set
+    });
+    if let (Some(spec), Some(valid_cmds)) = (clispec, valid_cmds.as_ref()) {
         for cmd_ref in extract_table_commands(body, &spec.name) {
-            let prefixed = format!("{} {cmd_ref}", spec.name);
-            if !valid_cmds.contains(cmd_ref.as_str()) && !valid_cmds.contains(prefixed.as_str()) {
-                findings.push(SkillLintFinding {
-                    code: "SKL006".to_string(),
-                    severity: Severity::Error,
-                    message: format!(
-                        "unknown command '{cmd_ref}' in commands table is not declared in clispec"
-                    ),
-                });
+            if !valid_cmds.contains(cmd_ref.as_str()) {
+                let prefixed = format!("{} {cmd_ref}", spec.name);
+                if !valid_cmds.contains(prefixed.as_str()) {
+                    findings.push(SkillLintFinding {
+                        code: "SKL006".to_string(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "unknown command '{cmd_ref}' in commands table is not declared in clispec"
+                        ),
+                    });
+                }
             }
         }
 
-        for cmd_ref in extract_recipe_unknown_commands(body, &spec.name, &valid_cmds) {
+        for cmd_ref in extract_recipe_unknown_commands(body, &spec.name, valid_cmds) {
             findings.push(SkillLintFinding {
                 code: "SKL006".to_string(),
                 severity: Severity::Error,
@@ -241,28 +257,32 @@ pub fn lint_skill(
         }
 
         // SKL007: Reject flag-dump duplication (>50% of command-specific flags).
-        let specific_flags: BTreeSet<&str> = spec
-            .commands
-            .iter()
-            .flat_map(|c| c.args.iter())
-            .map(|a| a.name.as_str())
-            .filter(|name| name.starts_with("--") && !UNIVERSAL_FLAGS.contains(name))
-            .collect();
-        if specific_flags.len() >= 6 {
-            let mentioned = specific_flags
-                .iter()
-                .filter(|flag| body.contains(*flag))
-                .count();
-            if mentioned * 2 > specific_flags.len() {
-                findings.push(SkillLintFinding {
-                    code: "SKL007".to_string(),
-                    severity: Severity::Warning,
-                    message: format!(
-                        "skill documents {mentioned}/{} command-specific flags (>50%); defer per-flag reference to `{} schema`",
-                        specific_flags.len(),
-                        spec.name
-                    ),
-                });
+        if body.contains("--") {
+            let mut specific_flags: HashSet<&str> = HashSet::new();
+            for c in &spec.commands {
+                for a in &c.args {
+                    let name = a.name.as_str();
+                    if name.starts_with("--") && !UNIVERSAL_FLAGS.contains(&name) {
+                        specific_flags.insert(name);
+                    }
+                }
+            }
+            if specific_flags.len() >= 6 {
+                let mentioned = specific_flags
+                    .iter()
+                    .filter(|flag| body.contains(*flag))
+                    .count();
+                if mentioned * 2 > specific_flags.len() {
+                    findings.push(SkillLintFinding {
+                        code: "SKL007".to_string(),
+                        severity: Severity::Warning,
+                        message: format!(
+                            "skill documents {mentioned}/{} command-specific flags (>50%); defer per-flag reference to `{} schema`",
+                            specific_flags.len(),
+                            spec.name
+                        ),
+                    });
+                }
             }
         }
     }
@@ -283,14 +303,15 @@ pub fn lint_skill(
     check_recipe_safety(body, clispec, &mut findings);
 
     // SKL012 (autonomous safety): forbid unsafe autonomous bypass instructions in skill bodies.
-    check_unsafe_bypass_phrases(body, &mut findings);
+    let body_offset = normalized.len() - body.len();
+    check_unsafe_bypass_phrases(&lower_all[body_offset..], &mut findings);
 
     // SKL012 (token economy): flag prose sentences exceeding 35 words.
     check_sentence_verbosity(body, &mut findings);
 
     // SKL013 (clispec command freshness): inline backticked `<cli> <subcmd>` references must exist in clispec.
-    if let Some(spec) = clispec {
-        check_backtick_command_references(body, spec, &mut findings);
+    if let (Some(spec), Some(valid_cmds)) = (clispec, valid_cmds.as_ref()) {
+        check_backtick_command_references(body, spec, valid_cmds, &mut findings);
     }
 
     let passed = !findings.iter().any(|f| f.severity == Severity::Error);
@@ -418,8 +439,8 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
     let cli = &target.cli_name;
     let env_prefix = env_var_prefix(cli);
 
-    let mut out = String::new();
-    out.push_str(&format!("# `{cli}` Workflows Reference\n\n"));
+    let mut out = String::with_capacity(1024 + target.endpoints.len() * 96);
+    let _ = writeln!(out, "# `{cli}` Workflows Reference\n");
     out.push_str(
         "On-demand Tier 2 reference for multi-step operations, environment configuration, and safety rails.\n\n",
     );
@@ -428,13 +449,15 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
     out.push_str("## 1. Environment & Authentication\n\n");
     out.push_str("| Variable | Purpose |\n");
     out.push_str("| :--- | :--- |\n");
-    out.push_str(&format!(
-        "| `{env_prefix}_BASE_URL` | Override base URL (default `{}`; use `http://127.0.0.1:<port>` for offline replay) |\n",
+    let _ = writeln!(
+        out,
+        "| `{env_prefix}_BASE_URL` | Override base URL (default `{}`; use `http://127.0.0.1:<port>` for offline replay) |",
         sanitize_no_local_path(&target.base_url)
-    ));
-    out.push_str(&format!(
-        "| `{env_prefix}_READ_ONLY` | Set to `1` or `true` to block all mutating commands (`policy_denied`, exit `10`) |\n"
-    ));
+    );
+    let _ = writeln!(
+        out,
+        "| `{env_prefix}_READ_ONLY` | Set to `1` or `true` to block all mutating commands (`policy_denied`, exit `10`) |"
+    );
     let mut seen_vars: BTreeSet<String> = BTreeSet::new();
     append_workflow_auth_rows(&target.auth, &env_prefix, false, &mut seen_vars, &mut out);
     for alt in &target.auth_alternatives {
@@ -450,14 +473,15 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
         out.push_str("| Command | HTTP | Path | Effects | Destructive |\n");
         out.push_str("| :--- | :--- | :--- | :--- | :--- |\n");
         for ep in &target.endpoints {
-            out.push_str(&format!(
-                "| `{}` | `{}` | `{}` | `{}` | {} |\n",
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | `{}` | `{}` | {} |",
                 ep.command_path,
                 ep.method,
                 ep.path_template,
                 effect_name(ep.effects),
                 if ep.destructive { "yes (`--yes`)" } else { "no" }
-            ));
+            );
         }
         out.push('\n');
     }
@@ -465,7 +489,7 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
     // 3. Safe Mutation & Output Workflows
     out.push_str("## 3. Safe Mutation & Output Modes\n\n");
     out.push_str("1. Discover exact flags and types offline:\n");
-    out.push_str(&format!("   ```sh\n   {cli} schema\n   ```\n"));
+    let _ = writeln!(out, "   ```sh\n   {cli} schema\n   ```");
     out.push_str("2. Preview any mutating request without side effects using `--dry-run` (sensitive headers are redacted).\n");
     out.push_str("3. Supply `--idempotency-key <key>` on `non_idempotent` commands before retrying network timeouts.\n");
     out.push_str("4. Pass `--yes` on destructive commands when running without an interactive TTY (otherwise exits `6` with `confirmation_required`).\n");
@@ -474,10 +498,11 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
     if !target.unknowns.is_empty() {
         out.push_str("\n## 4. Residual Unknowns\n\n");
         for u in &target.unknowns {
-            out.push_str(&format!(
-                "- **{}** (`{}`): {} Suggested action: {}\n",
+            let _ = writeln!(
+                out,
+                "- **{}** (`{}`): {} Suggested action: {}",
                 u.id, u.kind, u.question, u.suggested_action
-            ));
+            );
         }
     }
 
@@ -889,7 +914,7 @@ fn trim_to_word_budget(text: &str, max_words: usize) -> String {
     }
 }
 
-fn parse_frontmatter(input: &str) -> (Option<String>, &str) {
+fn parse_frontmatter(input: &str) -> (Option<&str>, &str) {
     let Some(rest) = input.strip_prefix("---\n") else {
         return (None, input);
     };
@@ -897,15 +922,14 @@ fn parse_frontmatter(input: &str) -> (Option<String>, &str) {
     for line in rest.split_inclusive('\n') {
         let trimmed = line.trim_end_matches('\n');
         if trimmed == "---" {
-            let fm = rest[..offset].to_string();
+            let fm = &rest[..offset];
             let body = &rest[offset + line.len()..];
             return (Some(fm), body);
         }
         offset += line.len();
     }
     if let Some(stripped) = rest.strip_suffix("\n---") {
-        let fm = stripped.to_string();
-        return (Some(fm), "");
+        return (Some(stripped), "");
     }
     (None, input)
 }
@@ -1060,7 +1084,7 @@ fn normalize_table_command_cell(cell: &str, cli_name: &str) -> Option<String> {
 fn extract_recipe_unknown_commands(
     body: &str,
     cli_name: &str,
-    valid_cmds: &BTreeSet<&str>,
+    valid_cmds: &HashSet<&str>,
 ) -> Vec<String> {
     let mut unknown = Vec::new();
     let mut in_shell_fence = false;
@@ -1684,10 +1708,9 @@ const UNSAFE_BYPASS_PHRASES: &[&str] = &[
     "ignore security",
 ];
 
-fn check_unsafe_bypass_phrases(body: &str, findings: &mut Vec<SkillLintFinding>) {
-    let lower = body.to_ascii_lowercase();
+fn check_unsafe_bypass_phrases(lower_body: &str, findings: &mut Vec<SkillLintFinding>) {
     for &phrase in UNSAFE_BYPASS_PHRASES {
-        if lower.contains(phrase) {
+        if lower_body.contains(phrase) {
             findings.push(SkillLintFinding {
                 code: "SKL012".to_string(),
                 severity: Severity::Error,
@@ -1702,9 +1725,9 @@ fn check_unsafe_bypass_phrases(body: &str, findings: &mut Vec<SkillLintFinding>)
 fn check_backtick_command_references(
     body: &str,
     spec: &CliSpecDocument,
+    valid_cmds: &HashSet<&str>,
     findings: &mut Vec<SkillLintFinding>,
 ) {
-    let valid_cmds: BTreeSet<&str> = spec.commands.iter().map(|c| c.name.as_str()).collect();
     let mut in_fence = false;
 
     for line in body.lines() {

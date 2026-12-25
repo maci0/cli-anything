@@ -10,18 +10,22 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionExpression, AssignmentExpression,
     AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern, BindingPatternKind,
-    CallExpression, ChainElement, ConditionalExpression, ExportNamedDeclaration, Expression,
-    FormalParameters, Function, FunctionBody, IfStatement, LogicalExpression, ModuleExportName,
-    NewExpression, ObjectPropertyKind, Program, PropertyKey, ReturnStatement, Statement,
-    UnaryOperator, VariableDeclarator,
+    CallExpression, ChainElement, ClassBody, ClassElement, ConditionalExpression, Declaration,
+    ExportDefaultDeclarationKind, ExportNamedDeclaration, Expression, ForStatementInit,
+    FormalParameters, Function, FunctionBody, IfStatement, JSXAttributeItem, JSXAttributeValue,
+    JSXChild, JSXElement, JSXExpression, LogicalExpression, ModuleExportName, NewExpression,
+    ObjectPropertyKind, Program, PropertyKey, ReturnStatement, Statement, UnaryOperator,
+    VariableDeclarator,
 };
-use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
-use oxc_syntax::scope::ScopeFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Static sentinel for zero-allocation unresolved references.
+static UNKNOWN_VAL: Val = Val::Unknown;
 
 /// Nesting limit for abstract evaluation and caller substitution.
 const MAX_DEPTH: usize = 16;
@@ -136,14 +140,15 @@ pub struct ShapeCollector {
 
 impl ShapeCollector {
     /// Records wrappers, HTTP calls, and call sites from an already-parsed `oxc` `Program`.
-    pub(crate) fn add_program(&mut self, source: &str, program: &oxc_ast::ast::Program<'_>) {
+    pub(crate) fn add_program<'p, 'a>(&mut self, source: &str, program: &'p oxc_ast::ast::Program<'a>) {
         let mut walker = Walker {
             out: self,
             source,
             scopes: vec![Scope::default()],
+            scope_pool: Vec::new(),
             cond_depth: 0,
         };
-        walker.visit_program(program);
+        walker.walk_program(program);
         walker.close_scope();
     }
 
@@ -164,29 +169,128 @@ impl ShapeCollector {
 
     /// Links callers to wrappers and returns shapes sorted by method and path.
     pub fn finish(self) -> Vec<RequestShape> {
-        let mut by_callee: BTreeMap<&Callee, Vec<&Vec<Val>>> = BTreeMap::new();
+        let mut local_calls: HashMap<FnId, Vec<&[Val]>> = HashMap::new();
+        let mut external_calls: HashMap<&str, Vec<&[Val]>> = HashMap::new();
         for (callee, args) in &self.calls {
-            by_callee.entry(callee).or_default().push(args);
+            match callee {
+                Callee::Local(id) => local_calls.entry(*id).or_default().push(args.as_slice()),
+                Callee::External(name) => {
+                    external_calls.entry(name.as_str()).or_default().push(args.as_slice());
+                }
+            }
         }
-        let mut names: BTreeMap<FnId, &str> = BTreeMap::new();
+        let mut names: HashMap<FnId, &str> = HashMap::new();
         for (name, val) in &self.exports {
             if let Val::Func(id) = val
                 && name != "default"
             {
-                names.entry(*id).or_insert(name);
+                names.entry(*id).or_insert(name.as_str());
             }
         }
 
         let mut merged: BTreeMap<(String, String), RequestShape> = BTreeMap::new();
+        let mut parts_buf: Vec<(FlatPart<'_>, bool)> = Vec::with_capacity(16);
         let mut instances = 0usize;
         for ep in &self.endpoints {
+            let op_name = ep.owner.and_then(|id| names.get(&id).copied());
+            let mut shaped = false;
+            parts_buf.clear();
+            if let Some(shape) = self.shape_with_buf(
+                ep,
+                &ep.url,
+                ep.body.as_ref(),
+                true,
+                op_name,
+                &mut parts_buf,
+            ) {
+                shaped = true;
+                let key = (shape.method.clone(), structural_key(&shape.path));
+                match merged.get_mut(&key) {
+                    Some(existing) => merge_shape(existing, shape, true),
+                    None => {
+                        merged.insert(key, shape);
+                    }
+                }
+            }
+
+            let Some(owner) = ep.owner else { continue };
+            let has_local = local_calls.contains_key(&owner);
+            let has_ext = op_name.is_some_and(|n| external_calls.contains_key(n));
+            if !has_local && !has_ext {
+                continue;
+            }
+            if !(mentions(&ep.url, owner) || ep.body.as_ref().is_some_and(|b| mentions(b, owner))) {
+                continue;
+            }
+
             // The flag marks an ancestor that already gave a shape, making its callers examples.
-            let mut frontier = vec![(ep.owner, ep.url.clone(), ep.body.clone(), 0usize, false)];
-            while let Some((owner, url, body, depth, refines)) = frontier.pop() {
-                let operation = ep.owner.and_then(|id| names.get(&id)).map(|s| (*s).to_string());
-                let mut shaped = refines;
-                if let Some(shape) = self.shape(ep, &url, body.as_ref(), !refines, operation) {
-                    shaped = true;
+            type FrontierItem = (Option<FnId>, Val, Option<Val>, usize, bool);
+            let mut frontier: Vec<FrontierItem> = Vec::new();
+            let push_callers = |frontier: &mut Vec<FrontierItem>,
+                                instances: &mut usize,
+                                target_owner: FnId,
+                                url: &Val,
+                                body: Option<&Val>,
+                                depth: usize,
+                                refines: bool| {
+                if let Some(call_list) = local_calls.get(&target_owner) {
+                    for args in call_list {
+                        *instances += 1;
+                        if *instances > MAX_INSTANCES {
+                            break;
+                        }
+                        let next_owner = args.iter().find_map(param_owner);
+                        frontier.push((
+                            next_owner,
+                            substitute(url, target_owner, args, 0),
+                            body.map(|b| substitute(b, target_owner, args, 0)),
+                            depth + 1,
+                            refines,
+                        ));
+                    }
+                }
+                if let Some(name) = names.get(&target_owner)
+                    && let Some(call_list) = external_calls.get(name)
+                {
+                    for args in call_list {
+                        *instances += 1;
+                        if *instances > MAX_INSTANCES {
+                            break;
+                        }
+                        let next_owner = args.iter().find_map(param_owner);
+                        frontier.push((
+                            next_owner,
+                            substitute(url, target_owner, args, 0),
+                            body.map(|b| substitute(b, target_owner, args, 0)),
+                            depth + 1,
+                            refines,
+                        ));
+                    }
+                }
+            };
+
+            push_callers(
+                &mut frontier,
+                &mut instances,
+                owner,
+                &ep.url,
+                ep.body.as_ref(),
+                0,
+                shaped,
+            );
+
+            while let Some((cur_owner, url, body, depth, refines)) = frontier.pop() {
+                let mut cur_shaped = refines;
+                let mut local_parts: Vec<(FlatPart<'_>, bool)> = Vec::with_capacity(16);
+                if let Some(shape) = self.shape_with_buf(
+                    ep,
+                    &url,
+                    body.as_ref(),
+                    !refines,
+                    op_name,
+                    &mut local_parts,
+                ) {
+                    cur_shaped = true;
                     let key = (shape.method.clone(), structural_key(&shape.path));
                     match merged.get_mut(&key) {
                         Some(existing) => merge_shape(existing, shape, !refines),
@@ -195,67 +299,58 @@ impl ShapeCollector {
                         }
                     }
                 }
-                let Some(owner) = owner else { continue };
-                if depth >= 3 || !(mentions(&url, owner) || body.as_ref().is_some_and(|b| mentions(b, owner))) {
+                let Some(cur_owner) = cur_owner else { continue };
+                if depth >= 3
+                    || !(mentions(&url, cur_owner)
+                        || body.as_ref().is_some_and(|b| mentions(b, cur_owner)))
+                {
                     continue;
                 }
-                let mut callees = vec![Callee::Local(owner)];
-                if let Some(name) = names.get(&owner) {
-                    callees.push(Callee::External((*name).to_string()));
-                }
-                for callee in &callees {
-                    for args in by_callee.get(callee).into_iter().flatten() {
-                        instances += 1;
-                        if instances > MAX_INSTANCES {
-                            break;
-                        }
-                        let next_owner = args.iter().find_map(param_owner);
-                        frontier.push((
-                            next_owner,
-                            substitute(&url, owner, args, 0),
-                            body.as_ref().map(|b| substitute(b, owner, args, 0)),
-                            depth + 1,
-                            shaped,
-                        ));
-                    }
-                }
+                push_callers(
+                    &mut frontier,
+                    &mut instances,
+                    cur_owner,
+                    &url,
+                    body.as_ref(),
+                    depth,
+                    cur_shaped,
+                );
             }
         }
         merged.into_values().collect()
     }
 
-    fn shape(
-        &self,
+    fn shape_with_buf<'a>(
+        &'a self,
         ep: &RawEndpoint,
-        url: &Val,
-        body: Option<&Val>,
+        url: &'a Val,
+        body: Option<&'a Val>,
         is_base: bool,
-        operation: Option<String>,
+        operation: Option<&str>,
+        parts: &mut Vec<(FlatPart<'a>, bool)>,
     ) -> Option<RequestShape> {
-        let mut parts = Vec::new();
-        self.flatten_url(url, &mut parts, 0);
-        let (path, mut query) = self.split_url(&parts)?;
+        self.flatten_url(url, parts, 0);
+        let (path, mut query) = self.split_url(parts)?;
         let mut body_fields = Vec::new();
         let mut multipart = ep.multipart;
         let mut sends_json = false;
         if let Some(body) = body {
-            match self.resolve(body, 0) {
+            match self.resolve_ref(body, 0) {
                 Val::Form { fields, open } => {
                     multipart = true;
                     for f in fields {
                         push_field(&mut body_fields, self.field(&format!("/{}", escape_pointer(&f.name)), &f.val, !f.optional));
                     }
-                    if open && body_fields.is_empty() {
+                    if *open && body_fields.is_empty() {
                         push_field(&mut body_fields, unknown_field("/file", false));
                     }
                 }
-                other if multipart => {
-                    let _ = other;
+                _ if multipart => {
                     push_field(&mut body_fields, unknown_field("/file", false));
                 }
                 other => {
                     sends_json = true;
-                    self.body_fields("", &other, true, &mut body_fields, 0);
+                    self.body_fields("", other, true, &mut body_fields, 0);
                 }
             }
         }
@@ -268,7 +363,7 @@ impl ShapeCollector {
         Some(RequestShape {
             method: ep.method.clone(),
             path,
-            operation,
+            operation: operation.map(str::to_string),
             query,
             body: body_fields,
             sends_json,
@@ -279,8 +374,8 @@ impl ShapeCollector {
     fn body_fields(&self, prefix: &str, val: &Val, required: bool, out: &mut Vec<FieldShape>, depth: usize) {
         match val {
             Val::Opt(inner) => {
-                let inner = self.resolve(inner, depth);
-                self.body_fields(prefix, &inner, false, out, depth + 1);
+                let inner = self.resolve_ref(inner, depth);
+                self.body_fields(prefix, inner, false, out, depth + 1);
             }
             Val::Obj { fields, open } if depth < MAX_DEPTH && !(fields.is_empty() && !open && !prefix.is_empty()) => {
                 if *open {
@@ -296,8 +391,8 @@ impl ShapeCollector {
                 }
                 for f in fields {
                     let name = format!("{prefix}/{}", escape_pointer(&f.name));
-                    let resolved = self.resolve(&f.val, depth);
-                    self.body_fields(&name, &resolved, required && !f.optional, out, depth + 1);
+                    let resolved = self.resolve_ref(&f.val, depth);
+                    self.body_fields(&name, resolved, required && !f.optional, out, depth + 1);
                 }
             }
             Val::Lit(Value::Null) if prefix.is_empty() => {}
@@ -316,14 +411,14 @@ impl ShapeCollector {
 
     fn field(&self, name: &str, val: &Val, required: bool) -> FieldShape {
         let (val, required) = match val {
-            Val::Opt(inner) => (self.resolve(inner, 0), false),
-            other => (self.resolve(other, 0), required),
+            Val::Opt(inner) => (self.resolve_ref(inner, 0), false),
+            other => (self.resolve_ref(other, 0), required),
         };
         FieldShape {
             name: name.to_string(),
-            ty: value_type(&val),
+            ty: value_type(val),
             required,
-            constant: match &val {
+            constant: match val {
                 // `undefined` and `null` placeholders carry no information.
                 Val::Lit(v) if !v.is_null() => Some(v.clone()),
                 Val::Obj { fields, open: false } if fields.is_empty() => Some(json!({})),
@@ -332,45 +427,54 @@ impl ShapeCollector {
         }
     }
 
-    /// Follows export references to their definition.
-    fn resolve(&self, val: &Val, depth: usize) -> Val {
+    /// Follows export references to their definition without cloning.
+    fn resolve_ref<'a>(&'a self, val: &'a Val, depth: usize) -> &'a Val {
         match val {
             Val::Ext(name) if depth < MAX_DEPTH => match self.exports.get(name) {
-                Some(v) if v != val => self.resolve(v, depth + 1),
-                _ => Val::Unknown,
+                Some(v) if v != val => self.resolve_ref(v, depth + 1),
+                _ => &UNKNOWN_VAL,
             },
-            other => other.clone(),
+            other => other,
         }
     }
 
-    fn flatten_url(&self, val: &Val, out: &mut Vec<(Part, bool)>, depth: usize) {
+    fn flatten_url<'a>(&'a self, val: &'a Val, out: &mut Vec<(FlatPart<'a>, bool)>, depth: usize) {
         self.flatten_url_opt(val, "param", false, out, depth);
     }
 
-    fn flatten_url_opt(&self, val: &Val, name: &str, optional: bool, out: &mut Vec<(Part, bool)>, depth: usize) {
+    fn flatten_url_opt<'a>(
+        &'a self,
+        val: &'a Val,
+        name: &'a str,
+        optional: bool,
+        out: &mut Vec<(FlatPart<'a>, bool)>,
+        depth: usize,
+    ) {
         if depth > MAX_DEPTH {
             return;
         }
-        match self.resolve(val, depth) {
-            Val::Lit(Value::String(s)) => out.push((Part::Text(s), optional)),
+        match self.resolve_ref(val, depth) {
+            Val::Lit(Value::String(s)) => out.push((FlatPart::Text(s.as_str()), optional)),
             Val::Lit(Value::Null) => {}
-            Val::Lit(other) => out.push((Part::Text(other.to_string()), optional)),
-            Val::Opt(inner) => self.flatten_url_opt(&inner, name, true, out, depth + 1),
+            Val::Lit(other) => out.push((FlatPart::OwnedText(other.to_string()), optional)),
+            Val::Opt(inner) => self.flatten_url_opt(inner, name, true, out, depth + 1),
             Val::Tpl(parts) => {
                 for part in parts {
                     match part {
-                        Part::Text(t) => out.push((Part::Text(t), optional)),
-                        Part::Dyn(n, v) => self.flatten_url_opt(&v, &n, optional, out, depth + 1),
+                        Part::Text(t) => out.push((FlatPart::Text(t.as_str()), optional)),
+                        Part::Dyn(n, v) => {
+                            self.flatten_url_opt(v, n.as_str(), optional, out, depth + 1);
+                        }
                     }
                 }
             }
-            other => out.push((Part::Dyn(name.to_string(), other), optional)),
+            other => out.push((FlatPart::Dyn(name, other), optional)),
         }
     }
 
     /// Splits flattened URL parts into a path template and query fields.
-    fn split_url(&self, parts: &[(Part, bool)]) -> Option<(String, Vec<FieldShape>)> {
-        let mut path = String::new();
+    fn split_url(&self, parts: &[(FlatPart<'_>, bool)]) -> Option<(String, Vec<FieldShape>)> {
+        let mut path = String::with_capacity(64);
         let mut query: Vec<FieldShape> = Vec::new();
         let mut in_query = false;
         let mut done = false;
@@ -382,8 +486,12 @@ impl ShapeCollector {
                 break;
             }
             match part {
-                Part::Text(text) => {
-                    let mut rest = text.as_str();
+                FlatPart::Text(_) | FlatPart::OwnedText(_) => {
+                    let mut rest = match part {
+                        FlatPart::Text(t) => *t,
+                        FlatPart::OwnedText(s) => s.as_str(),
+                        FlatPart::Dyn(..) => "",
+                    };
                     if let Some((before, _)) = rest.split_once('#') {
                         rest = before;
                         done = true;
@@ -418,7 +526,7 @@ impl ShapeCollector {
                         }
                     }
                 }
-                Part::Dyn(name, val) if !in_query => {
+                FlatPart::Dyn(name, val) if !in_query => {
                     if let Val::Search { .. } = val {
                         continue;
                     }
@@ -426,7 +534,7 @@ impl ShapeCollector {
                     path.push_str(name);
                     path.push('}');
                 }
-                Part::Dyn(_, val) => match (pair.strip_suffix('='), val) {
+                FlatPart::Dyn(_, val) => match (pair.strip_suffix('='), *val) {
                     (Some(key), _) if !key.is_empty() && !key.contains('=') => {
                         let field = self.field(&percent_decode(key), val, !pair_optional && !*optional);
                         push_field(&mut query, field);
@@ -465,6 +573,12 @@ impl ShapeCollector {
             || (path.starts_with('/') && !path.starts_with("//"));
         (looks_like_url && path.len() > 1).then_some((path, query))
     }
+}
+
+enum FlatPart<'a> {
+    Text(&'a str),
+    OwnedText(String),
+    Dyn(&'a str, &'a Val),
 }
 
 fn flush_pair(query: &mut Vec<FieldShape>, pair: &mut String, optional: bool) {
@@ -571,17 +685,34 @@ fn placeholder_score(path: &str) -> usize {
 
 /// Path with every placeholder blanked, so differently named parameters compare equal.
 pub fn structural_key(path: &str) -> String {
-    path.split('/')
-        .map(|s| if s.starts_with('{') && s.ends_with('}') { "{}" } else { s })
-        .collect::<Vec<_>>()
-        .join("/")
+    if !path.as_bytes().contains(&b'{') {
+        return path.to_string();
+    }
+    let mut out = String::with_capacity(path.len());
+    for (i, seg) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        if seg.starts_with('{') && seg.ends_with('}') {
+            out.push_str("{}");
+        } else {
+            out.push_str(seg);
+        }
+    }
+    out
 }
 
 fn escape_pointer(name: &str) -> String {
+    if !name.as_bytes().iter().any(|&b| b == b'~' || b == b'/') {
+        return name.to_string();
+    }
     name.replace('~', "~0").replace('/', "~1")
 }
 
 fn percent_decode(raw: &str) -> String {
+    if !raw.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+        return raw.to_string();
+    }
     url::form_urlencoded::parse(format!("k={raw}").as_bytes())
         .next()
         .map(|(_, v)| v.into_owned())
@@ -680,36 +811,187 @@ fn substitute(val: &Val, id: FnId, args: &[Val], depth: usize) -> Val {
 }
 
 #[derive(Debug, Clone)]
-struct Binding {
-    val: Val,
+enum BindingVal<'p, 'a> {
+    Eager(Val),
+    Lazy(&'p Expression<'a>),
+}
+
+#[derive(Debug, Clone)]
+struct Binding<'p, 'a> {
+    val: BindingVal<'p, 'a>,
     cond_depth: usize,
 }
 
-#[derive(Debug, Default)]
-struct Scope {
-    vars: BTreeMap<String, Binding>,
-    function: Option<FnId>,
-    /// `(exported name, local name)` pairs resolved when the scope closes.
-    pending_exports: Vec<(String, String)>,
+#[derive(Debug)]
+enum VarMap<'p, 'a> {
+    Small(Vec<(&'a str, Binding<'p, 'a>)>),
+    Large(HashMap<&'a str, Binding<'p, 'a>>),
 }
 
-struct Walker<'s, 'c> {
+impl Default for VarMap<'_, '_> {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl<'p, 'a> VarMap<'p, 'a> {
+    fn clear(&mut self) {
+        match self {
+            Self::Small(v) => v.clear(),
+            Self::Large(m) => m.clear(),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Binding<'p, 'a>> {
+        match self {
+            Self::Small(v) => v.iter().find(|(k, _)| *k == name).map(|(_, b)| b),
+            Self::Large(m) => m.get(name),
+        }
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut Binding<'p, 'a>> {
+        match self {
+            Self::Small(v) => v.iter_mut().find(|(k, _)| *k == name).map(|(_, b)| b),
+            Self::Large(m) => m.get_mut(name),
+        }
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        match self {
+            Self::Small(v) => v.iter().any(|(k, _)| *k == name),
+            Self::Large(m) => m.contains_key(name),
+        }
+    }
+
+    fn has_lazy(&self) -> bool {
+        match self {
+            Self::Small(v) => v.iter().any(|(_, b)| matches!(b.val, BindingVal::Lazy(_))),
+            Self::Large(m) => m.values().any(|b| matches!(b.val, BindingVal::Lazy(_))),
+        }
+    }
+
+    fn insert(&mut self, name: &'a str, binding: Binding<'p, 'a>) {
+        match self {
+            Self::Small(v) => {
+                if let Some((_, existing)) = v.iter_mut().find(|(k, _)| *k == name) {
+                    *existing = binding;
+                    return;
+                }
+                if v.len() >= 16 {
+                    let mut map = HashMap::with_capacity(v.len() + 8);
+                    for (k, b) in v.drain(..) {
+                        map.insert(k, b);
+                    }
+                    map.insert(name, binding);
+                    *self = Self::Large(map);
+                } else {
+                    v.push((name, binding));
+                }
+            }
+            Self::Large(m) => {
+                m.insert(name, binding);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Scope<'p, 'a> {
+    vars: VarMap<'p, 'a>,
+    function: Option<FnId>,
+    /// `(exported name, local name)` pairs resolved when the scope closes.
+    pending_exports: Vec<(Cow<'a, str>, &'a str)>,
+}
+
+struct Walker<'p, 'a, 's, 'c> {
     out: &'c mut ShapeCollector,
     source: &'s str,
-    scopes: Vec<Scope>,
+    scopes: Vec<Scope<'p, 'a>>,
+    scope_pool: Vec<Scope<'p, 'a>>,
     /// Enclosing conditionals within the current function.
     cond_depth: usize,
 }
 
-impl Walker<'_, '_> {
-    fn lookup(&self, name: &str) -> Option<&Val> {
-        self.scopes.iter().rev().find_map(|s| s.vars.get(name)).map(|b| &b.val)
+impl<'p, 'a> Walker<'p, 'a, '_, '_> {
+    fn lookup_val(&self, name: &str, depth: usize) -> Option<Val> {
+        let binding = self.scopes.iter().rev().find_map(|s| s.vars.get(name))?;
+        match &binding.val {
+            BindingVal::Eager(v) => Some(v.clone()),
+            BindingVal::Lazy(expr) => {
+                if depth >= MAX_DEPTH {
+                    Some(Val::Unknown)
+                } else {
+                    Some(self.eval(expr, depth + 1))
+                }
+            }
+        }
     }
 
-    fn bind(&mut self, name: &str, val: Val) {
+    fn lookup_fn(&self, name: &str) -> Option<FnId> {
+        match self.scopes.iter().rev().find_map(|s| s.vars.get(name)) {
+            Some(Binding {
+                val: BindingVal::Eager(Val::Func(f)),
+                ..
+            }) => Some(*f),
+            _ => None,
+        }
+    }
+
+    fn bind(&mut self, name: &'a str, val: Val) {
         let cond_depth = self.cond_depth;
         if let Some(scope) = self.scopes.last_mut() {
-            scope.vars.insert(name.to_string(), Binding { val, cond_depth });
+            scope.vars.insert(
+                name,
+                Binding {
+                    val: BindingVal::Eager(val),
+                    cond_depth,
+                },
+            );
+        }
+    }
+
+    fn bind_lazy(&mut self, name: &'a str, expr: &'p Expression<'a>) {
+        let cond_depth = self.cond_depth;
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.vars.insert(
+                name,
+                Binding {
+                    val: BindingVal::Lazy(expr),
+                    cond_depth,
+                },
+            );
+        }
+    }
+
+    /// Forces any lazy bindings in all active scopes before a variable reassignment so
+    /// sequential evaluation semantics are preserved (`let a = 1; const b = { x: a }; a = 2;`).
+    fn force_all_lazy(&mut self) {
+        if !self.scopes.iter().any(|s| s.vars.has_lazy()) {
+            return;
+        }
+        for idx in 0..self.scopes.len() {
+            let lazy_items: Vec<(&'a str, &'p Expression<'a>)> = match &self.scopes[idx].vars {
+                VarMap::Small(v) => v
+                    .iter()
+                    .filter_map(|(k, b)| match b.val {
+                        BindingVal::Lazy(e) => Some((*k, e)),
+                        BindingVal::Eager(_) => None,
+                    })
+                    .collect(),
+                VarMap::Large(m) => m
+                    .iter()
+                    .filter_map(|(k, b)| match b.val {
+                        BindingVal::Lazy(e) => Some((*k, e)),
+                        BindingVal::Eager(_) => None,
+                    })
+                    .collect(),
+            };
+            for (k, expr) in lazy_items {
+                let evaluated = self.eval(expr, 0);
+                if let Some(binding) = self.scopes[idx].vars.get_mut(k) {
+                    binding.val = BindingVal::Eager(evaluated);
+                }
+            }
         }
     }
 
@@ -717,31 +999,61 @@ impl Walker<'_, '_> {
     fn lookup_mut(&mut self, name: &str) -> Option<(&mut Val, bool)> {
         let current = self.scopes.len().checked_sub(1)?;
         let idx = self.scopes.iter().rposition(|s| s.vars.contains_key(name))?;
+        let lazy_expr = match &self.scopes[idx].vars.get(name)?.val {
+            BindingVal::Lazy(e) => Some(*e),
+            BindingVal::Eager(_) => None,
+        };
+        if let Some(expr) = lazy_expr {
+            let evaluated = self.eval(expr, 0);
+            if let Some(binding) = self.scopes[idx].vars.get_mut(name) {
+                binding.val = BindingVal::Eager(evaluated);
+            }
+        }
         let cond_depth = self.cond_depth;
         let binding = self.scopes.get_mut(idx)?.vars.get_mut(name)?;
         // A mutation from a nested callback (`xs.forEach(x => q.append(..))`) may not run.
         let conditional = idx != current || cond_depth > binding.cond_depth;
-        Some((&mut binding.val, conditional))
+        match &mut binding.val {
+            BindingVal::Eager(v) => Some((v, conditional)),
+            BindingVal::Lazy(_) => None,
+        }
     }
 
     fn close_scope(&mut self) {
-        let Some(scope) = self.scopes.last() else { return };
-        let resolved: Vec<(String, Val)> = scope
-            .pending_exports
-            .iter()
-            .filter_map(|(name, local)| self.lookup(local).map(|v| (name.clone(), v.clone())))
-            .collect();
-        for (name, val) in resolved {
-            self.out.exports.entry(name).or_insert(val);
+        let has_exports = self
+            .scopes
+            .last()
+            .is_some_and(|s| !s.pending_exports.is_empty());
+        if has_exports {
+            let pending = self
+                .scopes
+                .last_mut()
+                .map(|s| std::mem::take(&mut s.pending_exports))
+                .unwrap_or_default();
+            for (name, local) in pending {
+                if !self.out.exports.contains_key(name.as_ref())
+                    && let Some(val) = self.lookup_val(local, 0)
+                {
+                    self.out.exports.insert(name.into_owned(), val);
+                }
+            }
         }
-        self.scopes.pop();
+        if let Some(mut popped) = self.scopes.pop() {
+            popped.vars.clear();
+            popped.function = None;
+            popped.pending_exports.clear();
+            if self.scope_pool.len() < 16 {
+                self.scope_pool.push(popped);
+            }
+        }
     }
 
     fn new_function(&mut self, span: oxc_span::Span) -> FnId {
         let len = span.end.saturating_sub(span.start) as usize;
         let is_md5 = if len < 400 {
             let body_source = self.slice(span);
-            (body_source.contains("\"md5\"") || body_source.contains("'md5'"))
+            memchr::memmem::find(body_source.as_bytes(), b"md5").is_some()
+                && (body_source.contains("\"md5\"") || body_source.contains("'md5'"))
                 && body_source.contains("digest")
         } else {
             false
@@ -755,12 +1067,12 @@ impl Walker<'_, '_> {
     }
 
     /// Binds hoisted function declarations before the statements that use them.
-    fn hoist(&mut self, stmts: &[Statement<'_>]) {
+    fn hoist(&mut self, stmts: &'p [Statement<'a>]) {
         for stmt in stmts {
             let func = match stmt {
                 Statement::FunctionDeclaration(f) => f,
                 Statement::ExportNamedDeclaration(e) => match &e.declaration {
-                    Some(oxc_ast::ast::Declaration::FunctionDeclaration(f)) => f,
+                    Some(Declaration::FunctionDeclaration(f)) => f,
                     _ => continue,
                 },
                 _ => continue,
@@ -772,11 +1084,10 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn enter_function(&mut self, id: FnId, params: &FormalParameters<'_>) -> usize {
-        self.scopes.push(Scope {
-            function: Some(id),
-            ..Scope::default()
-        });
+    fn enter_function(&mut self, id: FnId, params: &'p FormalParameters<'a>) -> usize {
+        let mut scope = self.scope_pool.pop().unwrap_or_default();
+        scope.function = Some(id);
+        self.scopes.push(scope);
         let saved = std::mem::take(&mut self.cond_depth);
         for (idx, param) in params.items.iter().enumerate() {
             match &param.pattern.kind {
@@ -804,7 +1115,7 @@ impl Walker<'_, '_> {
         self.close_scope();
     }
 
-    fn bind_pattern(&mut self, pattern: &BindingPattern<'_>, val: Val) {
+    fn bind_pattern(&mut self, pattern: &BindingPattern<'a>, val: Val) {
         match &pattern.kind {
             BindingPatternKind::BindingIdentifier(id) => self.bind(id.name.as_str(), val),
             BindingPatternKind::ObjectPattern(obj) => {
@@ -853,9 +1164,9 @@ impl Walker<'_, '_> {
                 }
             }
             Expression::Identifier(id) if id.name == "undefined" => Val::Lit(Value::Null),
-            Expression::Identifier(id) => self.lookup(id.name.as_str()).cloned().unwrap_or(Val::Unknown),
+            Expression::Identifier(id) => self.lookup_val(id.name.as_str(), depth).unwrap_or(Val::Unknown),
             Expression::TemplateLiteral(t) => {
-                let mut parts = Vec::new();
+                let mut parts = Vec::with_capacity(t.quasis.len() + t.expressions.len());
                 for (i, quasi) in t.quasis.iter().enumerate() {
                     let text = quasi.value.cooked.as_ref().unwrap_or(&quasi.value.raw).as_str();
                     if !text.is_empty() {
@@ -932,7 +1243,7 @@ impl Walker<'_, '_> {
                 _ => Val::Unknown,
             },
             Expression::ObjectExpression(o) => {
-                let mut fields: Vec<Field> = Vec::new();
+                let mut fields: Vec<Field> = Vec::with_capacity(o.properties.len());
                 let mut open = false;
                 for prop in &o.properties {
                     match prop {
@@ -1148,7 +1459,7 @@ impl Walker<'_, '_> {
         false
     }
 
-    fn track_exports(&mut self, call: &CallExpression<'_>) {
+    fn track_exports(&mut self, call: &CallExpression<'a>) {
         let Expression::StaticMemberExpression(m) = unwrap_callee(&call.callee) else {
             return;
         };
@@ -1184,13 +1495,13 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn export_expression(&mut self, exported: String, expr: &Expression<'_>) {
+    fn export_expression(&mut self, exported: String, expr: &Expression<'a>) {
         let local = match expr {
-            Expression::Identifier(id) => Some(id.name.to_string()),
+            Expression::Identifier(id) => Some(id.name.as_str()),
             Expression::ArrowFunctionExpression(a) if a.params.items.is_empty() && a.expression => {
                 match a.body.statements.first() {
                     Some(Statement::ExpressionStatement(s)) => match &s.expression {
-                        Expression::Identifier(id) => Some(id.name.to_string()),
+                        Expression::Identifier(id) => Some(id.name.as_str()),
                         _ => None,
                     },
                     _ => None,
@@ -1201,7 +1512,7 @@ impl Walker<'_, '_> {
         match local {
             Some(local) => {
                 if let Some(scope) = self.scopes.last_mut() {
-                    scope.pending_exports.push((exported, local));
+                    scope.pending_exports.push((Cow::Owned(exported), local));
                 }
             }
             None => {
@@ -1213,7 +1524,63 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn inspect_call(&mut self, call: &CallExpression<'_>) {
+    /// Evaluates only `method` and `body` from a `fetch(url, init)` object literal when possible,
+    /// skipping unused properties such as `headers`, `credentials`, `mode`, and `signal`.
+    fn eval_fetch_init(&self, expr: &Expression<'_>) -> (Option<Val>, Option<Val>) {
+        let mut cur = expr;
+        loop {
+            match cur {
+                Expression::ParenthesizedExpression(p) => cur = &p.expression,
+                Expression::TSAsExpression(t) => cur = &t.expression,
+                Expression::TSSatisfiesExpression(t) => cur = &t.expression,
+                Expression::TSNonNullExpression(t) => cur = &t.expression,
+                _ => break,
+            }
+        }
+        if let Expression::ObjectExpression(o) = cur
+            && !o
+                .properties
+                .iter()
+                .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
+        {
+            let mut method_val = None;
+            let mut body_val = None;
+            for prop in &o.properties {
+                if let ObjectPropertyKind::ObjectProperty(p) = prop
+                    && !p.computed
+                {
+                    let key_str = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+                        PropertyKey::StringLiteral(s) => Some(s.value.as_str()),
+                        _ => None,
+                    };
+                    match key_str {
+                        Some("method") => method_val = Some(self.eval(&p.value, 1)),
+                        Some("body") => body_val = Some(self.eval(&p.value, 1)),
+                        _ => {}
+                    }
+                }
+            }
+            return (method_val, body_val);
+        }
+        match self.eval(cur, 0) {
+            Val::Obj { fields, .. } => {
+                let mut method_val = None;
+                let mut body_val = None;
+                for f in fields {
+                    if f.name == "method" {
+                        method_val = Some(f.val);
+                    } else if f.name == "body" {
+                        body_val = Some(f.val);
+                    }
+                }
+                (method_val, body_val)
+            }
+            _ => (None, None),
+        }
+    }
+
+    fn inspect_call(&mut self, call: &CallExpression<'a>) {
         if self.track_append(call) {
             return;
         }
@@ -1245,18 +1612,23 @@ impl Walker<'_, '_> {
         let second = call.arguments.get(1).and_then(Argument::as_expression);
 
         if name == "fetch" {
-            let init = second.map(|e| self.eval(e, 0));
-            let prop = |key: &str| match &init {
-                Some(Val::Obj { fields, .. }) => fields.iter().find(|f| f.name == key).map(|f| f.val.clone()),
-                _ => None,
+            let (method_val, body_val) = match second {
+                Some(e) => self.eval_fetch_init(e),
+                None => (None, None),
             };
-            let method = match prop("method") {
-                Some(Val::Lit(Value::String(m))) => m.to_ascii_uppercase(),
+            let method = match method_val {
+                Some(Val::Lit(Value::String(m))) => {
+                    if m.bytes().all(|b| b.is_ascii_uppercase()) {
+                        m
+                    } else {
+                        m.to_ascii_uppercase()
+                    }
+                }
                 Some(_) => return,
                 None => "GET".to_string(),
             };
             let url = self.eval(first, 0);
-            self.record(method, url, prop("body"), false);
+            self.record(method, url, body_val, false);
             return;
         }
 
@@ -1298,41 +1670,53 @@ impl Walker<'_, '_> {
             multipart,
         });
     }
-}
 
-impl<'a> Visit<'a> for Walker<'_, '_> {
-    fn visit_program(&mut self, it: &Program<'a>) {
+    fn walk_program(&mut self, it: &'p Program<'a>) {
         self.hoist(&it.body);
-        walk::walk_program(self, it);
+        self.walk_statements(&it.body);
     }
 
-    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
+    fn walk_statements(&mut self, stmts: &'p [Statement<'a>]) {
+        for stmt in stmts {
+            self.walk_statement(stmt);
+        }
+    }
+
+    fn walk_function_body(&mut self, it: &'p FunctionBody<'a>) {
         self.hoist(&it.statements);
-        walk::walk_function_body(self, it);
+        self.walk_statements(&it.statements);
     }
 
-    fn visit_function(&mut self, it: &Function<'a>, _flags: ScopeFlags) {
-        let hoisted = it.id.as_ref().and_then(|id| match self.lookup(id.name.as_str()) {
-            Some(Val::Func(f)) if it.is_declaration() => Some(*f),
-            _ => None,
-        });
+    fn walk_function(&mut self, it: &'p Function<'a>) {
+        let hoisted = if it.is_declaration() {
+            it.id.as_ref().and_then(|id| self.lookup_fn(id.name.as_str()))
+        } else {
+            None
+        };
         let id = match hoisted {
             Some(id) => id,
             None => self.new_function(it.span),
         };
         let saved = self.enter_function(id, &it.params);
         if let Some(body) = &it.body {
-            self.visit_function_body(body);
+            self.walk_function_body(body);
         }
         self.leave_function(saved);
     }
 
-    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        let id = self.new_function(it.span);
-        self.visit_arrow(it, id);
+    fn walk_arrow(&mut self, it: &'p ArrowFunctionExpression<'a>, id: FnId) {
+        let saved = self.enter_function(id, &it.params);
+        self.walk_function_body(&it.body);
+        if it.expression
+            && let Some(Statement::ExpressionStatement(s)) = it.body.statements.first()
+        {
+            let val = self.eval(&s.expression, 0);
+            self.record_return(val);
+        }
+        self.leave_function(saved);
     }
 
-    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+    fn walk_variable_declarator(&mut self, it: &'p VariableDeclarator<'a>) {
         let Some(init) = &it.init else {
             if let BindingPatternKind::BindingIdentifier(id) = &it.id.kind {
                 self.bind(id.name.as_str(), Val::Unknown);
@@ -1345,7 +1729,7 @@ impl<'a> Visit<'a> for Walker<'_, '_> {
                 Expression::ArrowFunctionExpression(arrow) => {
                     let id = self.new_function(arrow.span);
                     self.bind(name.name.as_str(), Val::Func(id));
-                    self.visit_arrow(arrow, id);
+                    self.walk_arrow(arrow, id);
                     return;
                 }
                 Expression::FunctionExpression(func) => {
@@ -1353,56 +1737,60 @@ impl<'a> Visit<'a> for Walker<'_, '_> {
                     self.bind(name.name.as_str(), Val::Func(id));
                     let saved = self.enter_function(id, &func.params);
                     if let Some(body) = &func.body {
-                        self.visit_function_body(body);
+                        self.walk_function_body(body);
                     }
                     self.leave_function(saved);
                     return;
                 }
-                _ => {}
+                _ => {
+                    self.walk_expression(init);
+                    self.bind_lazy(name.name.as_str(), init);
+                    return;
+                }
             }
         }
-        self.visit_expression(init);
-        let val = self.eval(init, 0);
-        self.bind_pattern(&it.id, val);
+        self.walk_expression(init);
+        self.bind_pattern(&it.id, Val::Unknown);
     }
 
-    fn visit_return_statement(&mut self, it: &ReturnStatement<'a>) {
-        walk::walk_return_statement(self, it);
+    fn walk_return_statement(&mut self, it: &'p ReturnStatement<'a>) {
         if let Some(arg) = &it.argument {
+            self.walk_expression(arg);
             let val = self.eval(arg, 0);
             self.record_return(val);
         }
     }
 
-    fn visit_if_statement(&mut self, it: &IfStatement<'a>) {
-        self.visit_expression(&it.test);
+    fn walk_if_statement(&mut self, it: &'p IfStatement<'a>) {
+        self.walk_expression(&it.test);
         self.cond_depth += 1;
-        self.visit_statement(&it.consequent);
+        self.walk_statement(&it.consequent);
         if let Some(alt) = &it.alternate {
-            self.visit_statement(alt);
+            self.walk_statement(alt);
         }
         self.cond_depth -= 1;
     }
 
-    fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
-        self.visit_expression(&it.left);
+    fn walk_logical_expression(&mut self, it: &'p LogicalExpression<'a>) {
+        self.walk_expression(&it.left);
         self.cond_depth += 1;
-        self.visit_expression(&it.right);
+        self.walk_expression(&it.right);
         self.cond_depth -= 1;
     }
 
-    fn visit_conditional_expression(&mut self, it: &ConditionalExpression<'a>) {
-        self.visit_expression(&it.test);
+    fn walk_conditional_expression(&mut self, it: &'p ConditionalExpression<'a>) {
+        self.walk_expression(&it.test);
         self.cond_depth += 1;
-        self.visit_expression(&it.consequent);
-        self.visit_expression(&it.alternate);
+        self.walk_expression(&it.consequent);
+        self.walk_expression(&it.alternate);
         self.cond_depth -= 1;
     }
 
-    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        self.visit_expression(&it.right);
+    fn walk_assignment_expression(&mut self, it: &'p AssignmentExpression<'a>) {
+        self.walk_expression(&it.right);
         match (&it.left, it.operator) {
             (AssignmentTarget::AssignmentTargetIdentifier(id), AssignmentOperator::Addition) => {
+                self.force_all_lazy();
                 let right = self.eval(&it.right, 0);
                 if let Some((target, conditional)) = self.lookup_mut(id.name.as_str())
                     && is_stringy(target)
@@ -1413,6 +1801,7 @@ impl<'a> Visit<'a> for Walker<'_, '_> {
                 }
             }
             (AssignmentTarget::AssignmentTargetIdentifier(id), AssignmentOperator::Assign) => {
+                self.force_all_lazy();
                 let right = self.eval(&it.right, 0);
                 if let Some((target, conditional)) = self.lookup_mut(id.name.as_str()) {
                     let previous = std::mem::replace(target, Val::Unknown);
@@ -1421,8 +1810,11 @@ impl<'a> Visit<'a> for Walker<'_, '_> {
             }
             (AssignmentTarget::StaticMemberExpression(m), AssignmentOperator::Assign) => {
                 if let Expression::Identifier(id) = &m.object {
+                    self.force_all_lazy();
                     let right = self.eval(&it.right, 0);
-                    if let Some((Val::Obj { fields, .. }, conditional)) = self.lookup_mut(id.name.as_str()) {
+                    if let Some((Val::Obj { fields, .. }, conditional)) =
+                        self.lookup_mut(id.name.as_str())
+                    {
                         set_field(fields, m.property.name.to_string(), right, conditional);
                     }
                 }
@@ -1431,64 +1823,346 @@ impl<'a> Visit<'a> for Walker<'_, '_> {
         }
     }
 
-    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        self.inspect_call(it);
-        walk::walk_call_expression(self, it);
-    }
-
-    fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
-        walk::walk_export_named_declaration(self, it);
-        let mut pairs: Vec<(String, String)> = Vec::new();
+    fn walk_export_named_declaration(&mut self, it: &'p ExportNamedDeclaration<'a>) {
+        if let Some(decl) = &it.declaration {
+            self.walk_declaration(decl);
+        }
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
         match &it.declaration {
-            Some(oxc_ast::ast::Declaration::FunctionDeclaration(f)) => {
+            Some(Declaration::FunctionDeclaration(f)) => {
                 if let Some(id) = &f.id {
-                    pairs.push((id.name.to_string(), id.name.to_string()));
+                    scope
+                        .pending_exports
+                        .push((Cow::Borrowed(id.name.as_str()), id.name.as_str()));
                 }
             }
-            Some(oxc_ast::ast::Declaration::VariableDeclaration(v)) => {
+            Some(Declaration::VariableDeclaration(v)) => {
                 for d in &v.declarations {
                     if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind {
-                        pairs.push((id.name.to_string(), id.name.to_string()));
+                        scope
+                            .pending_exports
+                            .push((Cow::Borrowed(id.name.as_str()), id.name.as_str()));
                     }
                 }
             }
             _ => {}
         }
         for spec in &it.specifiers {
-            if let (ModuleExportName::IdentifierReference(local), exported) = (&spec.local, spec.exported.name()) {
-                pairs.push((exported.to_string(), local.name.to_string()));
+            if let (ModuleExportName::IdentifierReference(local), exported) =
+                (&spec.local, spec.exported.name())
+            {
+                scope
+                    .pending_exports
+                    .push((Cow::Borrowed(exported.as_str()), local.name.as_str()));
             }
         }
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.pending_exports.extend(pairs);
-        }
     }
 
-    fn visit_import_declaration(&mut self, it: &oxc_ast::ast::ImportDeclaration<'a>) {
-        for spec in it.specifiers.iter().flatten() {
-            let (local, val) = match spec {
-                oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                    (&s.local, Val::Ext(s.imported.name().to_string()))
+    fn walk_declaration(&mut self, decl: &'p Declaration<'a>) {
+        match decl {
+            Declaration::VariableDeclaration(d) => {
+                for item in &d.declarations {
+                    self.walk_variable_declarator(item);
                 }
-                oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => (&s.local, Val::Module),
-                oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (&s.local, Val::Unknown),
-            };
-            self.bind(local.name.as_str(), val);
+            }
+            Declaration::FunctionDeclaration(f) => self.walk_function(f),
+            Declaration::ClassDeclaration(c) => self.walk_class_body(&c.body),
+            _ => {}
         }
     }
-}
 
-impl Walker<'_, '_> {
-    fn visit_arrow(&mut self, it: &ArrowFunctionExpression<'_>, id: FnId) {
-        let saved = self.enter_function(id, &it.params);
-        self.visit_function_body(&it.body);
-        if it.expression
-            && let Some(Statement::ExpressionStatement(s)) = it.body.statements.first()
-        {
-            let val = self.eval(&s.expression, 0);
-            self.record_return(val);
+    fn walk_statement(&mut self, stmt: &'p Statement<'a>) {
+        match stmt {
+            Statement::ExpressionStatement(s) => self.walk_expression(&s.expression),
+            Statement::BlockStatement(s) => self.walk_statements(&s.body),
+            Statement::ReturnStatement(s) => self.walk_return_statement(s),
+            Statement::IfStatement(s) => self.walk_if_statement(s),
+            Statement::ForStatement(s) => {
+                if let Some(init) = &s.init {
+                    match init {
+                        ForStatementInit::VariableDeclaration(decl) => {
+                            for d in &decl.declarations {
+                                self.walk_variable_declarator(d);
+                            }
+                        }
+                        other => {
+                            if let Some(expr) = other.as_expression() {
+                                self.walk_expression(expr);
+                            }
+                        }
+                    }
+                }
+                if let Some(test) = &s.test {
+                    self.walk_expression(test);
+                }
+                if let Some(update) = &s.update {
+                    self.walk_expression(update);
+                }
+                self.walk_statement(&s.body);
+            }
+            Statement::ForInStatement(s) => {
+                self.walk_expression(&s.right);
+                self.walk_statement(&s.body);
+            }
+            Statement::ForOfStatement(s) => {
+                self.walk_expression(&s.right);
+                self.walk_statement(&s.body);
+            }
+            Statement::WhileStatement(s) => {
+                self.walk_expression(&s.test);
+                self.walk_statement(&s.body);
+            }
+            Statement::DoWhileStatement(s) => {
+                self.walk_statement(&s.body);
+                self.walk_expression(&s.test);
+            }
+            Statement::SwitchStatement(s) => {
+                self.walk_expression(&s.discriminant);
+                for case in &s.cases {
+                    if let Some(test) = &case.test {
+                        self.walk_expression(test);
+                    }
+                    self.walk_statements(&case.consequent);
+                }
+            }
+            Statement::TryStatement(s) => {
+                self.walk_statements(&s.block.body);
+                if let Some(handler) = &s.handler {
+                    self.walk_statements(&handler.body.body);
+                }
+                if let Some(finalizer) = &s.finalizer {
+                    self.walk_statements(&finalizer.body);
+                }
+            }
+            Statement::ThrowStatement(s) => self.walk_expression(&s.argument),
+            Statement::LabeledStatement(s) => self.walk_statement(&s.body),
+            Statement::WithStatement(s) => {
+                self.walk_expression(&s.object);
+                self.walk_statement(&s.body);
+            }
+            Statement::VariableDeclaration(d) => {
+                for item in &d.declarations {
+                    self.walk_variable_declarator(item);
+                }
+            }
+            Statement::FunctionDeclaration(f) => self.walk_function(f),
+            Statement::ClassDeclaration(c) => self.walk_class_body(&c.body),
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => self.walk_function(f),
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => self.walk_class_body(&c.body),
+                other => {
+                    if let Some(expr) = other.as_expression() {
+                        self.walk_expression(expr);
+                    }
+                }
+            },
+            Statement::ExportNamedDeclaration(e) => self.walk_export_named_declaration(e),
+            Statement::ImportDeclaration(it) => {
+                for spec in it.specifiers.iter().flatten() {
+                    let (local, val) = match spec {
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            (&s.local, Val::Ext(s.imported.name().to_string()))
+                        }
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                            (&s.local, Val::Module)
+                        }
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            (&s.local, Val::Unknown)
+                        }
+                    };
+                    self.bind(local.name.as_str(), val);
+                }
+            }
+            _ => {}
         }
-        self.leave_function(saved);
+    }
+
+    fn walk_class_body(&mut self, body: &'p ClassBody<'a>) {
+        for element in &body.body {
+            match element {
+                ClassElement::MethodDefinition(m) => self.walk_function(&m.value),
+                ClassElement::PropertyDefinition(p) => {
+                    if let Some(val) = &p.value {
+                        self.walk_expression(val);
+                    }
+                }
+                ClassElement::StaticBlock(b) => self.walk_statements(&b.body),
+                ClassElement::AccessorProperty(a) => {
+                    if let Some(val) = &a.value {
+                        self.walk_expression(val);
+                    }
+                }
+                ClassElement::TSIndexSignature(_) => {}
+            }
+        }
+    }
+
+    fn walk_expression(&mut self, expr: &'p Expression<'a>) {
+        match expr {
+            Expression::CallExpression(call) => {
+                self.inspect_call(call);
+                self.walk_expression(&call.callee);
+                for arg in &call.arguments {
+                    self.walk_argument(arg);
+                }
+            }
+            Expression::NewExpression(n) => {
+                self.walk_expression(&n.callee);
+                for arg in &n.arguments {
+                    self.walk_argument(arg);
+                }
+            }
+            Expression::AwaitExpression(a) => self.walk_expression(&a.argument),
+            Expression::ArrowFunctionExpression(f) => {
+                let id = self.new_function(f.span);
+                self.walk_arrow(f, id);
+            }
+            Expression::FunctionExpression(f) => self.walk_function(f),
+            Expression::AssignmentExpression(a) => self.walk_assignment_expression(a),
+            Expression::BinaryExpression(b) => {
+                self.walk_expression(&b.left);
+                self.walk_expression(&b.right);
+            }
+            Expression::LogicalExpression(l) => self.walk_logical_expression(l),
+            Expression::ConditionalExpression(c) => self.walk_conditional_expression(c),
+            Expression::SequenceExpression(s) => {
+                for e in &s.expressions {
+                    self.walk_expression(e);
+                }
+            }
+            Expression::UnaryExpression(u) => self.walk_expression(&u.argument),
+            Expression::ParenthesizedExpression(p) => self.walk_expression(&p.expression),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::CallExpression(call) => {
+                    self.inspect_call(call);
+                    self.walk_expression(&call.callee);
+                    for arg in &call.arguments {
+                        self.walk_argument(arg);
+                    }
+                }
+                ChainElement::StaticMemberExpression(m) => self.walk_expression(&m.object),
+                ChainElement::ComputedMemberExpression(m) => {
+                    self.walk_expression(&m.object);
+                    self.walk_expression(&m.expression);
+                }
+                ChainElement::PrivateFieldExpression(m) => self.walk_expression(&m.object),
+                ChainElement::TSNonNullExpression(t) => self.walk_expression(&t.expression),
+            },
+            Expression::ArrayExpression(a) => {
+                for elem in &a.elements {
+                    match elem {
+                        ArrayExpressionElement::SpreadElement(s) => {
+                            self.walk_expression(&s.argument);
+                        }
+                        ArrayExpressionElement::Elision(_) => {}
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                self.walk_expression(e);
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::ObjectExpression(o) => {
+                for prop in &o.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            self.walk_expression(&p.value);
+                        }
+                        ObjectPropertyKind::SpreadProperty(s) => {
+                            self.walk_expression(&s.argument);
+                        }
+                    }
+                }
+            }
+            Expression::StaticMemberExpression(m) => self.walk_expression(&m.object),
+            Expression::ComputedMemberExpression(m) => {
+                self.walk_expression(&m.object);
+                self.walk_expression(&m.expression);
+            }
+            Expression::TaggedTemplateExpression(t) => {
+                self.walk_expression(&t.tag);
+                for e in &t.quasi.expressions {
+                    self.walk_expression(e);
+                }
+            }
+            Expression::TemplateLiteral(t) => {
+                for e in &t.expressions {
+                    self.walk_expression(e);
+                }
+            }
+            Expression::ClassExpression(c) => self.walk_class_body(&c.body),
+            Expression::YieldExpression(y) => {
+                if let Some(arg) = &y.argument {
+                    self.walk_expression(arg);
+                }
+            }
+            Expression::TSAsExpression(t) => self.walk_expression(&t.expression),
+            Expression::TSSatisfiesExpression(t) => self.walk_expression(&t.expression),
+            Expression::TSNonNullExpression(t) => self.walk_expression(&t.expression),
+            Expression::TSTypeAssertion(t) => self.walk_expression(&t.expression),
+            Expression::TSInstantiationExpression(t) => self.walk_expression(&t.expression),
+            Expression::JSXElement(el) => self.walk_jsx_element(el),
+            Expression::JSXFragment(fr) => {
+                for child in &fr.children {
+                    self.walk_jsx_child(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_argument(&mut self, arg: &'p Argument<'a>) {
+        match arg {
+            Argument::SpreadElement(s) => self.walk_expression(&s.argument),
+            other => {
+                if let Some(expr) = other.as_expression() {
+                    self.walk_expression(expr);
+                }
+            }
+        }
+    }
+
+    fn walk_jsx_element(&mut self, el: &'p JSXElement<'a>) {
+        for attr in &el.opening_element.attributes {
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    if let Some(JSXAttributeValue::ExpressionContainer(container)) = &a.value {
+                        self.walk_jsx_expression(&container.expression);
+                    }
+                }
+                JSXAttributeItem::SpreadAttribute(s) => {
+                    self.walk_expression(&s.argument);
+                }
+            }
+        }
+        for child in &el.children {
+            self.walk_jsx_child(child);
+        }
+    }
+
+    fn walk_jsx_child(&mut self, child: &'p JSXChild<'a>) {
+        match child {
+            JSXChild::Element(el) => self.walk_jsx_element(el),
+            JSXChild::Fragment(fr) => {
+                for nested in &fr.children {
+                    self.walk_jsx_child(nested);
+                }
+            }
+            JSXChild::ExpressionContainer(container) => {
+                self.walk_jsx_expression(&container.expression);
+            }
+            JSXChild::Spread(s) => self.walk_expression(&s.expression),
+            JSXChild::Text(_) => {}
+        }
+    }
+
+    fn walk_jsx_expression(&mut self, expr: &'p JSXExpression<'a>) {
+        if let Some(inner) = expr.as_expression() {
+            self.walk_expression(inner);
+        }
     }
 }
 

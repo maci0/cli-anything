@@ -105,7 +105,9 @@ pub fn parse_har_1_2(
     })?;
 
     let mut exchanges = Vec::with_capacity(root.log.entries.len());
-    for (idx, entry) in root.log.entries.into_iter().enumerate() {
+    let mut locator_buf = String::with_capacity(source_name.len() + 16);
+    let mut material_buf = String::with_capacity(128);
+    for (idx, mut entry) in root.log.entries.into_iter().enumerate() {
         let Ok(status) = u16::try_from(entry.response.status) else {
             continue;
         };
@@ -124,21 +126,19 @@ pub fn parse_har_1_2(
             continue;
         }
 
-        let req_headers: Vec<OrderedHeader> = entry
-            .request
-            .headers
-            .into_iter()
-            .filter(|h| !h.name.starts_with(':'))
-            .map(|h| OrderedHeader::new(h.name, h.value))
-            .collect();
+        let mut req_headers = Vec::with_capacity(entry.request.headers.len());
+        for h in entry.request.headers {
+            if !h.name.starts_with(':') {
+                req_headers.push(OrderedHeader::new(h.name, h.value));
+            }
+        }
 
-        let res_headers: Vec<OrderedHeader> = entry
-            .response
-            .headers
-            .into_iter()
-            .filter(|h| !h.name.starts_with(':'))
-            .map(|h| OrderedHeader::new(h.name, h.value))
-            .collect();
+        let mut res_headers = Vec::with_capacity(entry.response.headers.len());
+        for h in entry.response.headers {
+            if !h.name.starts_with(':') {
+                res_headers.push(OrderedHeader::new(h.name, h.value));
+            }
+        }
 
         let req_protocol = parse_http_version(entry.request.http_version.as_deref());
         let res_protocol = parse_http_version(entry.response.http_version.as_deref());
@@ -148,19 +148,26 @@ pub fn parse_har_1_2(
         let req_body = parse_request_body(entry.request.post_data);
         let res_body = parse_response_body(entry.response.content);
 
-        let locator = format!("{source_name}#entry[{idx}]");
-        let evidence_id = EvidenceId::from_material(
-            "har_capture",
-            &locator,
-            format!("{} {}", entry.request.method, entry.request.url).as_bytes(),
-        );
+        {
+            use std::fmt::Write as _;
+            locator_buf.clear();
+            let _ = write!(locator_buf, "{source_name}#entry[{idx}]");
+        }
+        material_buf.clear();
+        material_buf.push_str(&entry.request.method);
+        material_buf.push(' ');
+        material_buf.push_str(&entry.request.url);
+        let evidence_id =
+            EvidenceId::from_material("har_capture", &locator_buf, material_buf.as_bytes());
+
+        entry.request.method.make_ascii_uppercase();
 
         exchanges.push(WireExchange {
             id: format!("ex_{:04}", exchanges.len() + 1),
             evidence_id: Some(evidence_id),
             captured_at: entry.started_date_time,
             request: WireRequest {
-                method: entry.request.method.to_ascii_uppercase(),
+                method: entry.request.method,
                 url: entry.request.url,
                 protocol: req_protocol,
                 headers: req_headers,
@@ -183,27 +190,76 @@ pub fn parse_har_1_2(
     Ok(exchanges)
 }
 
-fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
-    s.len() >= suffix.len()
-        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
-}
-
+#[inline]
 fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len()
         && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-fn is_static_asset(url: &str, resp: &HarResponse) -> bool {
-    let path_only = url.split('?').next().unwrap_or(url);
-    const EXTENSIONS: &[&str] = &[
-        ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2",
-        ".ttf", ".eot", ".map", ".mp4", ".webm",
-    ];
-    if EXTENSIONS
-        .iter()
-        .any(|ext| ends_with_ascii_ci(path_only, ext))
-    {
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 {
         return true;
+    }
+    if h.len() < nlen {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let end = h.len() - nlen;
+    let mut pos = 0;
+    while pos <= end {
+        let rel = if first_lo == first_hi {
+            memchr::memchr(first_lo, &h[pos..=end])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &h[pos..=end])
+        };
+        let Some(r) = rel else {
+            return false;
+        };
+        let idx = pos + r;
+        if h[idx..idx + nlen].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+fn is_static_asset(url: &str, resp: &HarResponse) -> bool {
+    let path_only = match memchr::memchr(b'?', url.as_bytes()) {
+        Some(q) => &url[..q],
+        None => url,
+    };
+    if let Some(dot) = memchr::memrchr(b'.', path_only.as_bytes()) {
+        let ext = &path_only[dot..];
+        let is_ext = match ext.len() {
+            4 => {
+                ext.eq_ignore_ascii_case(".css")
+                    || ext.eq_ignore_ascii_case(".png")
+                    || ext.eq_ignore_ascii_case(".jpg")
+                    || ext.eq_ignore_ascii_case(".gif")
+                    || ext.eq_ignore_ascii_case(".svg")
+                    || ext.eq_ignore_ascii_case(".ico")
+                    || ext.eq_ignore_ascii_case(".ttf")
+                    || ext.eq_ignore_ascii_case(".eot")
+                    || ext.eq_ignore_ascii_case(".map")
+                    || ext.eq_ignore_ascii_case(".mp4")
+            }
+            5 => {
+                ext.eq_ignore_ascii_case(".jpeg")
+                    || ext.eq_ignore_ascii_case(".webp")
+                    || ext.eq_ignore_ascii_case(".woff")
+                    || ext.eq_ignore_ascii_case(".webm")
+            }
+            6 => ext.eq_ignore_ascii_case(".woff2"),
+            _ => false,
+        };
+        if is_ext {
+            return true;
+        }
     }
     if let Some(content) = &resp.content
         && let Some(mime) = &content.mime_type
@@ -218,11 +274,15 @@ fn is_static_asset(url: &str, resp: &HarResponse) -> bool {
     false
 }
 
+#[inline]
 fn parse_http_version(raw: Option<&str>) -> TransportProtocol {
-    let lower = raw.unwrap_or("HTTP/1.1").to_ascii_lowercase();
-    if lower.contains("3") || lower == "h3" {
+    let Some(s) = raw else {
+        return TransportProtocol::Http11;
+    };
+    let bytes = s.as_bytes();
+    if memchr::memchr(b'3', bytes).is_some() {
         TransportProtocol::Http3
-    } else if lower.contains("2") || lower == "h2" {
+    } else if memchr::memchr(b'2', bytes).is_some() {
         TransportProtocol::Http2
     } else {
         TransportProtocol::Http11
@@ -230,16 +290,23 @@ fn parse_http_version(raw: Option<&str>) -> TransportProtocol {
 }
 
 fn detect_encoding(headers: &[OrderedHeader]) -> ContentEncoding {
-    let val = headers
+    let Some(val) = headers
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("content-encoding"))
-        .map(|h| h.value.to_ascii_lowercase());
-    match val.as_deref() {
-        Some(v) if v.contains("zstd") => ContentEncoding::Zstd,
-        Some(v) if v.contains("br") => ContentEncoding::Brotli,
-        Some(v) if v.contains("gzip") => ContentEncoding::Gzip,
-        Some(v) if v.contains("deflate") => ContentEncoding::Deflate,
-        _ => ContentEncoding::Identity,
+        .map(|h| h.value.as_str())
+    else {
+        return ContentEncoding::Identity;
+    };
+    if contains_ascii_ci(val, b"zstd") {
+        ContentEncoding::Zstd
+    } else if contains_ascii_ci(val, b"br") {
+        ContentEncoding::Brotli
+    } else if contains_ascii_ci(val, b"gzip") {
+        ContentEncoding::Gzip
+    } else if contains_ascii_ci(val, b"deflate") {
+        ContentEncoding::Deflate
+    } else {
+        ContentEncoding::Identity
     }
 }
 
@@ -247,8 +314,8 @@ fn parse_request_body(post_data: Option<HarPostData>) -> WireBody {
     let Some(post) = post_data else {
         return WireBody::Empty;
     };
-    let mime = post.mime_type.unwrap_or_default().to_ascii_lowercase();
-    if mime.contains("application/x-www-form-urlencoded") {
+    let mime_ref = post.mime_type.as_deref().unwrap_or("");
+    if contains_ascii_ci(mime_ref, b"application/x-www-form-urlencoded") {
         let fields = if !post.params.is_empty() {
             post.params
                 .into_iter()
@@ -276,7 +343,7 @@ fn parse_request_body(post_data: Option<HarPostData>) -> WireBody {
     if text.is_empty() {
         return WireBody::Empty;
     }
-    if mime.contains("json")
+    if contains_ascii_ci(mime_ref, b"json")
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
     {
         return WireBody::Json {
@@ -284,10 +351,15 @@ fn parse_request_body(post_data: Option<HarPostData>) -> WireBody {
             raw: Some(text),
         };
     }
-    WireBody::Text {
-        media_type: if mime.is_empty() { None } else { Some(mime) },
-        text,
-    }
+    let media_type = post.mime_type.and_then(|mut m| {
+        if m.is_empty() {
+            None
+        } else {
+            m.make_ascii_lowercase();
+            Some(m)
+        }
+    });
+    WireBody::Text { media_type, text }
 }
 
 fn parse_response_body(content: Option<HarContent>) -> WireBody {
@@ -313,7 +385,9 @@ fn parse_response_body(content: Option<HarContent>) -> WireBody {
     }
     // Strip common XSSI prefixes such as ")]}'\n" cleanly when parsing JSON.
     let stripped = strip_xssi_prefix(&text);
-    if (mime.to_ascii_lowercase().contains("json") || stripped.starts_with('{') || stripped.starts_with('['))
+    if (contains_ascii_ci(&mime, b"json")
+        || stripped.starts_with('{')
+        || stripped.starts_with('['))
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(stripped)
     {
         return WireBody::Json {

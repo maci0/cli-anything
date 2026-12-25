@@ -1,13 +1,13 @@
 use crate::workspace::write_atomic;
 use cli_anything_codegen::{SkillBudget, lint_skill};
-use cli_anything_evidence::{ErrorKind, EvidenceLedger, ToolError};
+use cli_anything_evidence::{ErrorKind, EvidenceLedger, ToolError, sha256_hex};
 use cli_anything_ir::{
-    Cardinality, CliSpecDocument, OutputKind, PaginationStyle, Severity, TargetSpec,
+    Cardinality, CliSpecDocument, OutputKind, PaginationStyle, Severity, TargetSpec, WireExchange,
     validate_clispec,
 };
-use cli_anything_wire::{CassetteLockfile, load_cassette_jsonl, scan_for_unredacted_secrets};
+use cli_anything_wire::{CassetteLockfile, scan_for_unredacted_secrets};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,28 @@ pub struct GateReport {
     pub gates: Vec<GateCheckResult>,
 }
 
+type FileCache = HashMap<PathBuf, String>;
+
+fn read_cached_regular(
+    cache: &mut FileCache,
+    path: PathBuf,
+    max_bytes: usize,
+) -> Result<&str, std::io::Error> {
+    if !cache.contains_key(&path) {
+        let content = crate::safefile::read_regular_string_bounded(&path, max_bytes)?;
+        cache.insert(path.clone(), content);
+    }
+    Ok(cache.get(&path).map(String::as_str).unwrap_or(""))
+}
+
+fn read_cached_plain(cache: &mut FileCache, path: PathBuf) -> Result<&str, std::io::Error> {
+    if !cache.contains_key(&path) {
+        let content = fs::read_to_string(&path)?;
+        cache.insert(path.clone(), content);
+    }
+    Ok(cache.get(&path).map(String::as_str).unwrap_or(""))
+}
+
 /// Runs all five deterministic verification gates on a `.cli-anything` workspace
 /// (`wire_fidelity`, `clispec_conformance`, `skill_budget`, `output_ux`, `security_hygiene`)
 /// and persists the structured report atomically to `reports/gate-report.json`.
@@ -40,14 +62,25 @@ pub fn run_workspace_gate(ws_dir: &Path) -> Result<GateReport, ToolError> {
         .with_hint("Run 'cli-anything synthesize' first to initialize a workspace"));
     }
 
-    let target = load_target_spec(ws_dir);
-    let clispec = load_clispec(ws_dir);
+    let mut cache: FileCache = HashMap::with_capacity(16);
+    let target = load_target_spec(ws_dir, &mut cache);
+    let clispec = load_clispec(ws_dir, &mut cache);
 
-    let g1 = gate_wire_fidelity(ws_dir, target.as_ref().ok(), clispec.as_ref().ok());
+    let g1 = gate_wire_fidelity(
+        ws_dir,
+        target.as_ref().ok(),
+        clispec.as_ref().ok(),
+        &mut cache,
+    );
     let g2 = gate_clispec_conformance(&clispec);
-    let g3 = gate_skill_budget(ws_dir, target.as_ref().ok(), clispec.as_ref().ok());
-    let g4 = gate_output_ux(ws_dir, clispec.as_ref().ok());
-    let g5 = gate_security_hygiene(ws_dir);
+    let g3 = gate_skill_budget(
+        ws_dir,
+        target.as_ref().ok(),
+        clispec.as_ref().ok(),
+        &mut cache,
+    );
+    let g4 = gate_output_ux(ws_dir, clispec.as_ref().ok(), &mut cache);
+    let g5 = gate_security_hygiene(ws_dir, &mut cache);
 
     let gates = vec![g1, g2, g3, g4, g5];
     let score_sum: u32 = gates.iter().map(|g| u32::from(g.score)).sum();
@@ -60,15 +93,13 @@ pub fn run_workspace_gate(ws_dir: &Path) -> Result<GateReport, ToolError> {
         gates,
     };
 
-    let report_json = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&report).map_err(|e| {
-            ToolError::new(
-                ErrorKind::Internal,
-                format!("failed to serialize gate-report.json: {e}"),
-            )
-        })?
-    );
+    let mut report_json = serde_json::to_string_pretty(&report).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to serialize gate-report.json: {e}"),
+        )
+    })?;
+    report_json.push('\n');
     write_atomic(
         &ws_dir.join("reports/gate-report.json"),
         report_json.as_bytes(),
@@ -79,56 +110,88 @@ pub fn run_workspace_gate(ws_dir: &Path) -> Result<GateReport, ToolError> {
 
 const MAX_GATE_FILE_BYTES: usize = 32 * 1024 * 1024;
 
-fn load_target_spec(ws_dir: &Path) -> Result<TargetSpec, String> {
+fn load_target_spec(ws_dir: &Path, cache: &mut FileCache) -> Result<TargetSpec, String> {
     let path = ws_dir.join("specs/target-ir.json");
-    let raw = crate::safefile::read_regular_string_bounded(&path, MAX_GATE_FILE_BYTES)
+    let raw = read_cached_regular(cache, path, MAX_GATE_FILE_BYTES)
         .map_err(|e| format!("missing specs/target-ir.json: {e}"))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| format!("invalid specs/target-ir.json: {e}"))
+    serde_json::from_str(raw).map_err(|e| format!("invalid specs/target-ir.json: {e}"))
 }
 
-fn load_clispec(ws_dir: &Path) -> Result<CliSpecDocument, String> {
+fn load_clispec(ws_dir: &Path, cache: &mut FileCache) -> Result<CliSpecDocument, String> {
     let path = ws_dir.join("specs/clispec.v0.3.json");
-    let raw = crate::safefile::read_regular_string_bounded(&path, MAX_GATE_FILE_BYTES)
+    let raw = read_cached_regular(cache, path, MAX_GATE_FILE_BYTES)
         .map_err(|e| format!("missing specs/clispec.v0.3.json: {e}"))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| format!("invalid specs/clispec.v0.3.json: {e}"))
+    serde_json::from_str(raw).map_err(|e| format!("invalid specs/clispec.v0.3.json: {e}"))
 }
 
 fn gate_wire_fidelity(
     ws_dir: &Path,
     target: Option<&TargetSpec>,
     clispec: Option<&CliSpecDocument>,
+    cache: &mut FileCache,
 ) -> GateCheckResult {
     let mut findings = Vec::new();
 
-    // 1. Verify cassettes/cases.json SHA-256 lockfile integrity.
+    // 1. Verify cassettes/cases.json SHA-256 lockfile integrity and JSONL exchange counts in one read.
     let cassettes_dir = ws_dir.join("cassettes");
     let cases_path = cassettes_dir.join("cases.json");
-    match crate::safefile::read_regular_string_bounded(&cases_path, MAX_GATE_FILE_BYTES) {
+    match read_cached_regular(cache, cases_path, MAX_GATE_FILE_BYTES) {
         Err(e) => findings.push(format!("missing cassettes/cases.json: {e}")),
-        Ok(raw) => match serde_json::from_str::<CassetteLockfile>(&raw) {
+        Ok(raw) => match serde_json::from_str::<CassetteLockfile>(raw) {
             Err(e) => findings.push(format!("invalid cassettes/cases.json: {e}")),
             Ok(lock) => {
-                if let Err(err) = lock.verify_dir(&cassettes_dir) {
-                    findings.push(format!("cassette SHA-256 verification failed: {}", err.message));
-                } else {
+                let mut verify_failed = false;
+                for (name, meta) in &lock.cases {
+                    let cpath = cassettes_dir.join(&meta.file);
+                    let raw_str = match read_cached_plain(cache, cpath.clone()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            findings.push(format!(
+                                "cassette SHA-256 verification failed: cassette '{name}' missing at '{}': {e}",
+                                cpath.display()
+                            ));
+                            verify_failed = true;
+                            break;
+                        }
+                    };
+                    let actual = sha256_hex(raw_str.as_bytes());
+                    if actual != meta.sha256 {
+                        findings.push(format!(
+                            "cassette SHA-256 verification failed: cassette '{name}' digest mismatch: expected {}, got {actual}",
+                            meta.sha256
+                        ));
+                        verify_failed = true;
+                        break;
+                    }
+                }
+                if !verify_failed {
                     for (name, meta) in &lock.cases {
                         let cpath = cassettes_dir.join(&meta.file);
-                        match load_cassette_jsonl(&cpath) {
-                            Err(err) => findings.push(format!(
-                                "cassette '{name}' failed to parse: {}",
-                                err.message
-                            )),
-                            Ok(exchanges) => {
-                                if exchanges.len() != meta.exchanges {
-                                    findings.push(format!(
-                                        "cassette '{name}' exchange count mismatch: cases.json={}, actual={}",
-                                        meta.exchanges,
-                                        exchanges.len()
-                                    ));
-                                }
+                        let raw_str = cache.get(&cpath).map(String::as_str).unwrap_or("");
+                        let mut count = 0usize;
+                        let mut parse_err = None;
+                        for (idx, line) in raw_str.lines().enumerate() {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
                             }
+                            if let Err(e) = serde_json::from_str::<WireExchange>(trimmed) {
+                                parse_err = Some(format!(
+                                    "invalid cassette JSONL at '{}': line {}: {e}",
+                                    cpath.display(),
+                                    idx + 1
+                                ));
+                                break;
+                            }
+                            count += 1;
+                        }
+                        if let Some(msg) = parse_err {
+                            findings.push(format!("cassette '{name}' failed to parse: {msg}"));
+                        } else if count != meta.exchanges {
+                            findings.push(format!(
+                                "cassette '{name}' exchange count mismatch: cases.json={}, actual={count}",
+                                meta.exchanges
+                            ));
                         }
                     }
                 }
@@ -138,12 +201,12 @@ fn gate_wire_fidelity(
 
     // 2. Load evidence ledger.
     let ledger_path = ws_dir.join("evidence/ledger.jsonl");
-    let ledger = match crate::safefile::read_regular_string_bounded(&ledger_path, MAX_GATE_FILE_BYTES) {
+    let ledger = match read_cached_regular(cache, ledger_path, MAX_GATE_FILE_BYTES) {
         Err(e) => {
             findings.push(format!("missing evidence/ledger.jsonl: {e}"));
             None
         }
-        Ok(raw) => match EvidenceLedger::from_jsonl(&raw) {
+        Ok(raw) => match EvidenceLedger::from_jsonl(raw) {
             Err(err) => {
                 findings.push(format!("invalid evidence/ledger.jsonl: {}", err.message));
                 None
@@ -274,6 +337,7 @@ fn gate_skill_budget(
     ws_dir: &Path,
     target: Option<&TargetSpec>,
     clispec: Option<&CliSpecDocument>,
+    cache: &mut FileCache,
 ) -> GateCheckResult {
     let skill_path = resolve_skill_path(ws_dir, target);
     let Some(path) = skill_path else {
@@ -288,7 +352,7 @@ fn gate_skill_budget(
         };
     };
 
-    let content = match fs::read_to_string(&path) {
+    let content = match read_cached_plain(cache, path.clone()) {
         Ok(c) => c,
         Err(e) => {
             return GateCheckResult {
@@ -301,7 +365,7 @@ fn gate_skill_budget(
     };
 
     let budget = SkillBudget::default();
-    let report = lint_skill(&content, clispec, &budget);
+    let report = lint_skill(content, clispec, &budget);
     let mut findings: Vec<String> = report
         .findings
         .iter()
@@ -369,23 +433,27 @@ fn resolve_skill_path(ws_dir: &Path, target: Option<&TargetSpec>) -> Option<Path
     candidates.into_iter().next()
 }
 
-fn gate_output_ux(ws_dir: &Path, clispec: Option<&CliSpecDocument>) -> GateCheckResult {
+fn gate_output_ux(
+    ws_dir: &Path,
+    clispec: Option<&CliSpecDocument>,
+    cache: &mut FileCache,
+) -> GateCheckResult {
     let mut findings = Vec::new();
 
     // 1. Verify required generated companion specs and Rust CLI source exist.
     let usage_path = ws_dir.join("specs/usage.kdl");
-    match fs::read_to_string(&usage_path) {
+    match read_cached_plain(cache, usage_path) {
         Err(e) => findings.push(format!("missing specs/usage.kdl: {e}")),
         Ok(s) if s.trim().is_empty() => findings.push("specs/usage.kdl is empty".to_string()),
         Ok(_) => {}
     }
 
     let opencli_path = ws_dir.join("specs/opencli.json");
-    match fs::read_to_string(&opencli_path) {
+    match read_cached_plain(cache, opencli_path) {
         Err(e) => findings.push(format!("missing specs/opencli.json: {e}")),
-        Ok(s) => match serde_json::from_str::<serde_json::Value>(&s) {
+        Ok(s) => match serde_json::from_str::<serde::de::IgnoredAny>(s) {
             Err(e) => findings.push(format!("invalid JSON in specs/opencli.json: {e}")),
-            Ok(v) if !v.is_object() => {
+            Ok(_) if !s.trim_start().starts_with('{') => {
                 findings.push("specs/opencli.json root must be a JSON object".to_string());
             }
             Ok(_) => {}
@@ -393,7 +461,7 @@ fn gate_output_ux(ws_dir: &Path, clispec: Option<&CliSpecDocument>) -> GateCheck
     }
 
     let main_rs_path = ws_dir.join("generated/src/main.rs");
-    match fs::read_to_string(&main_rs_path) {
+    match read_cached_plain(cache, main_rs_path) {
         Err(e) => findings.push(format!("missing generated/src/main.rs: {e}")),
         Ok(s) if s.trim().is_empty() => {
             findings.push("generated/src/main.rs is empty".to_string());
@@ -456,42 +524,35 @@ fn gate_output_ux(ws_dir: &Path, clispec: Option<&CliSpecDocument>) -> GateCheck
     }
 }
 
-fn gate_security_hygiene(ws_dir: &Path) -> GateCheckResult {
+fn gate_security_hygiene(ws_dir: &Path, cache: &mut FileCache) -> GateCheckResult {
     let mut findings = Vec::new();
 
     // 1. Scan all workspace cassettes, evidence, specs, config, and generated files for secrets,
-    // capturing Cargo.toml and src/main.rs during the single walk to avoid redundant disk reads.
+    // reusing already-cached file contents from earlier gates to avoid redundant disk reads.
     let files = collect_scannable_files(ws_dir);
-    let mut cargo_text: Option<String> = None;
-    let mut main_text: Option<String> = None;
+    let cargo_path = ws_dir.join("generated/Cargo.toml");
+    let main_path = ws_dir.join("generated/src/main.rs");
     for file in files {
-        if let Ok(content) = fs::read_to_string(&file) {
+        if let Ok(content) = read_cached_plain(cache, file.clone()) {
             let rel = file
                 .strip_prefix(ws_dir)
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            for hit in scan_for_unredacted_secrets(&content) {
+            for hit in scan_for_unredacted_secrets(content) {
                 findings.push(format!("{rel}: {hit}"));
             }
-            if rel.starts_with("generated/src/") && contains_unsafe_usage(&content) {
+            if rel.starts_with("generated/src/") && contains_unsafe_usage(content) {
                 findings.push(format!("{rel}: contains unsafe code or allow(unsafe_code)"));
-            }
-            if rel == "generated/Cargo.toml" {
-                cargo_text = Some(content);
-            } else if rel == "generated/src/main.rs" {
-                main_text = Some(content);
             }
         }
     }
 
     // 2. Verify `unsafe_code = "forbid"` in generated Cargo.toml or `#![forbid(unsafe_code)]` in src/main.rs.
-    if cargo_text.is_none() {
-        cargo_text = fs::read_to_string(ws_dir.join("generated/Cargo.toml")).ok();
-    }
-    if main_text.is_none() {
-        main_text = fs::read_to_string(ws_dir.join("generated/src/main.rs")).ok();
-    }
+    let _ = read_cached_plain(cache, cargo_path.clone());
+    let _ = read_cached_plain(cache, main_path.clone());
+    let cargo_text = cache.get(&cargo_path).map(String::as_str);
+    let main_text = cache.get(&main_path).map(String::as_str);
 
     if cargo_text.is_none() {
         findings.push("missing generated/Cargo.toml".to_string());
@@ -500,7 +561,7 @@ fn gate_security_hygiene(ws_dir: &Path) -> GateCheckResult {
         findings.push("missing generated/src/main.rs".to_string());
     }
 
-    if let (Some(cargo), Some(main)) = (cargo_text.as_deref(), main_text.as_deref())
+    if let (Some(cargo), Some(main)) = (cargo_text, main_text)
         && !has_unsafe_forbid(cargo, main)
     {
         findings.push(

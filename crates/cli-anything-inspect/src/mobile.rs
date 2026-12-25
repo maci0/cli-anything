@@ -186,11 +186,11 @@ fn inspect_android_apk_with_hints(
             {
                 extract_native_so_endpoints(payload, &mut endpoints, &mut auth_hints);
             } else if is_dex_magic(payload) {
-                for s in extract_dex_strings(payload) {
+                for_each_dex_string(payload, |s| {
                     collect_endpoints_from_dex_string(&s, &mut endpoints);
                     extract_atproto_xrpc_from_string(&s, &mut endpoints);
                     record_auth_hints_from_string(&s, &mut auth_hints);
-                }
+                });
             } else if is_binary_axml(payload) {
                 for s in extract_axml_strings(payload) {
                     collect_urls_from_text(&s, &mut endpoints);
@@ -1708,25 +1708,36 @@ fn is_dex_magic(bytes: &[u8]) -> bool {
 /// Reads `string_ids_size` (offset 56) and `string_ids_off` (offset 60), capping counts
 /// and per-string lengths safely to prevent OOM on malformed inputs.
 pub fn extract_dex_strings(dex_bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for_each_dex_string(dex_bytes, |s| out.push(s.into_owned()));
+    out
+}
+
+/// Streams all string-pool entries from a Dalvik DEX file without allocating a `Vec<String>`,
+/// yielding `Cow::Borrowed` for valid UTF-8 entries (the common case) and using SIMD `memchr`
+/// to locate NUL terminators.
+fn for_each_dex_string<'a, F>(dex_bytes: &'a [u8], mut f: F)
+where
+    F: FnMut(Cow<'a, str>),
+{
     if !is_dex_magic(dex_bytes) {
-        return Vec::new();
+        return;
     }
 
     let Some(string_ids_size) = read_u32_le(dex_bytes, 56).map(|v| v as usize) else {
-        return Vec::new();
+        return;
     };
     let Some(string_ids_off) = read_u32_le(dex_bytes, 60).map(|v| v as usize) else {
-        return Vec::new();
+        return;
     };
 
     if string_ids_size == 0 || string_ids_off >= dex_bytes.len() {
-        return Vec::new();
+        return;
     }
 
     let max_in_bounds = dex_bytes.len().saturating_sub(string_ids_off) / 4;
     let count = string_ids_size.min(MAX_DEX_STRING_IDS).min(max_in_bounds);
 
-    let mut out = Vec::with_capacity(count.min(4096));
     for idx in 0..count {
         let Some(item_off) = string_ids_off.checked_add(idx.saturating_mul(4)) else {
             break;
@@ -1734,15 +1745,13 @@ pub fn extract_dex_strings(dex_bytes: &[u8]) -> Vec<String> {
         let Some(data_off) = read_u32_le(dex_bytes, item_off).map(|v| v as usize) else {
             break;
         };
-        if let Some(decoded) = decode_dex_string_data(dex_bytes, data_off) {
-            out.push(decoded);
+        if let Some(decoded) = decode_dex_string_cow(dex_bytes, data_off) {
+            f(decoded);
         }
     }
-
-    out
 }
 
-fn decode_dex_string_data(dex_bytes: &[u8], data_off: usize) -> Option<String> {
+fn decode_dex_string_cow(dex_bytes: &[u8], data_off: usize) -> Option<Cow<'_, str>> {
     if data_off >= dex_bytes.len() {
         return None;
     }
@@ -1764,13 +1773,13 @@ fn decode_dex_string_data(dex_bytes: &[u8], data_off: usize) -> Option<String> {
 
     let remaining = dex_bytes.get(pos..)?;
     let scan_len = remaining.len().min(MAX_DEX_STRING_BYTES);
-    let nul_rel = remaining[..scan_len].iter().position(|&b| b == 0)?;
+    let nul_rel = memchr::memchr(0, &remaining[..scan_len])?;
     let raw = &remaining[..nul_rel];
 
     if let Ok(s) = std::str::from_utf8(raw) {
-        Some(s.to_string())
+        Some(Cow::Borrowed(s))
     } else {
-        Some(decode_mutf8(raw))
+        Some(Cow::Owned(decode_mutf8(raw)))
     }
 }
 
@@ -1983,13 +1992,12 @@ fn extract_react_native_bundle_endpoints(
 ) {
     let bounded = &bytes[..bytes.len().min(MAX_PRIMARY_BINARY_ENTRY_BYTES)];
     if is_hermes_bytecode(bounded) {
-        if let Some(strings) = extract_hermes_strings(bounded) {
-            for s in strings {
-                collect_endpoints_from_dex_string(&s, out);
-                extract_atproto_xrpc_from_string(&s, out);
-                record_auth_hints_from_string(&s, auth_hints);
-            }
-        } else {
+        let parsed = for_each_hermes_string(bounded, |s| {
+            collect_endpoints_from_dex_string(&s, out);
+            extract_atproto_xrpc_from_string(&s, out);
+            record_auth_hints_from_string(&s, auth_hints);
+        });
+        if !parsed {
             scan_printable_ascii_endpoints(bounded, false, out, auth_hints);
         }
     } else {
@@ -2016,7 +2024,7 @@ fn extract_xamarin_assembly_endpoints(
     if bounded.starts_with(b"XABA") {
         extract_xaba_store_endpoints(bounded, out, auth_hints);
     } else if is_elf_magic(bounded) {
-        if let Some(xaba_off) = bounded.windows(4).position(|w| w == b"XABA") {
+        if let Some(xaba_off) = memchr::memmem::find(bounded, b"XABA") {
             extract_xaba_store_endpoints(&bounded[xaba_off..], out, auth_hints);
         } else {
             scan_dotnet_assembly_bytes(bounded, out, auth_hints);
@@ -2138,12 +2146,188 @@ fn decompress_lz4_block(src: &[u8], expected_len: usize, max_len: usize) -> Opti
         if dst.len().checked_add(match_len)? > expected_len {
             return None;
         }
-        for _ in 0..match_len {
-            let byte = dst[dst.len() - offset];
-            dst.push(byte);
+        if offset >= match_len {
+            let start = dst.len() - offset;
+            dst.extend_from_within(start..start + match_len);
+        } else {
+            for _ in 0..match_len {
+                let byte = dst[dst.len() - offset];
+                dst.push(byte);
+            }
         }
     }
     Some(dst)
+}
+
+#[derive(Default)]
+struct MobileFxHasher(u64);
+
+impl std::hash::Hasher for MobileFxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(K);
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for &b in rem {
+                tail = (tail << 8) | u64::from(b);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type MobileFxBuildHasher = std::hash::BuildHasherDefault<MobileFxHasher>;
+
+#[inline]
+fn is_printable_ascii_byte(b: u8) -> bool {
+    (0x20..=0x7e).contains(&b)
+}
+
+const MOBILE_AUTH_NEEDLES: &[&[u8]] = &[
+    b"x-api-key",
+    b"authorization: basic",
+    b"www-authenticate: basic",
+    b"basic_auth",
+    b"basicauth",
+    b"authorization: bearer",
+    b"com.atproto.server.createsession",
+    b"/api/v3/user/login",
+    b"/api/authorize",
+    b"accounts.google.com/o/oauth2",
+    b"oauth2.googleapis.com/token",
+    b"googleapis.com/oauth2/",
+    b"com.googleusercontent.apps.",
+    b"https://www.googleapis.com/auth/",
+    b"https://mail.google.com/",
+];
+
+static MOBILE_AUTH_BYTES_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
+    std::sync::LazyLock::new(|| {
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .kind(Some(aho_corasick::AhoCorasickKind::DFA))
+            .build(MOBILE_AUTH_NEEDLES)
+            .ok()
+    });
+
+static MOBILE_PRINTABLE_ENDPOINT_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
+    std::sync::LazyLock::new(|| {
+        aho_corasick::AhoCorasick::new([b"/".as_slice(), b"graphql".as_slice()]).ok()
+    });
+
+static MOBILE_NATIVE_ENDPOINT_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
+    std::sync::LazyLock::new(|| {
+        aho_corasick::AhoCorasick::new([
+            b"/".as_slice(),
+            b"graphql".as_slice(),
+            b"app.bsky.".as_slice(),
+            b"com.atproto.".as_slice(),
+            b"chat.bsky.".as_slice(),
+        ])
+        .ok()
+    });
+
+static UTF16LE_ENDPOINT_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
+    std::sync::LazyLock::new(|| {
+        aho_corasick::AhoCorasick::new([
+            b"/\x00".as_slice(),
+            b"g\x00r\x00a\x00p\x00h\x00q\x00l\x00".as_slice(),
+        ])
+        .ok()
+    });
+
+static UTF16LE_AUTH_AC: std::sync::LazyLock<Option<aho_corasick::AhoCorasick>> =
+    std::sync::LazyLock::new(|| {
+        let needles: Vec<Vec<u8>> = MOBILE_AUTH_NEEDLES
+            .iter()
+            .map(|n| {
+                let mut v = Vec::with_capacity(n.len() * 2);
+                for &b in *n {
+                    v.push(b);
+                    v.push(0);
+                }
+                v
+            })
+            .collect();
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .kind(Some(aho_corasick::AhoCorasickKind::DFA))
+            .build(&needles)
+            .ok()
+    });
+
+fn scan_mobile_auth_hints_bytes(
+    bounded: &[u8],
+    filter_dart_noise: bool,
+    scan_long_text: bool,
+    auth_hints: &mut MobileAuthHints,
+) {
+    if auth_hints.has_api_key_header
+        && auth_hints.has_basic_auth
+        && auth_hints.has_bearer_auth
+        && auth_hints.has_google_oauth
+        && auth_hints.google_oauth_scopes.len() >= 16
+    {
+        return;
+    }
+    let Some(ac) = MOBILE_AUTH_BYTES_AC.as_ref() else {
+        return;
+    };
+    const MAX_SEEN_AUTH_RUNS: usize = 16_384;
+    let mut seen: std::collections::HashSet<&[u8], MobileFxBuildHasher> =
+        std::collections::HashSet::with_hasher(MobileFxBuildHasher::default());
+    let len = bounded.len();
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(m) = ac.find(&bounded[pos..]) else {
+            break;
+        };
+        let mut start = pos + m.start();
+        while start > 0 && is_printable_ascii_byte(bounded[start - 1]) {
+            start -= 1;
+        }
+        let mut end = pos + m.end();
+        while end < len && is_printable_ascii_byte(bounded[end]) {
+            end += 1;
+        }
+        pos = end;
+
+        if end - start >= 8 {
+            let slice = &bounded[start..end];
+            if seen.contains(slice) {
+                continue;
+            }
+            if seen.len() < MAX_SEEN_AUTH_RUNS {
+                seen.insert(slice);
+            }
+            if let Ok(text) = std::str::from_utf8(slice) {
+                if filter_dart_noise && is_dart_sdk_noise_string(text) {
+                    continue;
+                }
+                record_auth_hints_from_string(text, auth_hints);
+                if scan_long_text && text.len() > 2048 {
+                    record_auth_hints_from_text(text, auth_hints);
+                }
+            }
+        }
+    }
 }
 
 fn scan_dotnet_assembly_bytes(
@@ -2155,33 +2339,84 @@ fn scan_dotnet_assembly_bytes(
     scan_utf16le_ascii_endpoints(bytes, out, auth_hints);
 }
 
+fn expand_utf16le_ascii_bounds(bounded: &[u8], match_start: usize, match_end: usize) -> (usize, usize) {
+    let len = bounded.len();
+    let mut start = match_start;
+    while start >= 2 && is_printable_ascii_byte(bounded[start - 2]) && bounded[start - 1] == 0x00 {
+        start -= 2;
+    }
+    let mut end = match_end;
+    while end + 1 < len && is_printable_ascii_byte(bounded[end]) && bounded[end + 1] == 0x00 {
+        end += 2;
+    }
+    (start, end)
+}
+
+fn decode_utf16le_ascii_into(slice: &[u8], run: &mut String) {
+    run.clear();
+    run.reserve(slice.len() / 2);
+    for pair in slice.as_chunks::<2>().0 {
+        run.push(pair[0] as char);
+    }
+}
+
 /// Scans UTF-16LE encoded ASCII runs (`.NET` `#US` User String heap) regardless of even/odd
-/// byte alignment.
+/// byte alignment using SIMD multi-pattern jump-scanning.
 fn scan_utf16le_ascii_endpoints(
     bounded: &[u8],
     out: &mut BTreeSet<String>,
     auth_hints: &mut MobileAuthHints,
 ) {
-    let mut i = 0usize;
+    const MAX_SEEN_RUNS: usize = 65_536;
+    let len = bounded.len();
     let mut run = String::new();
-    while i + 1 < bounded.len() {
-        let lo = bounded[i];
-        let hi = bounded[i + 1];
-        if (0x20..=0x7e).contains(&lo) && hi == 0x00 {
-            run.push(lo as char);
-            i += 2;
-        } else {
-            if run.len() >= 4 {
+
+    if let Some(ac) = UTF16LE_ENDPOINT_AC.as_ref() {
+        let mut seen: std::collections::HashSet<&[u8], MobileFxBuildHasher> =
+            std::collections::HashSet::with_hasher(MobileFxBuildHasher::default());
+        let mut pos = 0usize;
+        while pos + 1 < len {
+            let Some(m) = ac.find(&bounded[pos..]) else {
+                break;
+            };
+            let (start, end) = expand_utf16le_ascii_bounds(bounded, pos + m.start(), pos + m.end());
+            pos = end;
+            if end - start >= 8 {
+                let slice = &bounded[start..end];
+                if seen.contains(slice) {
+                    continue;
+                }
+                if seen.len() < MAX_SEEN_RUNS {
+                    seen.insert(slice);
+                }
+                decode_utf16le_ascii_into(slice, &mut run);
                 collect_endpoints_from_dex_string(&run, out);
-                record_auth_hints_from_string(&run, auth_hints);
             }
-            run.clear();
-            i += 1;
         }
     }
-    if run.len() >= 4 {
-        collect_endpoints_from_dex_string(&run, out);
-        record_auth_hints_from_string(&run, auth_hints);
+
+    if let Some(auth_ac) = UTF16LE_AUTH_AC.as_ref() {
+        let mut seen: std::collections::HashSet<&[u8], MobileFxBuildHasher> =
+            std::collections::HashSet::with_hasher(MobileFxBuildHasher::default());
+        let mut pos = 0usize;
+        while pos + 1 < len {
+            let Some(m) = auth_ac.find(&bounded[pos..]) else {
+                break;
+            };
+            let (start, end) = expand_utf16le_ascii_bounds(bounded, pos + m.start(), pos + m.end());
+            pos = end;
+            if end - start >= 16 {
+                let slice = &bounded[start..end];
+                if seen.contains(slice) {
+                    continue;
+                }
+                if seen.len() < MAX_SEEN_RUNS {
+                    seen.insert(slice);
+                }
+                decode_utf16le_ascii_into(slice, &mut run);
+                record_auth_hints_from_string(&run, auth_hints);
+            }
+        }
     }
 }
 
@@ -2191,33 +2426,46 @@ fn scan_printable_ascii_endpoints(
     out: &mut BTreeSet<String>,
     auth_hints: &mut MobileAuthHints,
 ) {
-    let mut start: Option<usize> = None;
+    const MAX_SEEN_RUNS: usize = 65_536;
+    let len = bounded.len();
 
-    for (idx, &b) in bounded.iter().enumerate() {
-        let printable = (0x20..=0x7e).contains(&b);
-        if printable {
-            if start.is_none() {
-                start = Some(idx);
+    if let Some(ac) = MOBILE_PRINTABLE_ENDPOINT_AC.as_ref() {
+        let mut seen: std::collections::HashSet<&[u8], MobileFxBuildHasher> =
+            std::collections::HashSet::with_hasher(MobileFxBuildHasher::default());
+        let mut pos = 0usize;
+        while pos < len {
+            let Some(m) = ac.find(&bounded[pos..]) else {
+                break;
+            };
+            let mut start = pos + m.start();
+            while start > 0 && is_printable_ascii_byte(bounded[start - 1]) {
+                start -= 1;
             }
-        } else if let Some(s) = start.take()
-            && idx - s >= 4
-            && let Ok(text) = std::str::from_utf8(&bounded[s..idx])
-        {
-            if filter_dart_noise && is_dart_sdk_noise_string(text) {
-                continue;
+            let mut end = pos + m.end();
+            while end < len && is_printable_ascii_byte(bounded[end]) {
+                end += 1;
             }
-            collect_endpoints_from_dex_string(text, out);
-            record_auth_hints_from_string(text, auth_hints);
+            pos = end;
+
+            if end - start >= 4 {
+                let slice = &bounded[start..end];
+                if seen.contains(slice) {
+                    continue;
+                }
+                if seen.len() < MAX_SEEN_RUNS {
+                    seen.insert(slice);
+                }
+                if let Ok(text) = std::str::from_utf8(slice) {
+                    if filter_dart_noise && is_dart_sdk_noise_string(text) {
+                        continue;
+                    }
+                    collect_endpoints_from_dex_string(text, out);
+                }
+            }
         }
     }
-    if let Some(s) = start
-        && bounded.len() - s >= 4
-        && let Ok(text) = std::str::from_utf8(&bounded[s..])
-        && !(filter_dart_noise && is_dart_sdk_noise_string(text))
-    {
-        collect_endpoints_from_dex_string(text, out);
-        record_auth_hints_from_string(text, auth_hints);
-    }
+
+    scan_mobile_auth_hints_bytes(bounded, filter_dart_noise, false, auth_hints);
 }
 
 /// Scans printable ASCII runs in native ELF `.so` and Mach-O binaries, handling NUL-terminated
@@ -2229,46 +2477,54 @@ fn scan_native_binary_ascii_endpoints(
     out: &mut BTreeSet<String>,
     auth_hints: &mut MobileAuthHints,
 ) {
-    let mut start: Option<usize> = None;
+    const MAX_SEEN_RUNS: usize = 65_536;
+    let len = bounded.len();
 
-    let process_run = |text: &str, out: &mut BTreeSet<String>, auth_hints: &mut MobileAuthHints| {
-        if filter_dart_noise && is_dart_sdk_noise_string(text) {
-            return;
-        }
-        collect_endpoints_from_dex_string(text, out);
-        if text.len() > MAX_DEX_URL_SCAN_BYTES
-            && (text.contains("http://") || text.contains("https://"))
-        {
-            collect_urls_from_text(text, out);
-        }
-        extract_concatenated_rodata_routes(text, out);
-        extract_grpc_paths_from_text(text, out);
-        extract_atproto_xrpc_from_string(text, out);
-        record_auth_hints_from_string(text, auth_hints);
-        if text.len() > 2048 {
-            record_auth_hints_from_text(text, auth_hints);
-        }
-    };
-
-    for (idx, &b) in bounded.iter().enumerate() {
-        let printable = (0x20..=0x7e).contains(&b);
-        if printable {
-            if start.is_none() {
-                start = Some(idx);
+    if let Some(ac) = MOBILE_NATIVE_ENDPOINT_AC.as_ref() {
+        let mut seen: std::collections::HashSet<&[u8], MobileFxBuildHasher> =
+            std::collections::HashSet::with_hasher(MobileFxBuildHasher::default());
+        let mut pos = 0usize;
+        while pos < len {
+            let Some(m) = ac.find(&bounded[pos..]) else {
+                break;
+            };
+            let mut start = pos + m.start();
+            while start > 0 && is_printable_ascii_byte(bounded[start - 1]) {
+                start -= 1;
             }
-        } else if let Some(s) = start.take()
-            && idx - s >= 4
-            && let Ok(text) = std::str::from_utf8(&bounded[s..idx])
-        {
-            process_run(text, out, auth_hints);
+            let mut end = pos + m.end();
+            while end < len && is_printable_ascii_byte(bounded[end]) {
+                end += 1;
+            }
+            pos = end;
+
+            if end - start >= 4 {
+                let slice = &bounded[start..end];
+                if seen.contains(slice) {
+                    continue;
+                }
+                if seen.len() < MAX_SEEN_RUNS {
+                    seen.insert(slice);
+                }
+                if let Ok(text) = std::str::from_utf8(slice) {
+                    if filter_dart_noise && is_dart_sdk_noise_string(text) {
+                        continue;
+                    }
+                    collect_endpoints_from_dex_string(text, out);
+                    if text.len() > MAX_DEX_URL_SCAN_BYTES
+                        && (text.contains("http://") || text.contains("https://"))
+                    {
+                        collect_urls_from_text(text, out);
+                    }
+                    extract_concatenated_rodata_routes(text, out);
+                    extract_grpc_paths_from_text(text, out);
+                    extract_atproto_xrpc_from_string(text, out);
+                }
+            }
         }
     }
-    if let Some(s) = start
-        && bounded.len() - s >= 4
-        && let Ok(text) = std::str::from_utf8(&bounded[s..])
-    {
-        process_run(text, out, auth_hints);
-    }
+
+    scan_mobile_auth_hints_bytes(bounded, filter_dart_noise, true, auth_hints);
 }
 
 const RODATA_ROUTE_PREFIXES: &[&str] = &["/_matrix/", "/api/v", "/localapi/v"];
@@ -2495,88 +2751,157 @@ fn align4(offset: usize) -> Option<usize> {
     offset.checked_add(3).map(|v| v & !3)
 }
 
-/// Decodes the string table of a Hermes HBC bytecode bundle (`c6 1f bc 03 c1 03 19 1f`)
-/// in pure safe Rust, preserving exact string boundaries even though Hermes packs strings
-/// contiguously without NUL terminators.
-fn extract_hermes_strings(bytes: &[u8]) -> Option<Vec<String>> {
+/// Streams the string table of a Hermes HBC bytecode bundle (`c6 1f bc 03 c1 03 19 1f`)
+/// in pure safe Rust without allocating a `Vec<String>`, preserving exact string boundaries
+/// even though Hermes packs strings contiguously without NUL terminators.
+/// Returns `true` if at least one string was decoded.
+fn for_each_hermes_string<'a, F>(bytes: &'a [u8], mut f: F) -> bool
+where
+    F: FnMut(Cow<'a, str>),
+{
     if bytes.len() < 128 || !is_hermes_bytecode(bytes) {
-        return None;
+        return false;
     }
-    let version = read_u32_le(bytes, 8)?;
-    let func_count = read_u32_le(bytes, 40)? as usize;
-    let string_kind_count = read_u32_le(bytes, 44)? as usize;
-    let identifier_count = read_u32_le(bytes, 48)? as usize;
-    let string_count = read_u32_le(bytes, 52)? as usize;
-    let overflow_count = read_u32_le(bytes, 56)? as usize;
-    let string_storage_size = read_u32_le(bytes, 60)? as usize;
+    let Some(version) = read_u32_le(bytes, 8) else {
+        return false;
+    };
+    let (
+        Some(func_count),
+        Some(string_kind_count),
+        Some(identifier_count),
+        Some(string_count),
+        Some(overflow_count),
+        Some(string_storage_size),
+    ) = (
+        read_u32_le(bytes, 40).map(|v| v as usize),
+        read_u32_le(bytes, 44).map(|v| v as usize),
+        read_u32_le(bytes, 48).map(|v| v as usize),
+        read_u32_le(bytes, 52).map(|v| v as usize),
+        read_u32_le(bytes, 56).map(|v| v as usize),
+        read_u32_le(bytes, 60).map(|v| v as usize),
+    )
+    else {
+        return false;
+    };
 
     if string_count == 0 || string_storage_size == 0 {
-        return None;
+        return false;
     }
 
     // Hermes HBC v96+ packs SmallFuncHeader into 12 bytes (3 u32s); earlier versions use 16 bytes.
     let func_header_size = if version >= 96 { 12usize } else { 16usize };
-    let mut pos = 128usize;
-    pos = align4(pos.checked_add(func_count.checked_mul(func_header_size)?)?)?;
-    pos = align4(pos.checked_add(string_kind_count.checked_mul(4)?)?)?;
-    pos = align4(pos.checked_add(identifier_count.checked_mul(4)?)?)?;
-    let small_str_off = pos;
-    pos = align4(pos.checked_add(string_count.checked_mul(4)?)?)?;
-    let overflow_str_off = pos;
-    pos = align4(pos.checked_add(overflow_count.checked_mul(8)?)?)?;
-    let storage_off = pos;
+    let Some(small_str_off) = func_count
+        .checked_mul(func_header_size)
+        .and_then(|n| 128usize.checked_add(n))
+        .and_then(align4)
+        .and_then(|p| p.checked_add(string_kind_count.checked_mul(4)?))
+        .and_then(align4)
+        .and_then(|p| p.checked_add(identifier_count.checked_mul(4)?))
+        .and_then(align4)
+    else {
+        return false;
+    };
+    let Some(overflow_str_off) = string_count
+        .checked_mul(4)
+        .and_then(|n| small_str_off.checked_add(n))
+        .and_then(align4)
+    else {
+        return false;
+    };
+    let Some(storage_off) = overflow_count
+        .checked_mul(8)
+        .and_then(|n| overflow_str_off.checked_add(n))
+        .and_then(align4)
+    else {
+        return false;
+    };
 
     if storage_off >= bytes.len() {
-        return None;
+        return false;
     }
 
     let count = string_count.min(MAX_HERMES_STRING_COUNT);
-    let mut out = Vec::with_capacity(count.min(4096));
+    let mut decoded_any = false;
+    let mut utf16_units: Vec<u16> = Vec::new();
 
     for idx in 0..count {
-        let entry_off = small_str_off.checked_add(idx.checked_mul(4)?)?;
-        let val = read_u32_le(bytes, entry_off)?;
+        let Some(entry_off) = idx
+            .checked_mul(4)
+            .and_then(|o| small_str_off.checked_add(o))
+        else {
+            return decoded_any;
+        };
+        let Some(val) = read_u32_le(bytes, entry_off) else {
+            return decoded_any;
+        };
         let is_utf16 = (val & 1) != 0;
         let mut off = ((val >> 1) & 0x7f_ffff) as usize;
         let mut len = ((val >> 24) & 0xff) as usize;
 
         if len == 0xff {
-            let ov_off = overflow_str_off.checked_add(off.checked_mul(8)?)?;
-            off = read_u32_le(bytes, ov_off)? as usize;
-            len = read_u32_le(bytes, ov_off.checked_add(4)?)? as usize;
+            let Some(ov_off) = off
+                .checked_mul(8)
+                .and_then(|o| overflow_str_off.checked_add(o))
+            else {
+                return decoded_any;
+            };
+            let (Some(o2), Some(l2)) = (
+                read_u32_le(bytes, ov_off).map(|v| v as usize),
+                ov_off
+                    .checked_add(4)
+                    .and_then(|p| read_u32_le(bytes, p))
+                    .map(|v| v as usize),
+            ) else {
+                return decoded_any;
+            };
+            off = o2;
+            len = l2;
         }
         if len == 0 || len > MAX_HERMES_STRING_BYTES {
             continue;
         }
-        let start = storage_off.checked_add(off)?;
+        let Some(start) = storage_off.checked_add(off) else {
+            return decoded_any;
+        };
         if is_utf16 {
-            let byte_len = len.checked_mul(2)?;
+            let Some(byte_len) = len.checked_mul(2) else {
+                return decoded_any;
+            };
             if byte_len > MAX_HERMES_STRING_BYTES {
                 continue;
             }
-            let Some(raw) = bytes.get(start..start.checked_add(byte_len)?) else {
+            let Some(end) = start.checked_add(byte_len) else {
+                return decoded_any;
+            };
+            let Some(raw) = bytes.get(start..end) else {
                 continue;
             };
-            let units: Vec<u16> = raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&pair| u16::from_le_bytes(pair))
-                .collect();
-            out.push(String::from_utf16_lossy(&units));
+            utf16_units.clear();
+            utf16_units.extend(
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| u16::from_le_bytes(pair)),
+            );
+            f(Cow::Owned(String::from_utf16_lossy(&utf16_units)));
+            decoded_any = true;
         } else {
-            let Some(raw) = bytes.get(start..start.checked_add(len)?) else {
+            let Some(end) = start.checked_add(len) else {
+                return decoded_any;
+            };
+            let Some(raw) = bytes.get(start..end) else {
                 continue;
             };
             if let Ok(s) = std::str::from_utf8(raw) {
-                out.push(s.to_string());
+                f(Cow::Borrowed(s));
             } else {
-                out.push(String::from_utf8_lossy(raw).into_owned());
+                f(String::from_utf8_lossy(raw));
             }
+            decoded_any = true;
         }
     }
 
-    if out.is_empty() { None } else { Some(out) }
+    decoded_any
 }
 
 fn is_scannable_text_entry(lower_name: &str) -> bool {
@@ -3214,7 +3539,9 @@ fn quoted_api_path_regex() -> Option<&'static Regex> {
 }
 
 fn collect_urls_from_text(text: &str, out: &mut BTreeSet<String>) {
-    if let Some(re) = url_regex() {
+    if memchr::memmem::find(text.as_bytes(), b"://").is_some()
+        && let Some(re) = url_regex()
+    {
         for m in re.find_iter(text) {
             let url_str = m.as_str().trim_end_matches(['.', ',', ';', ')', ']', '"', '\'']);
             if is_ignored_url(url_str) {
@@ -3223,7 +3550,8 @@ fn collect_urls_from_text(text: &str, out: &mut BTreeSet<String>) {
             out.insert(url_str.to_string());
         }
     }
-    if (text.contains("/api/") || text.contains("/rest/") || text.contains("/v"))
+    if memchr::memchr(b'/', text.as_bytes()).is_some()
+        && (text.contains("/api/") || text.contains("/rest/") || text.contains("/v"))
         && let Some(re) = quoted_api_path_regex()
     {
         for cap in re.captures_iter(text) {
@@ -3315,6 +3643,14 @@ fn is_parameterized_rest_path(path: &str) -> bool {
 const MAX_DEX_URL_SCAN_BYTES: usize = 2048;
 
 fn collect_endpoints_from_dex_string(s: &str, out: &mut BTreeSet<String>) {
+    if memchr::memchr(b'/', s.as_bytes()).is_none() {
+        let trimmed = s.trim();
+        let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        if path_only == "graphql" {
+            out.insert("/graphql".to_string());
+        }
+        return;
+    }
     if s.len() <= MAX_DEX_URL_SCAN_BYTES && (s.contains("http://") || s.contains("https://")) {
         collect_urls_from_text(s, out);
     }

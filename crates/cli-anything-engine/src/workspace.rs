@@ -1,5 +1,5 @@
 use crate::safefile::atomic_write_checked;
-use cli_anything_codegen::{GeneratedArtifacts, enrich_clispec, generate_workspace_artifacts};
+use cli_anything_codegen::{GeneratedArtifacts, enrich_clispec_in_place, generate_workspace_artifacts};
 use cli_anything_evidence::{ErrorKind, EvidenceLedger, ToolError, sha256_hex};
 use cli_anything_inspect::desktop::{
     synthesize_from_appimage_bytes, synthesize_from_asar_bytes, synthesize_from_deb_bytes,
@@ -881,10 +881,38 @@ pub(crate) fn redact_doc_example_secrets(input: &str) -> String {
     out
 }
 
+fn has_doc_example_secret_prefix(input: &str) -> bool {
+    input.contains("AKIA")
+        || input.contains("wJalr")
+        || input.contains("ghp_")
+        || input.contains("gho_")
+        || input.contains("ghu_")
+        || input.contains("ghs_")
+        || input.contains("ghr_")
+        || input.contains("sk_live_")
+        || input.contains("eyJ")
+        || input.contains("-----BEGIN ")
+}
+
+fn json_has_doc_example_secret_prefix(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => has_doc_example_secret_prefix(s),
+        serde_json::Value::Array(arr) => arr.iter().any(json_has_doc_example_secret_prefix),
+        serde_json::Value::Object(map) => map.values().any(json_has_doc_example_secret_prefix),
+        _ => false,
+    }
+}
+
+fn redact_doc_example_secrets_in_place(s: &mut String) {
+    if has_doc_example_secret_prefix(s) {
+        *s = redact_doc_example_secrets(s);
+    }
+}
+
 fn redact_json_strings(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::String(s) => {
-            *s = redact_doc_example_secrets(s);
+            redact_doc_example_secrets_in_place(s);
         }
         serde_json::Value::Array(arr) => {
             for item in arr {
@@ -901,36 +929,71 @@ fn redact_json_strings(val: &mut serde_json::Value) {
 }
 
 fn sanitize_spec_bundle_secrets(bundle: &mut SynthesisBundle) {
-    bundle.target.description = redact_doc_example_secrets(&bundle.target.description);
+    redact_doc_example_secrets_in_place(&mut bundle.target.description);
     for ep in &mut bundle.target.endpoints {
-        ep.description = redact_doc_example_secrets(&ep.description);
+        redact_doc_example_secrets_in_place(&mut ep.description);
         for p in &mut ep.params {
             if let Some(desc) = &mut p.description {
-                *desc = redact_doc_example_secrets(desc);
+                redact_doc_example_secrets_in_place(desc);
             }
         }
     }
     for unk in &mut bundle.target.unknowns {
-        unk.question = redact_doc_example_secrets(&unk.question);
-        unk.suggested_action = redact_doc_example_secrets(&unk.suggested_action);
+        redact_doc_example_secrets_in_place(&mut unk.question);
+        redact_doc_example_secrets_in_place(&mut unk.suggested_action);
+    }
+
+    let ledger_needs_redaction = bundle.ledger.iter().any(|rec| {
+        has_doc_example_secret_prefix(&rec.locator)
+            || has_doc_example_secret_prefix(&rec.summary)
+            || rec.limitations.iter().any(|l| has_doc_example_secret_prefix(l))
+            || rec.unknowns.iter().any(|u| {
+                has_doc_example_secret_prefix(&u.question)
+                    || has_doc_example_secret_prefix(&u.suggested_action)
+            })
+            || json_has_doc_example_secret_prefix(&rec.data)
+    });
+    if !ledger_needs_redaction {
+        return;
     }
 
     let mut clean_ledger = EvidenceLedger::new();
     for rec in bundle.ledger.iter() {
         let mut cloned = rec.clone();
-        cloned.locator = redact_doc_example_secrets(&cloned.locator);
-        cloned.summary = redact_doc_example_secrets(&cloned.summary);
+        redact_doc_example_secrets_in_place(&mut cloned.locator);
+        redact_doc_example_secrets_in_place(&mut cloned.summary);
         for lim in &mut cloned.limitations {
-            *lim = redact_doc_example_secrets(lim);
+            redact_doc_example_secrets_in_place(lim);
         }
         for unk in &mut cloned.unknowns {
-            unk.question = redact_doc_example_secrets(&unk.question);
-            unk.suggested_action = redact_doc_example_secrets(&unk.suggested_action);
+            redact_doc_example_secrets_in_place(&mut unk.question);
+            redact_doc_example_secrets_in_place(&mut unk.suggested_action);
         }
         redact_json_strings(&mut cloned.data);
         clean_ledger.insert(cloned);
     }
     bundle.ledger = clean_ledger;
+}
+
+fn to_pretty_json_line<T: Serialize>(
+    value: &T,
+    capacity: usize,
+    label: &str,
+) -> Result<String, ToolError> {
+    let mut buf = Vec::with_capacity(capacity);
+    serde_json::to_writer_pretty(&mut buf, value).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("failed to serialize {label}: {e}"),
+        )
+    })?;
+    buf.push(b'\n');
+    String::from_utf8(buf).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("{label} serialization produced non-UTF-8: {e}"),
+        )
+    })
 }
 
 fn persist_workspace_bundle(
@@ -946,19 +1009,24 @@ fn persist_workspace_bundle(
     sanitize_spec_bundle_secrets(&mut bundle);
 
     // Serialize all artifacts in memory first and verify zero unredacted secrets BEFORE disk I/O.
-    let mut cassette_jsonl = String::new();
+    let mut cassette_buf = Vec::with_capacity(bundle.scrubbed_exchanges.len() * 512);
     let mut total_redactions = 0usize;
     for ex in &bundle.scrubbed_exchanges {
         total_redactions += ex.redactions.len();
-        let line = serde_json::to_string(ex).map_err(|e| {
+        serde_json::to_writer(&mut cassette_buf, ex).map_err(|e| {
             ToolError::new(
                 ErrorKind::Internal,
                 format!("failed to serialize scrubbed exchange: {e}"),
             )
         })?;
-        cassette_jsonl.push_str(&line);
-        cassette_jsonl.push('\n');
+        cassette_buf.push(b'\n');
     }
+    let cassette_jsonl = String::from_utf8(cassette_buf).map_err(|e| {
+        ToolError::new(
+            ErrorKind::Internal,
+            format!("cassette serialization produced non-UTF-8: {e}"),
+        )
+    })?;
 
     let cassette_sha256 = sha256_hex(cassette_jsonl.as_bytes());
     let mut lockfile = CassetteLockfile::new(cli_name);
@@ -973,38 +1041,23 @@ fn persist_workspace_bundle(
             redactions: total_redactions,
         },
     );
-    let cases_json = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&lockfile).map_err(|e| {
-            ToolError::new(
-                ErrorKind::Internal,
-                format!("failed to serialize cases.json: {e}"),
-            )
-        })?
-    );
+    let cases_json = to_pretty_json_line(&lockfile, 512, "cases.json")?;
 
     let ledger_jsonl = bundle.ledger.to_jsonl()?;
-    let target_ir_json = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&bundle.target).map_err(|e| {
-            ToolError::new(
-                ErrorKind::Internal,
-                format!("failed to serialize target-ir.json: {e}"),
-            )
-        })?
-    );
+    let target_ir_json = to_pretty_json_line(
+        &bundle.target,
+        1024 + bundle.target.endpoints.len() * 512,
+        "target-ir.json",
+    )?;
 
-    let clispec = enrich_clispec(&bundle.target, &compile_target_to_clispec(&bundle.target));
+    let mut clispec = compile_target_to_clispec(&bundle.target);
+    enrich_clispec_in_place(&bundle.target, &mut clispec);
     let conformance = validate_clispec(&clispec);
-    let clispec_json = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&clispec).map_err(|e| {
-            ToolError::new(
-                ErrorKind::Internal,
-                format!("failed to serialize clispec.v0.3.json: {e}"),
-            )
-        })?
-    );
+    let clispec_json = to_pretty_json_line(
+        &clispec,
+        4096 + clispec.commands.len() * 1024,
+        "clispec.v0.3.json",
+    )?;
 
     let ws_config = WorkspaceConfig {
         schema_version: 1,
