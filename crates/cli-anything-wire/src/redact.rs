@@ -1412,7 +1412,10 @@ fn apply_redact_edits(input: &str, mut edits: Vec<RedactEdit>) -> (String, bool)
                 if has_leading || has_trailing {
                     needs_recheck = true;
                 }
-                if (edit.priority == 5 || edit.priority == 6) && has_trailing {
+                if (edit.priority == 5 || edit.priority == 6)
+                    && edit.start <= winner.start
+                    && has_trailing
+                {
                     // Any unredacted suffix after the overlapping winner(s) inside a KV/Auth
                     // value would be skipped on recheck once the value begins with `<REDACTED:`,
                     // so strip uncovered trailing segments up to `edit.end`.
@@ -1886,6 +1889,14 @@ mod tests {
         assert_eq!(
             redact("https://alice:s3cr3t@api.example.com/v1/items"),
             "https://api.example.com/v1/items"
+        );
+        assert_eq!(
+            redact("https://password=secret@example.com/api"),
+            "https://example.com/api"
+        );
+        assert_eq!(
+            redact("https://user:token=abc@api.example.com/v1"),
+            "https://api.example.com/v1"
         );
         assert_eq!(
             redact("api_key=alice@example.com"),

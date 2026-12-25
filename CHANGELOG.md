@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-25
+
+### Security
+- `install.sh`: fail-closed SHA-256 verification (strips `*` binary-mode prefix, validates 64-hex digest, `openssl dgst -sha256` fallback, never bypasses verification), same-filesystem `mktemp` staging with `chmod 0755` before atomic `mv -f`, strict `$TAG` validation, `--proto '=https' --tlsv1.2 --`, and clean POSIX `EXIT`/`INT`/`TERM` traps.
+- `cli-anything update`: `create_new(true)` unique temp staging with fd-based `set_permissions` (`fchmod`), strict `fs::canonicalize` error propagation, `--max-redirs 5 --`, full SemVer 2.0.0 §11 pre-release identifier comparison, and rejection of empty `-`/`+` suffixes and `.` segments.
+- `cli-anything-wire` (`redact.rs`, `har.rs`, `cdp_live.rs`): full ECMA-48 CSI escape stripping, RFC 3986 userinfo delimiter bounds, overlapping edit leak prevention, recursive scrubbing under sensitive JSON keys, URL userinfo scrubbing in `scrub_exchange`, quoted KV redaction, exact `allow_origins` boundary checks, and overflow-safe chunked HTTP decoding.
+- `cli-anything-engine` (`gate.rs`, `safefile.rs`): validated `cases.json` `meta.file` as a single relative filename, replaced raw reads with bounded regular-file reads, skipped symlinks in directory walks, and switched `WorkspaceLock` to `File::try_lock()` with inode verification.
+- `cli-anything-codegen` (`--record-har`): unique `create_new(true)` `0600` temp staging, symlink rejection, case-insensitive `multipart`/`form-urlencoded` redaction, and value-level secret scrubbing across request/response bodies.
+- `cli-anything-mcp`: strict JSON-RPC 2.0 object/`"2.0"` validation, 16 MiB bounded stdin line reader, `detail` schema declaration on `doctor`/`selftest`, and strict numeric argument validation.
+
+### Fixed
+- `cli-anything-inspect`: raised default `max_bundle_bytes` from 4 MiB to 12 MiB (unlocking large SSR HTML pages such as `cnn.com` and `amazonvideo.com`), tracked post-redirect `%{url_effective}` origin/script resolution, enabled in-memory redirect cookies (`-b ""`), bounded per-fetch `curl --max-time` by remaining `--max-crawl-secs`, failed unconditionally on non-zero `curl` exits, fixed UTF-8 char-boundary panic in iOS `NSExceptionDomains` parsing, fixed `BindingVal::Lazy` lexical scoping/redeclaration/alias handling in `js_shapes.rs`, aligned Tauri marker sets across `desktop.rs`, and bounded Hermes overflow/storage slices.
+- `cli-anything-codegen` & `cli-anything-ir`: emitted valid Rust `\xHH` escapes in `push_rust_str_body`, added `--record-har` to `RESERVED_GLOBAL_FLAGS` and `enrich_clispec_in_place`, fixed `--fields` parity on wide `Single`/`Bounded` commands, disambiguated secret param flags, fixed markdown fence-state inversion in `skill.rs`, escaped `\n`/`\r`/`\t`/control chars in `push_escaped_kdl`, and recursed into `field.items.fields` in `validate_output_field`.
+- `cli-anything-wire` (`diff.rs`, `symbolic.rs`): fixed `strict_header_order` scoping per `diff_headers` call, `regex::NoExpand` in custom patterns, duplicate HTTP header handling, `fit_constant` overflow, `"-0"` formatting, and per-route `emitted_pairs`.
+- `apps/cli-anything` & `xtask`: unified pre-parse error format precedence (`-o text` beats `--json`), UTF-8 char-width table formatting with truncation, YAML hex/octal/binary quoting, UTF-8-safe `parse_json_string`, and comment/string-aware brace counting in `xtask`.
+
 ## [0.7.0] - 2026-12-25
 
 ### Changed
