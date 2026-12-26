@@ -8804,6 +8804,12 @@ pub fn inspect_macos_pkg_bytes(
         } else if payload.len() >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
             let mut gz = GzDecoder::new(payload);
             scan_newc_cpio_reader(source_name, &mut gz, &[], policy)
+        } else if payload.len() >= 2
+            && payload[0] == 0x78
+            && matches!(payload[1], 0x01 | 0x5e | 0x9c | 0xda)
+        {
+            let mut z = flate2::read::ZlibDecoder::new(payload);
+            scan_newc_cpio_reader(source_name, &mut z, &[], policy)
         } else if payload.len() >= 6 && payload[0..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
             let mut dec = lzma_rust2::XzReader::new(payload, true);
             scan_newc_cpio_reader(source_name, &mut dec, &[], policy)

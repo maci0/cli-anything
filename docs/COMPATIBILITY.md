@@ -36,7 +36,18 @@ Living status document tracking deterministic synthesis, codegen, and `gate` ver
 | Timeout (`>25s`) | 1 | Slow upstream response |
 | **Reachable Non-Bot Pass Rate** | **347/522 (66.5%)** | Auth breakdown: `{'none': 163, 'browser_session': 108, 'bearer_token': 67, 'o_auth2_pkce': 9}` |
 
-### Android APKs Sweep (`21/21 PASS` in `6.3s` total for `892 MB` — `142 MB/s` end-to-end)
+### 1,020-App Scale Sweep (`v0.8.1`, 2026-12-26 — 900 F-Droid Android APKs + 120 Top Native Desktop Apps)
+
+- **Android APKs (`900` `INTERNET`-permission F-Droid APKs, `15.13 GB` scanned)**:
+  - **851/900 PASS (`94.6%`)** — **39,260 API endpoints discovered**, **0 crashes, 0 codegen failures, 0 gate failures** (all 851 scored `100/100` on `gate`; 49 `no_api` offline/local-only apps).
+  - **Auth breakdown (PASS)**: `none: 547`, `bearer_token: 95`, `o_auth2_pkce: 79`, `basic_auth: 74`, `api_key: 56`.
+  - **Median timings (PASS)**: `synthesize = 177.4 ms`, `generate = 8.1 ms`, `gate = 19.0 ms`.
+  - **Top APKs by endpoints**: `com.luc4n3x.levyra` (2,268), `com.plhery.peekdeliverytracker` (2,166, `o_auth2_pkce`), `com.enclavd.app` (1,803), `ca.leradar.app` (1,601), `app.simple.inure` (1,454), `com.fauxx.full` (1,366), `com.luchowl.flybook` (1,117), `chat.psstpsst.app` (919), `com.leadaxe.lxbox` (618, `o_auth2_pkce`), `dev.dimension.flare` (566, `o_auth2_pkce`).
+- **Native Desktop Apps (`120` top Homebrew Cask `.dmg`/`.pkg`/`.zip` apps, `3.04 GB` scanned)**:
+  - **53/60 downloaded PASS (`88.3%`)** — **0 crashes, 0 codegen failures, 0 gate failures** (`57` exceeded `150 MB` cap, `3` upstream download errors, `6` non-REST kernel/audio/offline apps, `1` pure USB CLI `android-platform-tools.zip`).
+  - **Top native apps by endpoints**: `magpie` (257, `api_key`), `openvpn-connect` (246, `basic_auth`), `windows-app` (182, `bearer_token`), `signal` (105), `1password-cli` (93, `api_key`), `codexbar` (63, `api_key`), `unsloth` (49, `api_key`), `android-commandlinetools` (36, `basic_auth`), `iterm2` (30), `ngrok` (20, `api_key`).
+
+### Android APKs Featured Sweep (`21/21 PASS` in `6.3s` total for `892 MB` — `142 MB/s` end-to-end)
 
 All 21 open-source APKs (`8.6 MB`–`103.7 MB` across Dalvik DEX, Flutter AOT, Kotlin/Retrofit/Ktor, Go/Rust/C++ JNI, and OAuth2) passed `synthesize --policy authorized-deep` → `generate` → `gate` (`100/100`, 0 failures):
 

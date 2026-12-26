@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-26
+
+### Added
+- `cli-anything-inspect` (`mobile.rs`): added Android `resources.arsc` (`RES_TABLE_TYPE 0x0002`) `ResStringPool` extraction alongside `AndroidManifest.xml`, surfacing API base URLs and endpoints compiled into `res/values/strings.xml`.
+- `cli-anything-inspect` (`desktop.rs`): added zlib-compressed (`0x78` magic) XAR `Payload` decompression to `inspect_macos_pkg_bytes`.
+- `docs/COMPATIBILITY.md`: recorded 1,020-app real-world sweep (`900` F-Droid Android APKs: `851/900` PASS = `94.6%`, 39,260 endpoints, median `177.4 ms` synthesize / `8.1 ms` generate / `19.0 ms` gate; `120` top Homebrew Cask native desktop apps: `53/60` downloaded PASS = `88.3%`; 0 crashes/codegen/gate failures across `18.17 GB`).
+
 ## [0.8.0] - 2026-12-25
 
 ### Changed

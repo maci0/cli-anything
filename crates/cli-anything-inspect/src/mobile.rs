@@ -192,6 +192,7 @@ fn inspect_android_apk_with_hints(
             lower.ends_with(".dex")
                 || lower == "androidmanifest.xml"
                 || lower.ends_with("/androidmanifest.xml")
+                || lower == "resources.arsc"
                 || is_scannable_text_entry(&lower)
                 || selected_libapp.as_deref() == Some(name)
                 || is_react_native_bundle_entry(&lower)
@@ -241,7 +242,9 @@ fn inspect_android_apk_with_hints(
                 binary_tasks.push((&entry.name, ApkBinaryEntryKind::NativeSo, payload));
             } else if is_dex_magic(payload) {
                 binary_tasks.push((&entry.name, ApkBinaryEntryKind::Dex, payload));
-            } else if is_binary_axml(payload) {
+            } else if is_binary_axml(payload)
+                || (lower == "resources.arsc" && is_android_arsc(payload))
+            {
                 for s in extract_axml_strings(payload) {
                     collect_urls_from_text(&s, &mut endpoints);
                 }
@@ -1791,11 +1794,17 @@ fn is_binary_axml(bytes: &[u8]) -> bool {
     read_u16_le(bytes, 0) == Some(0x0003) && read_u16_le(bytes, 2) == Some(0x0008)
 }
 
-/// Extracts strings from an Android binary AXML `ResStringPool` chunk (`0x0001`), supporting
-/// both UTF-8 (`0x0100`) and UTF-16LE encodings.
+fn is_android_arsc(bytes: &[u8]) -> bool {
+    // Android ResTable header starts with type = 0x0002 (RES_TABLE_TYPE), header_size >= 0x000c.
+    read_u16_le(bytes, 0) == Some(0x0002)
+        && read_u16_le(bytes, 2).is_some_and(|hdr| hdr >= 0x000c)
+}
+
+/// Extracts strings from an Android binary AXML (`0x0003`) or `resources.arsc` (`0x0002`)
+/// `ResStringPool` chunk (`0x0001`), supporting both UTF-8 (`0x0100`) and UTF-16LE encodings.
 fn extract_axml_strings(bytes: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut offset = 8usize; // Immediately after ResXMLTree 8-byte header
+    let mut offset = usize::from(read_u16_le(bytes, 2).unwrap_or(8)).max(8);
 
     while offset + 8 <= bytes.len() {
         let chunk_type = read_u16_le(bytes, offset).unwrap_or(0);
@@ -6369,5 +6378,46 @@ mod tests {
         let ok = for_each_hermes_string(&hbc, |s| decoded.push(s.into_owned()));
         assert!(ok);
         assert_eq!(decoded, vec!["/api/v1/".to_string()]);
+    }
+
+    #[test]
+    fn android_resources_arsc_extracts_utf8_string_pool() {
+        let mut pool = Vec::new();
+        let s = b"https://api.arsc-test.example/v2/items";
+        let mut entry = Vec::new();
+        entry.push(u8::try_from(s.len()).unwrap());
+        entry.push(u8::try_from(s.len()).unwrap());
+        entry.extend_from_slice(s);
+        entry.push(0);
+        while entry.len() % 4 != 0 {
+            entry.push(0);
+        }
+
+        let strings_start: u32 = 28 + 4;
+        let pool_size: u32 = strings_start + u32::try_from(entry.len()).unwrap();
+        pool.extend_from_slice(&0x0001u16.to_le_bytes()); // RES_STRING_POOL_TYPE
+        pool.extend_from_slice(&28u16.to_le_bytes()); // header_size
+        pool.extend_from_slice(&pool_size.to_le_bytes());
+        pool.extend_from_slice(&1u32.to_le_bytes()); // string_count
+        pool.extend_from_slice(&0u32.to_le_bytes()); // style_count
+        pool.extend_from_slice(&0x0100u32.to_le_bytes()); // UTF-8 flag
+        pool.extend_from_slice(&strings_start.to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes()); // styles_start
+        pool.extend_from_slice(&0u32.to_le_bytes()); // offset[0] = 0
+        pool.extend_from_slice(&entry);
+
+        let total_size: u32 = 12 + u32::try_from(pool.len()).unwrap();
+        let mut arsc = Vec::new();
+        arsc.extend_from_slice(&0x0002u16.to_le_bytes()); // RES_TABLE_TYPE
+        arsc.extend_from_slice(&12u16.to_le_bytes()); // header_size
+        arsc.extend_from_slice(&total_size.to_le_bytes());
+        arsc.extend_from_slice(&1u32.to_le_bytes()); // package_count
+        arsc.extend_from_slice(&pool);
+
+        assert!(is_android_arsc(&arsc));
+        assert_eq!(
+            extract_axml_strings(&arsc),
+            vec!["https://api.arsc-test.example/v2/items".to_string()]
+        );
     }
 }
