@@ -14,7 +14,10 @@ pub mod mobile;
 pub mod taint;
 pub mod web_frontend;
 
-pub use cdp::{HydrationExtraction, extract_web_hydration};
+pub use cdp::{
+    HydrationExtraction, SsrPageExtraction, extract_next_data_value, extract_ssr_page_json,
+    extract_web_hydration,
+};
 pub use desktop::{
     AsarReport, MacosAppReport, NativeBinaryReport, PersistedFormatReport,
     detect_native_binary_format, inspect_appimage_bytes, inspect_deb_bytes, inspect_dmg_bytes,
@@ -783,16 +786,18 @@ pub fn inspect_path(path: &Path, policy: PolicyMode) -> Result<InspectionSummary
         }
         "web-html" => {
             let extraction = extract_web_hydration(&raw);
+            let ssr = extract_ssr_page_json(&raw);
             let evidence_count = extraction.api_routes.len()
                 + extraction.json_ld_types.len()
-                + usize::from(extraction.next_build_id.is_some());
+                + usize::from(extraction.next_build_id.is_some())
+                + usize::from(ssr.is_some());
             Ok(InspectionSummary {
                 input: path_str,
                 detected_kind: kind,
                 format: format.to_string(),
                 policy_used: policy,
                 discovered_origins: Vec::new(),
-                discovered_endpoints: extraction.api_routes.len(),
+                discovered_endpoints: extraction.api_routes.len() + usize::from(ssr.is_some()),
                 auth_detected: AuthFlow::None,
                 evidence_count,
                 residual_unknowns: vec![ResidualUnknown {
@@ -971,6 +976,23 @@ pub fn synthesize_from_har(
 ) -> Result<SynthesisBundle, ToolError> {
     let mut exchanges = parse_har_1_2(source_name, har_json, &HarImportOptions::default())?;
     if exchanges.is_empty() {
+        return Err(ToolError::new(
+            ErrorKind::Usage,
+            "no API exchanges remained in HAR after filtering static assets",
+        ));
+    }
+    let challenge_only = exchanges.iter().all(exchange_is_bot_challenge);
+    exchanges.retain(|ex| !exchange_is_bot_challenge(ex));
+    if exchanges.is_empty() {
+        if challenge_only {
+            return Err(ToolError::new(
+                ErrorKind::BotChallengeRequired,
+                "HAR capture contains only bot-challenge or access-restricted responses",
+            )
+            .with_hint(
+                "cli-anything never bypasses CAPTCHAs or anti-bot checks; capture reachable first-party HTML/API traffic from an authorized session, or supply an official API spec",
+            ));
+        }
         return Err(ToolError::new(
             ErrorKind::Usage,
             "no API exchanges remained in HAR after filtering static assets",
@@ -2522,7 +2544,7 @@ pub(crate) fn infer_cardinality_and_pagination(
                 }
             }
         }
-        if let WireBody::Json { value, .. } = &ex.response.body {
+        if let Some(value) = response_json_value(ex) {
             if value.is_array() {
                 looks_like_collection = true;
             } else if let Some(obj) = value.as_object() {
@@ -2533,6 +2555,7 @@ pub(crate) fn infer_cardinality_and_pagination(
                     || obj.get("records").is_some_and(serde_json::Value::is_array)
                     || obj.get("entries").is_some_and(serde_json::Value::is_array)
                     || obj.get("docs").is_some_and(serde_json::Value::is_array)
+                    || obj.get("listings").is_some_and(serde_json::Value::is_array)
                 {
                     looks_like_collection = true;
                 }
@@ -2701,7 +2724,7 @@ fn extract_static_headers(group: &[&WireExchange]) -> Vec<(String, String)> {
 pub(crate) fn infer_output_fields(group: &[&WireExchange]) -> Vec<OutputField> {
     let mut field_map: BTreeMap<String, OutputField> = BTreeMap::new();
     for ex in group {
-        if let WireBody::Json { value, .. } = &ex.response.body {
+        if let Some(value) = response_json_value(ex) {
             // For collection envelopes {"items": [...]}, describe one item record per clispec v0.3!
             let sample_obj = if let Some(items) = value.get("items").and_then(serde_json::Value::as_array) {
                 items.first().and_then(serde_json::Value::as_object)
@@ -2727,6 +2750,54 @@ pub(crate) fn infer_output_fields(group: &[&WireExchange]) -> Vec<OutputField> {
         }
     }
     field_map.into_values().collect()
+}
+
+fn response_json_value(ex: &WireExchange) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
+    match &ex.response.body {
+        WireBody::Json { value, .. } => Some(std::borrow::Cow::Borrowed(value)),
+        WireBody::Text { text, .. } => extract_ssr_page_json(text)
+            .map(|extracted| std::borrow::Cow::Owned(extracted.payload)),
+        _ => None,
+    }
+}
+
+fn exchange_is_bot_challenge(ex: &WireExchange) -> bool {
+    let text = match &ex.response.body {
+        WireBody::Text { text, .. } => text.as_str(),
+        WireBody::Json {
+            raw: Some(raw), ..
+        } => raw.as_str(),
+        _ => "",
+    };
+    html_looks_like_bot_challenge(ex.response.status, text)
+}
+
+fn html_looks_like_bot_challenge(status: u16, body: &str) -> bool {
+    let mut sample_len = body.len().min(8192);
+    while sample_len > 0 && !body.is_char_boundary(sample_len) {
+        sample_len -= 1;
+    }
+    let prefix = body.get(..sample_len).unwrap_or("").to_ascii_lowercase();
+    let markers = [
+        "cf-browser-verification",
+        "challenge-platform",
+        "attention required! | cloudflare",
+        "just a moment...",
+        "verify you are human",
+        "checking your browser before accessing",
+        "g-recaptcha",
+        "h-captcha",
+        "cf-turnstile",
+        "ddos-guard",
+        "perimeterx",
+        "datadome",
+        "<title>client challenge</title>",
+    ];
+    if markers.iter().any(|m| prefix.contains(m)) {
+        return true;
+    }
+    (status == 403 || status == 429)
+        && (prefix.contains("<html") || prefix.contains("<!doctype html"))
 }
 
 fn infer_field_from_value(name: &str, v: &serde_json::Value) -> OutputField {
@@ -8972,6 +9043,64 @@ paths:
                 .iter()
                 .any(|e| e.path_template == "/chat/completions" && e.method == "POST")
         );
+    }
+
+    #[test]
+    fn extracts_ssr_next_data_and_json_ld_listing_payloads() {
+        let edge = include_str!("../../../fixtures/sg-rentals/edgeprop-condo.html");
+        let next = extract_ssr_page_json(edge).unwrap();
+        assert_eq!(next.kind, "next_data");
+        assert!(next.query_keys.iter().any(|k| k == "keyword"));
+        assert_eq!(next.payload["items"][0]["title"], "Sea view condo");
+
+        let era = include_str!("../../../fixtures/sg-rentals/era-rent.html");
+        let ld = extract_ssr_page_json(era).unwrap();
+        assert_eq!(ld.kind, "json_ld");
+        assert_eq!(ld.payload["items"][0]["name"], "Sea view apartment");
+        assert!(ld.query_keys.iter().any(|k| k == "listingType" || k == "keyword"));
+    }
+
+    #[test]
+    fn har_html_ssr_pages_infer_listing_output_fields() {
+        let har = include_str!("../../../fixtures/sg-rentals/edgeprop-condo.har");
+        let bundle = synthesize_from_har("edgeprop", "edgeprop-condo.har", har, PolicyMode::CleanRoom)
+            .unwrap();
+        let ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/condo-apartment-for-rent")
+            .unwrap();
+        assert!(ep.params.iter().any(|p| p.cli_flag == "--keyword"));
+        assert!(ep.output_fields.iter().any(|f| f.name == "title"));
+        assert_eq!(ep.cardinality, Some(Cardinality::Unbounded));
+
+        let era_har = include_str!("../../../fixtures/sg-rentals/era-rent.har");
+        let era = synthesize_from_har("era", "era-rent.har", era_har, PolicyMode::CleanRoom).unwrap();
+        let era_ep = era
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/property-for-rent")
+            .unwrap();
+        assert!(era_ep.output_fields.iter().any(|f| f.name == "url" || f.name == "name"));
+    }
+
+    #[test]
+    fn har_bot_challenge_captures_return_bot_challenge_required() {
+        for (name, har) in [
+            (
+                "propertyguru-challenge.har",
+                include_str!("../../../fixtures/sg-rentals/propertyguru-challenge.har"),
+            ),
+            (
+                "srx-challenge.har",
+                include_str!("../../../fixtures/sg-rentals/srx-challenge.har"),
+            ),
+        ] {
+            let err = synthesize_from_har("blocked", name, har, PolicyMode::CleanRoom).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::BotChallengeRequired, "{name}");
+        }
     }
 }
 

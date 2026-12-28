@@ -3156,7 +3156,306 @@ mod runtime {
         Ok(out)
     }
 
+    pub fn parse_response_data(status: u16, body: &[u8]) -> Value {
+        if body.is_empty() {
+            return json!({"ok": true, "status": status});
+        }
+        if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+            return parsed;
+        }
+        let text = String::from_utf8_lossy(body);
+        if let Some(ssr) = extract_ssr_html_json(&text) {
+            return ssr;
+        }
+        json!({"status": status, "body": text})
+    }
+
+    fn extract_ssr_html_json(html: &str) -> Option<Value> {
+        if let Some(raw) = script_body_after_marker(html, "__NEXT_DATA__")
+            && let Ok(next) = serde_json::from_str::<Value>(raw)
+        {
+            let page_props = next
+                .get("props")
+                .and_then(|p| p.get("pageProps"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if page_props.is_object() || page_props.is_array() {
+                let mut out = Map::new();
+                if let Some(page) = next.get("page").cloned() {
+                    out.insert("page".to_string(), page);
+                }
+                if let Some(query) = next.get("query").cloned() {
+                    out.insert("query".to_string(), query);
+                }
+                if let Some(items) = listing_array_from_page_props(&page_props) {
+                    let total = page_props
+                        .get("listingCounter")
+                        .cloned()
+                        .or_else(|| page_props.get("total").cloned())
+                        .unwrap_or_else(|| json!(items.len()));
+                    out.insert("items".to_string(), Value::Array(items));
+                    out.insert("total".to_string(), total);
+                }
+                out.insert("pageProps".to_string(), page_props);
+                return Some(Value::Object(out));
+            }
+        }
+        let items = extract_listing_json_ld_items(html);
+        if items.is_empty() {
+            None
+        } else {
+            Some(json!({"items": items, "total": items.len()}))
+        }
+    }
+
+    fn script_body_after_marker<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
+        let idx = html.find(marker)?;
+        let after = html.get(idx..)?;
+        let gt = after.find('>')?;
+        let body = after.get(gt + 1..)?;
+        let end = body.find("</script>")?;
+        Some(body.get(..end)?.trim())
+    }
+
+    fn listing_array_from_page_props(page_props: &Value) -> Option<Vec<Value>> {
+        const KEYS: &[&str] = &[
+            "listings", "items", "results", "properties", "records", "hits", "data",
+        ];
+        let obj = page_props.as_object()?;
+        for key in KEYS {
+            if let Some(arr) = obj.get(*key).and_then(Value::as_array)
+                && !arr.is_empty()
+            {
+                return Some(arr.clone());
+            }
+        }
+        find_nested_listing_array(page_props, 0)
+    }
+
+    fn listing_array_is_usable(arr: &[Value]) -> bool {
+        arr.iter().any(looks_like_listing_record)
+    }
+
+    fn looks_like_listing_record(val: &Value) -> bool {
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        obj.contains_key("asking_price")
+            || obj.contains_key("askingPrice")
+            || obj.contains_key("listing_id")
+            || obj.contains_key("listingId")
+            || obj.contains_key("asset_id")
+            || obj.contains_key("project_name")
+            || (obj.contains_key("title")
+                && (obj.contains_key("url") || obj.contains_key("id") || obj.contains_key("href")))
+    }
+
+    fn find_nested_listing_array(val: &Value, depth: usize) -> Option<Vec<Value>> {
+        if depth > 3 {
+            return None;
+        }
+        match val {
+            Value::Array(arr) if listing_array_is_usable(arr) => Some(arr.clone()),
+            Value::Object(map) => {
+                let mut best: Option<Vec<Value>> = None;
+                for (key, child) in map {
+                    if matches!(
+                        key.as_str(),
+                        "breadcrumbs" | "staticUrlData" | "static_seo" | "devSummary" | "pageData"
+                    ) {
+                        continue;
+                    }
+                    if let Some(found) = find_nested_listing_array(child, depth + 1)
+                        && best.as_ref().is_none_or(|cur| found.len() > cur.len())
+                    {
+                        best = Some(found);
+                    }
+                }
+                best
+            }
+            Value::Array(arr) => {
+                let mut best: Option<Vec<Value>> = None;
+                for child in arr.iter().take(8) {
+                    if let Some(found) = find_nested_listing_array(child, depth + 1)
+                        && best.as_ref().is_none_or(|cur| found.len() > cur.len())
+                    {
+                        best = Some(found);
+                    }
+                }
+                best
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_listing_json_ld_items(html: &str) -> Vec<Value> {
+        let mut items = Vec::new();
+        let mut rest = html;
+        while let Some(idx) = rest.find("application/ld+json") {
+            let after = rest.get(idx..).unwrap_or("");
+            let Some(gt) = after.find('>') else {
+                break;
+            };
+            let body = after.get(gt + 1..).unwrap_or("");
+            let Some(end) = body.find("</script>") else {
+                break;
+            };
+            if let Ok(val) = serde_json::from_str::<Value>(body.get(..end).unwrap_or("").trim()) {
+                collect_listing_json_ld_items(&val, &mut items);
+            }
+            rest = body.get(end + 9..).unwrap_or("");
+            if items.len() >= 50 {
+                items.truncate(50);
+                break;
+            }
+        }
+        items
+    }
+
+    fn collect_listing_json_ld_items(val: &Value, out: &mut Vec<Value>) {
+        match val {
+            Value::Object(map) => {
+                let ty = json_ld_type_name(map.get("@type"));
+                if matches!(
+                    ty.as_deref(),
+                    Some("ItemList" | "CollectionPage" | "RealEstateListing" | "SearchResultsPage")
+                ) && let Some(list) = map.get("itemListElement").or_else(|| map.get("mainEntity"))
+                {
+                    collect_item_list_entries(list, out);
+                }
+                if let Some(graph) = map.get("@graph") {
+                    collect_listing_json_ld_items(graph, out);
+                }
+                if let Some(main) = map.get("mainEntity") {
+                    collect_listing_json_ld_items(main, out);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_listing_json_ld_items(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_item_list_entries(val: &Value, out: &mut Vec<Value>) {
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_item_list_entries(item, out);
+                }
+            }
+            Value::Object(map) => {
+                if let Some(list) = map.get("itemListElement") {
+                    collect_item_list_entries(list, out);
+                    return;
+                }
+                let url = map
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        map.get("item").and_then(|item| {
+                            item.as_str()
+                                .or_else(|| item.get("url").and_then(Value::as_str))
+                        })
+                    })
+                    .unwrap_or("");
+                let lower = url.to_ascii_lowercase();
+                if !(lower.contains("/listing/")
+                    || lower.contains("/property/")
+                    || lower.contains("/rent")
+                    || lower.contains("/sale"))
+                {
+                    return;
+                }
+                let mut rec = Map::new();
+                if let Some(name) = map.get("name").cloned() {
+                    rec.insert("name".to_string(), name);
+                }
+                rec.insert("url".to_string(), Value::String(url.to_string()));
+                if let Some(pos) = map.get("position").cloned() {
+                    rec.insert("position".to_string(), pos);
+                }
+                if let Some(price) = map.get("price").cloned() {
+                    rec.insert("price".to_string(), price);
+                }
+                out.push(Value::Object(rec));
+            }
+            _ => {}
+        }
+    }
+
+    fn json_ld_type_name(val: Option<&Value>) -> Option<String> {
+        match val? {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Array(arr) => arr.iter().find_map(|v| v.as_str().map(str::to_string)),
+            _ => None,
+        }
+    }
+
+    fn response_looks_like_bot_challenge(resp: &HttpResponse) -> bool {
+        let text = String::from_utf8_lossy(&resp.body);
+        let mut sample_len = text.len().min(8192);
+        while sample_len > 0 && !text.is_char_boundary(sample_len) {
+            sample_len -= 1;
+        }
+        let prefix = text.get(..sample_len).unwrap_or("").to_ascii_lowercase();
+        let markers = [
+            "cf-browser-verification",
+            "challenge-platform",
+            "attention required! | cloudflare",
+            "just a moment...",
+            "verify you are human",
+            "checking your browser before accessing",
+            "g-recaptcha",
+            "h-captcha",
+            "cf-turnstile",
+            "ddos-guard",
+            "perimeterx",
+            "datadome",
+            "<title>client challenge</title>",
+        ];
+        if markers.iter().any(|m| prefix.contains(m)) {
+            // Successful SSR listing pages may include CDN challenge scripts after the payload.
+            if (200..=299).contains(&resp.status)
+                && extract_ssr_html_json(&text).is_some_and(|v| {
+                    v.get("items")
+                        .and_then(Value::as_array)
+                        .is_some_and(|items| !items.is_empty())
+                })
+            {
+                return false;
+            }
+            return true;
+        }
+        let ctype = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .unwrap_or_default();
+        (resp.status == 403 || resp.status == 429)
+            && (ctype.contains("text/html")
+                || prefix.contains("<html")
+                || prefix.contains("<!doctype html"))
+    }
+
     pub fn map_http_status_error(resp: &HttpResponse) -> Option<CliError> {
+        if response_looks_like_bot_challenge(resp) {
+            return Some(
+                CliError::new(
+                    ErrorKind::BotChallengeRequired,
+                    format!(
+                        "HTTP {} from server presented a CAPTCHA or anti-bot challenge",
+                        resp.status
+                    ),
+                )
+                .with_hint(
+                    "This CLI never bypasses CAPTCHAs or anti-bot checks; retry with an authorized session cookie or a reachable public page",
+                ),
+            );
+        }
         if (200..=299).contains(&resp.status) {
             return None;
         }
@@ -5018,7 +5317,7 @@ fn emit_endpoint_struct_and_handler(
         }
         OutputKind::Data => {
             body.push_str(
-                "    let parsed: Value = if resp.body.is_empty() {\n        json!({\"ok\": true, \"status\": resp.status})\n    } else {\n        serde_json::from_slice(&resp.body).unwrap_or_else(|_| {\n            json!({\"status\": resp.status, \"body\": String::from_utf8_lossy(&resp.body)})\n        })\n    };\n",
+                "    let parsed: Value = runtime::parse_response_data(resp.status, &resp.body);\n",
             );
             if let Some(f) = fields_field {
                 body.push_str("    let output = match args.");

@@ -7,7 +7,7 @@
 //! read-only parameter-free `GET` endpoints for live JSON schema/cassette inference,
 //! and synthesizes a deterministic `clispec` v0.3-conformant [`SynthesisBundle`].
 
-use crate::cdp::{HydrationExtraction, extract_web_hydration};
+use crate::cdp::{HydrationExtraction, SsrPageExtraction, extract_ssr_page_json, extract_web_hydration};
 use crate::js_ast::{
     JsEndpointCandidate, JsGraphqlOperation, extract_js_graphql_operations,
 };
@@ -192,6 +192,22 @@ pub struct WebFrontendReport {
     pub auth_alternatives: Vec<AuthFlow>,
     #[serde(default)]
     pub crawl_stats: WebFrontendCrawlStats,
+    /// Public SSR HTML pages whose listings/search payloads were recovered without JS bundles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssr_pages: Vec<SsrPageCapture>,
+    /// First-party JS/data URLs that returned a bot challenge and were skipped.
+    #[serde(default)]
+    pub challenged_bundles: usize,
+}
+
+/// One crawled HTML page that exposed a structured SSR listing/search payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SsrPageCapture {
+    pub url: String,
+    pub path: String,
+    #[serde(skip, default)]
+    pub html: String,
+    pub extraction: SsrPageExtraction,
 }
 
 /// HTTP response returned by a [`WebFetcher`] implementation.
@@ -1340,6 +1356,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     }
 
     let mut bundles_fetched = Vec::new();
+    let mut challenged_bundles = 0usize;
     let mut api_origins = BTreeSet::new();
     if is_valid_api_origin(&entry_origin) {
         api_origins.insert(entry_origin.clone());
@@ -1358,6 +1375,34 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     let mut graphql_ops: BTreeSet<JsGraphqlOperation> = extract_js_graphql_operations(&html_resp.body)
         .into_iter()
         .collect();
+
+    // Seed with public SSR HTML payloads (`__NEXT_DATA__`, listing JSON-LD) before JS crawl.
+    // EdgeProp listing pages are reachable as HTML while `/listing/_next/static/*` chunks 403.
+    let mut ssr_pages = Vec::new();
+    for (page_url, page_html) in &pages {
+        if let Some(extraction) = extract_ssr_page_json(page_html)
+            && let Ok(parsed) = url::Url::parse(page_url)
+        {
+            let path = parsed.path().to_string();
+            if path.len() > 1
+                && let Some((_, clean_path)) =
+                    normalize_ssr_page_path(&path, &entry_origin, &entry_host)
+            {
+                record_candidate(
+                    &mut endpoint_map,
+                    "GET",
+                    clean_path.clone(),
+                    format!("html:ssr-{}", extraction.kind),
+                );
+                ssr_pages.push(SsrPageCapture {
+                    url: page_url.clone(),
+                    path: clean_path,
+                    html: page_html.clone(),
+                    extraction,
+                });
+            }
+        }
+    }
 
     // Seed with hydration-discovered routes.
     for route in &hydration.api_routes {
@@ -1624,7 +1669,10 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
                     .is_some_and(|h| h == entry_host);
-                if is_first_party && bundles_fetched.is_empty() {
+                if is_first_party {
+                    challenged_bundles = challenged_bundles.saturating_add(1);
+                }
+                if is_first_party && bundles_fetched.is_empty() && ssr_pages.is_empty() {
                     return Err(err);
                 }
                 continue;
@@ -1663,13 +1711,18 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .max_total_bundle_bytes
             .saturating_sub(crawl_stats.total_bundle_bytes);
         let per_fetch_max_bytes = crawl_cfg.max_bundle_bytes.min(remaining_bytes);
-        let Ok(resp) = fetcher.fetch(
+        let resp = match fetcher.fetch(
             &chunk_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
             per_fetch_max_bytes,
             remaining_timeout_secs(),
-        ) else {
-            continue;
+        ) {
+            Ok(r) => r,
+            Err(err) if err.kind == ErrorKind::BotChallengeRequired => {
+                challenged_bundles = challenged_bundles.saturating_add(1);
+                continue;
+            }
+            Err(_) => continue,
         };
         if !(200..300).contains(&resp.status) {
             continue;
@@ -1703,13 +1756,18 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             .max_total_bundle_bytes
             .saturating_sub(crawl_stats.total_bundle_bytes);
         let per_fetch_max_bytes = crawl_cfg.max_bundle_bytes.min(remaining_bytes);
-        let Ok(resp) = fetcher.fetch(
+        let resp = match fetcher.fetch(
             &bundle_url,
             Some("application/javascript,text/javascript,*/*;q=0.8"),
             per_fetch_max_bytes,
             remaining_timeout_secs(),
-        ) else {
-            continue;
+        ) {
+            Ok(r) => r,
+            Err(err) if err.kind == ErrorKind::BotChallengeRequired => {
+                challenged_bundles = challenged_bundles.saturating_add(1);
+                continue;
+            }
+            Err(_) => continue,
         };
         if !(200..300).contains(&resp.status) {
             continue;
@@ -1748,6 +1806,21 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             );
             request_shapes.push(shape);
         }
+    }
+    for page in &ssr_pages {
+        let mut query_keys: BTreeSet<String> = page.extraction.query_keys.iter().cloned().collect();
+        if let Ok(parsed) = url::Url::parse(&page.url) {
+            for (k, _) in parsed.query_pairs() {
+                if !k.is_empty()
+                    && k.len() <= 64
+                    && k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    query_keys.insert(k.into_owned());
+                }
+            }
+        }
+        request_shapes.push(ssr_request_shape(&page.path, &query_keys));
     }
     // A bare string is only a guess at `GET`; drop it once a call site shows the real verb.
     let resolved: BTreeSet<String> = request_shapes
@@ -1794,6 +1867,8 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         auth_detected,
         auth_alternatives,
         crawl_stats,
+        ssr_pages,
+        challenged_bundles,
     })
 }
 
@@ -3064,6 +3139,118 @@ fn is_same_site_as_entry(host_lower: &str, entry_host: &str) -> bool {
         .is_some_and(|dom| host_matches_domain(host_lower, &dom))
 }
 
+fn is_static_asset_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let label = lower.split('.').next().unwrap_or("");
+    (label.starts_with("pic") && label.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
+        || label.starts_with("img")
+        || label.starts_with("image")
+        || matches!(
+            label,
+            "static" | "assets" | "cdn" | "media" | "images" | "img" | "image"
+        )
+        || lower.starts_with("assets-")
+        || lower.starts_with("assets.")
+}
+
+fn is_opaque_cms_document_path(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() != 2 {
+        return false;
+    }
+    let ver = segs[0];
+    if ver.len() != 2 || !ver.starts_with('v') || !ver.as_bytes()[1].is_ascii_digit() {
+        return false;
+    }
+    let id = segs[1];
+    id.len() >= 20
+        && id.len() <= 28
+        && id.chars().all(|c| c.is_ascii_alphanumeric())
+        && id.chars().any(|c| c.is_ascii_uppercase())
+        && id.chars().any(|c| c.is_ascii_lowercase())
+        && id.chars().any(|c| c.is_ascii_digit())
+}
+
+fn normalize_ssr_page_path(
+    path: &str,
+    entry_origin: &str,
+    entry_host: &str,
+) -> Option<(Option<String>, String)> {
+    let clean = if path.is_empty() { "/" } else { path };
+    if clean == "/" {
+        return Some((None, "/".to_string()));
+    }
+    // SSR HTML routes are public pages, not `/api/` prefixes; keep the observed path.
+    if !clean.starts_with('/')
+        || clean.contains("//")
+        || !clean.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.')
+        })
+    {
+        return normalize_and_filter_api_candidate(clean, entry_origin, entry_host);
+    }
+    if clean.starts_with("/_next/") || clean.starts_with("/_not-found") {
+        return None;
+    }
+    Some((None, clean.trim_end_matches('/').to_string()))
+}
+
+fn ssr_html_exchange(page: &SsrPageCapture) -> WireExchange {
+    WireExchange {
+        id: format!("ssr_{}", page.path.replace('/', "_")),
+        evidence_id: None,
+        captured_at: None,
+        request: WireRequest {
+            method: "GET".to_string(),
+            url: page.url.clone(),
+            protocol: TransportProtocol::Http11,
+            headers: vec![OrderedHeader {
+                name: "accept".to_string(),
+                value: "text/html".to_string(),
+            }],
+            content_encoding: ContentEncoding::Identity,
+            body: WireBody::Empty,
+        },
+        response: WireResponse {
+            status: 200,
+            protocol: TransportProtocol::Http11,
+            headers: vec![OrderedHeader {
+                name: "content-type".to_string(),
+                value: "text/html; charset=utf-8".to_string(),
+            }],
+            content_encoding: ContentEncoding::Identity,
+            body: WireBody::Text {
+                media_type: Some("text/html".to_string()),
+                text: page.html.clone(),
+            },
+            stream_frames: Vec::new(),
+        },
+        redactions: Vec::new(),
+        volatile_pointers: Vec::new(),
+    }
+}
+
+fn ssr_request_shape(path: &str, query_keys: &BTreeSet<String>) -> RequestShape {
+    RequestShape {
+        method: "GET".to_string(),
+        path: path.to_string(),
+        operation: Some("ssr_page".to_string()),
+        query: query_keys
+            .iter()
+            .take(32)
+            .map(|name| crate::js_shapes::FieldShape {
+                name: name.clone(),
+                ty: crate::js_shapes::FieldType::String,
+                required: false,
+                constant: None,
+            })
+            .collect(),
+        body: Vec::new(),
+        sends_json: false,
+        multipart: false,
+    }
+}
+
 fn is_noisy_host(host: &str, entry_host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     let noisy_prefix = lower.starts_with("analytics.")
@@ -3137,7 +3324,7 @@ fn is_plausible_api_origin_url(raw: &str, entry_origin: &str, entry_host: &str) 
     let Some(host) = u.host_str() else {
         return false;
     };
-    if is_noisy_host(host, entry_host) {
+    if is_noisy_host(host, entry_host) || is_static_asset_host(host) {
         return false;
     }
     if origin == entry_origin {
@@ -3293,7 +3480,7 @@ fn normalize_and_filter_api_candidate(
         }
         let parsed = url::Url::parse(without_query).ok()?;
         let host = parsed.host_str()?;
-        if is_noisy_host(host, entry_host) {
+        if is_noisy_host(host, entry_host) || is_static_asset_host(host) {
             return None;
         }
         let origin = parsed.origin().ascii_serialization();
@@ -3366,6 +3553,7 @@ fn normalize_and_filter_api_candidate(
     // Reject obvious static asset / bundler / source-map / icon directories, Next.js internal keys,
     // and third-party analytics endpoints (such as Plausible `/api/event`).
     if lower.starts_with("/_app/")
+        || lower.starts_with("/_not-found")
         || lower.starts_with("/_next/static/")
         || lower.starts_with("/_next/image")
         || lower.starts_with("/_next/development/")
@@ -3408,6 +3596,9 @@ fn normalize_and_filter_api_candidate(
         if seg_count <= 3 && lower.ends_with('}') {
             return None;
         }
+    }
+    if is_opaque_cms_document_path(&lower) {
+        return None;
     }
 
     // Normalize `:param` segments into `{param}`, ensure balanced braces, filter obvious docs
@@ -3795,7 +3986,7 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
             ),
         )
         .with_hint(
-            "The site may be purely server-rendered HTML or load scripts dynamically; supply an authorized HAR 1.2 capture or OpenAPI spec instead",
+            "The site may be purely server-rendered HTML, load scripts dynamically, or challenge first-party JS; supply an authorized HAR 1.2 capture or OpenAPI spec instead",
         ));
     }
 
@@ -3868,8 +4059,37 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
         let mut confidence = Confidence::Medium;
         let mut coverage = CoverageSummary::default();
 
+        let ssr_page = report
+            .ssr_pages
+            .iter()
+            .find(|p| p.path == path_template && method == "GET");
+        if let Some(page) = ssr_page {
+            let mut exchange = ssr_html_exchange(page);
+            redactor.scrub_exchange(&mut exchange);
+            let group = [&exchange];
+            output_fields = infer_output_fields(&group);
+            let (inferred_card, inferred_pag) =
+                infer_cardinality_and_pagination(&method, has_id_param, &group);
+            cardinality = inferred_card;
+            pagination = inferred_pag;
+            if cardinality == Cardinality::Single && output_fields.len() > 10 {
+                output_fields.truncate(10);
+            }
+            confidence = Confidence::Verified;
+            coverage = CoverageSummary {
+                observed_requests: 1,
+                distinct_status_codes: vec![200],
+                notes: vec![format!(
+                    "Verified via public SSR HTML hydration ({})",
+                    page.extraction.kind
+                )],
+            };
+            scrubbed_exchanges.push(exchange);
+        }
+
         // Optional safe read-only GET probing for parameter-free endpoints against the preferred base URL.
-        if opts.probe_get
+        if ssr_page.is_none()
+            && opts.probe_get
             && !is_stream
             && method == "GET"
             && !has_id_param
@@ -4098,6 +4318,19 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
             kind: "crawl_budget_exhausted".to_string(),
             question: "The crawl budget ended before every discovered JS bundle was analyzed; endpoints may be missing.".to_string(),
             suggested_action: "Re-run synthesize with a higher --max-bundles or --max-crawl-secs.".to_string(),
+            resolved: false,
+        });
+    }
+
+    if report.challenged_bundles > 0 {
+        unknowns.push(ResidualUnknown {
+            id: "unk_web_bundle_bot_challenge".to_string(),
+            kind: "bot_challenge_required".to_string(),
+            question: format!(
+                "{} first-party JS bundle(s) returned a bot challenge; bundle-derived API discovery may be incomplete.",
+                report.challenged_bundles
+            ),
+            suggested_action: "Supply an authorized HAR 1.2 capture of the site's API traffic, or rely on public SSR HTML hydration when the document itself is reachable.".to_string(),
             resolved: false,
         });
     }
@@ -5944,5 +6177,130 @@ const cross="https://api.acme.test/v1/status";
             ..WebFrontendOptions::default()
         };
         assert!(inspect_web_frontend_with("https://budget.example/", &opts, &RejectExtraFetcher).is_ok());
+    }
+
+    #[test]
+    fn edgeprop_ssr_html_survives_challenged_first_party_bundles() {
+        let html = include_str!("../../../fixtures/sg-rentals/edgeprop-condo.html");
+        let mut fetcher = MockWebFetcher::new();
+        fetcher.insert_ok(
+            "https://www.edgeprop.sg/condo-apartment-for-rent?keyword=sea%20view&bedroom_min=3&asking_price_max=5500",
+            "text/html",
+            html,
+        );
+        fetcher.insert_status(
+            "https://www.edgeprop.sg/listing/_next/static/chunks/main.js",
+            403,
+            "text/html",
+            "<html><title>Just a moment...</title></html>",
+        );
+        let report = inspect_web_frontend_with(
+            "https://www.edgeprop.sg/condo-apartment-for-rent?keyword=sea%20view&bedroom_min=3&asking_price_max=5500",
+            &WebFrontendOptions::default(),
+            &fetcher,
+        )
+        .unwrap();
+        assert!(
+            report
+                .endpoints
+                .iter()
+                .any(|e| e.method == "GET" && e.path == "/condo-apartment-for-rent"),
+            "endpoints={:?}",
+            report.endpoints
+        );
+        let shape = report
+            .request_shapes
+            .iter()
+            .find(|s| s.path == "/condo-apartment-for-rent")
+            .unwrap();
+        let keys: Vec<&str> = shape.query.iter().map(|f| f.name.as_str()).collect();
+        assert!(keys.contains(&"keyword"), "keys={keys:?}");
+        assert!(keys.contains(&"bedroom_min"), "keys={keys:?}");
+        assert!(keys.contains(&"asking_price_max"), "keys={keys:?}");
+        assert!(report.challenged_bundles >= 1);
+        assert_eq!(report.ssr_pages.len(), 1);
+
+        let bundle = synthesize_from_web_url_with(
+            "edgeprop",
+            "https://www.edgeprop.sg/condo-apartment-for-rent?keyword=sea%20view&bedroom_min=3&asking_price_max=5500",
+            &WebFrontendOptions::default(),
+            PolicyMode::CleanRoom,
+            &fetcher,
+        )
+        .unwrap();
+        let ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/condo-apartment-for-rent")
+            .unwrap();
+        assert!(ep.params.iter().any(|p| p.cli_flag == "--keyword"));
+        assert!(ep.output_fields.iter().any(|f| f.name == "title"));
+        assert!(
+            bundle
+                .target
+                .unknowns
+                .iter()
+                .any(|u| u.id == "unk_web_bundle_bot_challenge")
+        );
+        let clispec = compile_target_to_clispec(&bundle.target);
+        let score = validate_clispec(&clispec);
+        assert!(score.valid && score.score == 100, "findings={:?}", score.findings);
+    }
+
+    #[test]
+    fn era_json_ld_listing_page_is_discovered_from_public_html() {
+        let html = include_str!("../../../fixtures/sg-rentals/era-rent.html");
+        let mut fetcher = MockWebFetcher::new();
+        fetcher.insert_ok(
+            "https://www.era.com.sg/property-for-rent",
+            "text/html",
+            html,
+        );
+        let bundle = synthesize_from_web_url_with(
+            "era",
+            "https://www.era.com.sg/property-for-rent",
+            &WebFrontendOptions::default(),
+            PolicyMode::CleanRoom,
+            &fetcher,
+        )
+        .unwrap();
+        let ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/property-for-rent")
+            .unwrap();
+        assert!(ep.output_fields.iter().any(|f| f.name == "url" || f.name == "name"));
+        assert!(ep.params.iter().any(|p| p.cli_flag == "--listing-type" || p.cli_flag == "--keyword" || p.cli_flag == "--min-price"));
+    }
+
+    #[test]
+    fn ninetynine_filters_image_cdn_opaque_document_paths() {
+        let html = include_str!("../../../fixtures/sg-rentals/99co-home.html");
+        let mut fetcher = MockWebFetcher::new();
+        fetcher.insert_ok("https://www.99.co/", "text/html", html);
+        fetcher.insert_ok(
+            "https://www.99.co/_next/static/chunks/app.js",
+            "application/javascript",
+            r#"fetch("/api/v1/web/search"); fetch("https://pic3.99.co/v3/AbCdEfGhIjKlMnOpQrStu1");"#,
+        );
+        let report = inspect_web_frontend_with(
+            "https://www.99.co/",
+            &WebFrontendOptions::default(),
+            &fetcher,
+        )
+        .unwrap();
+        let paths: Vec<&str> = report.endpoints.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"/api/v1/web/search"), "paths={paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.starts_with("/v3/")),
+            "opaque CMS/image paths leaked: {paths:?}"
+        );
+        assert!(
+            !report.api_origins.iter().any(|o| o.contains("pic3.99.co")),
+            "origins={:?}",
+            report.api_origins
+        );
     }
 }
