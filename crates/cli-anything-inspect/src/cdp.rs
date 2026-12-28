@@ -178,12 +178,21 @@ pub fn extract_next_data_value(html: &str) -> Option<serde_json::Value> {
     serde_json::from_str(body).ok()
 }
 
-/// Recovers a structured SSR payload from public HTML (`__NEXT_DATA__` or listing JSON-LD).
+/// Recovers a structured SSR payload from public HTML (`__NEXT_DATA__`, JSON-LD, RSC, OG).
 ///
-/// Pages Router sites such as EdgeProp embed search results in `__NEXT_DATA__`. App Router
-/// listing pages such as ERA expose schema.org `ItemList` / `CollectionPage` JSON-LD. Both
-/// are public HTML; this never evaluates scripts or bypasses bot challenges.
+/// Pages Router sites embed search results in `__NEXT_DATA__`. App Router listing pages
+/// expose schema.org JSON-LD and RSC listing cards. Detail pages expose `RealEstateListing`
+/// JSON-LD, OpenGraph tags, and gallery URLs. This never evaluates scripts or bypasses
+/// bot challenges.
 pub fn extract_ssr_page_json(html: &str) -> Option<SsrPageExtraction> {
+    let mut query_keys = BTreeSet::new();
+    for key in extract_html_form_query_keys(html) {
+        query_keys.insert(key);
+    }
+    for key in extract_rsc_filter_keys(html) {
+        query_keys.insert(key);
+    }
+
     if let Some(next) = extract_next_data_value(html) {
         let page_props = next
             .get("props")
@@ -191,12 +200,11 @@ pub fn extract_ssr_page_json(html: &str) -> Option<SsrPageExtraction> {
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         if page_props.is_object() || page_props.is_array() {
-            let mut query_keys = BTreeSet::new();
             collect_object_keys(next.get("query"), &mut query_keys);
             collect_object_keys(page_props.get("query"), &mut query_keys);
-            collect_nonempty_object_keys(page_props.get("searchParams"), &mut query_keys);
+            collect_object_keys(page_props.get("searchParams"), &mut query_keys);
             collect_object_keys(page_props.get("dataQuery"), &mut query_keys);
-            let payload = normalize_ssr_payload(&next, &page_props);
+            let payload = normalize_ssr_payload(&next, &page_props, html);
             return Some(SsrPageExtraction {
                 kind: "next_data".to_string(),
                 query_keys: query_keys.into_iter().collect(),
@@ -205,19 +213,38 @@ pub fn extract_ssr_page_json(html: &str) -> Option<SsrPageExtraction> {
         }
     }
 
-    let json_ld_items = extract_listing_json_ld_items(html);
-    if !json_ld_items.is_empty() {
-        let mut query_keys = BTreeSet::new();
-        for key in extract_rsc_filter_keys(html) {
-            query_keys.insert(key);
+    let mut items = extract_listing_json_ld_items(html);
+    merge_listing_items(&mut items, extract_rsc_listing_cards(html));
+    merge_listing_items(&mut items, extract_html_listing_cards(html));
+    items = prefer_json_ld_detail(html, items);
+    if items.is_empty()
+        && let Some(detail) = extract_detail_listing(html)
+    {
+        items.push(detail);
+    }
+    if !items.is_empty() {
+        let items: Vec<serde_json::Value> =
+            items.into_iter().map(normalize_listing_record).collect();
+        let kind = if items.len() == 1
+            && extract_listing_json_ld_items(html).len() <= 1
+            && extract_rsc_listing_cards(html).is_empty()
+        {
+            "detail"
+        } else if html.contains("__next_f.push") {
+            "rsc"
+        } else {
+            "json_ld"
+        };
+        let mut payload = serde_json::Map::new();
+        if items.len() == 1 && kind == "detail" {
+            payload.insert("item".to_string(), items[0].clone());
         }
+        payload.insert("total".to_string(), serde_json::json!(items.len()));
+        payload.insert("items".to_string(), serde_json::Value::Array(items));
         return Some(SsrPageExtraction {
-            kind: "json_ld".to_string(),
+            kind: kind.to_string(),
             query_keys: query_keys.into_iter().collect(),
-            payload: serde_json::json!({
-                "items": json_ld_items,
-                "total": json_ld_items.len(),
-            }),
+            payload: serde_json::Value::Object(payload),
         });
     }
 
@@ -248,6 +275,130 @@ pub fn extract_html_document_payload(html: &str) -> Option<SsrPageExtraction> {
         query_keys: Vec::new(),
         payload: serde_json::Value::Object(payload),
     })
+}
+
+/// Normalizes a JSON API or SSR payload into a listing envelope with media URLs.
+pub fn normalize_listing_json(value: serde_json::Value) -> serde_json::Value {
+    if let Some(items) = listing_array_from_json(&value) {
+        let items: Vec<serde_json::Value> =
+            items.into_iter().map(normalize_listing_record).collect();
+        let mut out = match value {
+            serde_json::Value::Object(map) => map,
+            other => {
+                let mut map = serde_json::Map::new();
+                map.insert("data".to_string(), other);
+                map
+            }
+        };
+        let total = out
+            .get("total")
+            .cloned()
+            .or_else(|| out.get("listingCounter").cloned())
+            .unwrap_or_else(|| serde_json::json!(items.len()));
+        out.insert("items".to_string(), serde_json::Value::Array(items));
+        out.insert("total".to_string(), total);
+        return serde_json::Value::Object(out);
+    }
+    if value.as_object().is_some_and(looks_like_listing_object) {
+        let item = normalize_listing_record(value);
+        return serde_json::json!({
+            "item": item,
+            "items": [item],
+            "total": 1
+        });
+    }
+    value
+}
+
+/// Parses a public JSON API body into a listing envelope when the payload is JSON.
+pub fn extract_json_api_payload(body: &str) -> Option<SsrPageExtraction> {
+    let trimmed = body.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    let payload = normalize_listing_json(value);
+    Some(SsrPageExtraction {
+        kind: "json_api".to_string(),
+        query_keys: Vec::new(),
+        payload,
+    })
+}
+
+/// Infers a GET detail path template from observed listing URLs.
+pub fn infer_listing_detail_template(urls: &[String]) -> Option<String> {
+    let mut paths: Vec<Vec<String>> = urls
+        .iter()
+        .filter_map(|raw| listing_url_path(raw))
+        .filter(|segs| !segs.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    paths.sort();
+    paths.dedup();
+    let len = paths[0].len();
+    let prefix = common_prefix_len(&paths);
+    let same_len = paths.iter().all(|p| p.len() == len);
+    let varying = if same_len {
+        (0..len)
+            .filter(|idx| paths.iter().any(|p| p[*idx] != paths[0][*idx]))
+            .count()
+    } else {
+        2
+    };
+    if !same_len || varying > 1 {
+        let mut segs = if prefix == 0 {
+            Vec::new()
+        } else {
+            paths[0][..prefix].to_vec()
+        };
+        segs.push("{listing_path}".to_string());
+        return Some(format!("/{}", segs.join("/")));
+    }
+    let mut template = Vec::new();
+    for idx in 0..len {
+        let first = &paths[0][idx];
+        if paths.iter().all(|p| p[idx] == *first) {
+            template.push(first.clone());
+        } else {
+            template.push("{id}".to_string());
+        }
+    }
+    if template.iter().any(|s| s.starts_with('{')) {
+        Some(format!("/{}", template.join("/")))
+    } else if len >= 1 {
+        let mut segs = template;
+        if let Some(last) = segs.last_mut() {
+            *last = "{id}".to_string();
+        }
+        Some(format!("/{}", segs.join("/")))
+    } else {
+        None
+    }
+}
+
+/// Collects listing detail URLs from a normalized payload.
+pub fn listing_urls_from_payload(payload: &serde_json::Value) -> Vec<String> {
+    let mut urls = BTreeSet::new();
+    let items = payload
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for item in items {
+        if let Some(url) = listing_record_url(&item)
+            && looks_like_listing_url(&url)
+        {
+            urls.insert(url);
+        }
+    }
+    if let Some(url) = payload.get("item").and_then(listing_record_url)
+        && looks_like_listing_url(&url)
+    {
+        urls.insert(url);
+    }
+    urls.into_iter().collect()
 }
 
 fn strip_tags(raw: &str) -> String {
@@ -402,6 +553,7 @@ fn extract_html_comments(html: &str) -> Vec<serde_json::Value> {
 fn normalize_ssr_payload(
     next: &serde_json::Value,
     page_props: &serde_json::Value,
+    html: &str,
 ) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     if let Some(page) = next.get("page").cloned() {
@@ -410,12 +562,27 @@ fn normalize_ssr_payload(
     if let Some(query) = next.get("query").cloned() {
         out.insert("query".to_string(), query);
     }
-    if let Some(items) = listing_array_from_page_props(page_props) {
+    let mut items = listing_array_from_page_props(page_props).unwrap_or_default();
+    merge_listing_items(&mut items, extract_listing_json_ld_items(html));
+    merge_listing_items(&mut items, extract_rsc_listing_cards(html));
+    merge_listing_items(&mut items, extract_html_listing_cards(html));
+    items = prefer_json_ld_detail(html, items);
+    if items.is_empty()
+        && let Some(detail) = extract_detail_listing(html)
+    {
+        items.push(detail);
+    }
+    if !items.is_empty() {
+        let items: Vec<serde_json::Value> =
+            items.into_iter().map(normalize_listing_record).collect();
         let total = page_props
             .get("listingCounter")
             .cloned()
             .or_else(|| page_props.get("total").cloned())
             .unwrap_or_else(|| serde_json::json!(items.len()));
+        if items.len() == 1 {
+            out.insert("item".to_string(), items[0].clone());
+        }
         out.insert("items".to_string(), serde_json::Value::Array(items));
         out.insert("total".to_string(), total);
     }
@@ -436,7 +603,7 @@ fn listing_array_from_page_props(page_props: &serde_json::Value) -> Option<Vec<s
     let obj = page_props.as_object()?;
     for key in KEYS {
         if let Some(arr) = obj.get(*key).and_then(serde_json::Value::as_array)
-            && !arr.is_empty()
+            && listing_array_is_usable(arr)
         {
             return Some(arr.clone());
         }
@@ -452,21 +619,33 @@ fn looks_like_listing_record(val: &serde_json::Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
+    looks_like_listing_object(obj)
+}
+
+fn looks_like_listing_object(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     obj.contains_key("asking_price")
         || obj.contains_key("askingPrice")
         || obj.contains_key("listing_id")
         || obj.contains_key("listingId")
+        || obj.contains_key("listing_url")
         || obj.contains_key("asset_id")
         || obj.contains_key("project_name")
-        || (obj.contains_key("title")
-            && (obj.contains_key("url") || obj.contains_key("id") || obj.contains_key("href")))
+        || obj.contains_key("photo_url")
+        || obj.contains_key("photos")
+        || ((obj.contains_key("title") || obj.contains_key("name"))
+            && (obj.contains_key("id")
+                || listing_record_url_from_map(obj).is_some_and(|u| looks_like_listing_url(&u))))
+        || (obj.contains_key("name")
+            && (obj.contains_key("image")
+                || obj.contains_key("offers")
+                || obj.contains_key("price")))
 }
 
 fn find_nested_listing_array(
     val: &serde_json::Value,
     depth: usize,
 ) -> Option<Vec<serde_json::Value>> {
-    if depth > 3 {
+    if depth > 6 {
         return None;
     }
     match val {
@@ -511,28 +690,6 @@ fn collect_object_keys(val: Option<&serde_json::Value>, out: &mut BTreeSet<Strin
         if is_safe_query_key(key) {
             out.insert(key.clone());
         }
-    }
-}
-
-fn collect_nonempty_object_keys(val: Option<&serde_json::Value>, out: &mut BTreeSet<String>) {
-    let Some(obj) = val.and_then(serde_json::Value::as_object) else {
-        return;
-    };
-    for (key, value) in obj {
-        if !is_safe_query_key(key) || json_value_is_empty(value) {
-            continue;
-        }
-        out.insert(key.clone());
-    }
-}
-
-fn json_value_is_empty(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => true,
-        serde_json::Value::String(s) => s.is_empty(),
-        serde_json::Value::Array(a) => a.is_empty(),
-        serde_json::Value::Object(o) => o.is_empty(),
-        _ => false,
     }
 }
 
@@ -631,7 +788,18 @@ fn collect_item_list_entries(val: &serde_json::Value, out: &mut Vec<serde_json::
             if let Some(price) = map.get("price").cloned() {
                 rec.insert("price".to_string(), price);
             }
-            out.push(serde_json::Value::Object(rec));
+            if let Some(image) = map.get("image").cloned() {
+                rec.insert("image".to_string(), image);
+            }
+            if let Some(desc) = map.get("description").cloned() {
+                rec.insert("description".to_string(), desc);
+            }
+            if let Some(item) = map.get("item").cloned()
+                && item.is_object()
+            {
+                rec.insert("item".to_string(), item);
+            }
+            out.push(normalize_listing_record(serde_json::Value::Object(rec)));
         }
         _ => {}
     }
@@ -640,7 +808,9 @@ fn collect_item_list_entries(val: &serde_json::Value, out: &mut Vec<serde_json::
 fn looks_like_listing_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.contains("/listing/")
+        || lower.starts_with("listing/")
         || lower.contains("/property/")
+        || lower.starts_with("property/")
         || lower.contains("/rent")
         || lower.contains("/sale")
 }
@@ -693,6 +863,541 @@ fn collect_filters_object_keys(source: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+fn listing_array_from_json(value: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    if let Some(arr) = value.as_array()
+        && listing_array_is_usable(arr)
+    {
+        return Some(arr.clone());
+    }
+    listing_array_from_page_props(value).or_else(|| find_nested_listing_array(value, 0))
+}
+
+fn merge_listing_items(dst: &mut Vec<serde_json::Value>, extra: Vec<serde_json::Value>) {
+    for item in extra {
+        let key = listing_record_url(&item).or_else(|| {
+            item.get("id")
+                .or_else(|| item.get("listing_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+        if let Some(key) = key
+            && let Some(existing) = dst.iter_mut().find(|cur| {
+                listing_urls_match(listing_record_url(cur).as_deref(), Some(key.as_str()))
+                    || cur.get("id").and_then(serde_json::Value::as_str) == Some(key.as_str())
+                    || cur.get("listing_id").and_then(serde_json::Value::as_str)
+                        == Some(key.as_str())
+            })
+        {
+            merge_listing_record(existing, &item);
+            continue;
+        }
+        dst.push(item);
+    }
+}
+
+fn merge_listing_record(dst: &mut serde_json::Value, src: &serde_json::Value) {
+    let (Some(dst_map), Some(src_map)) = (dst.as_object_mut(), src.as_object()) else {
+        return;
+    };
+    for (k, v) in src_map {
+        dst_map.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
+fn normalize_listing_record(mut item: serde_json::Value) -> serde_json::Value {
+    let Some(map) = item.as_object_mut() else {
+        return item;
+    };
+    if !map.contains_key("url")
+        && let Some(url) = map.get("href").or_else(|| map.get("listing_url")).cloned()
+    {
+        map.insert("url".to_string(), url);
+    }
+    if let Some(attrs) = map
+        .get("attributes")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+    {
+        for key in [
+            "price",
+            "bedrooms",
+            "bathrooms",
+            "area_size",
+            "area_size_formatted",
+            "tenure",
+        ] {
+            if !map.contains_key(key)
+                && let Some(v) = attrs.get(key).cloned()
+            {
+                map.insert(key.to_string(), v);
+            }
+        }
+        if !map.contains_key("area")
+            && let Some(v) = attrs
+                .get("area_size_formatted")
+                .or_else(|| attrs.get("area_size"))
+                .cloned()
+        {
+            map.insert("area".to_string(), v);
+        }
+    }
+    if let Some(offers) = map.get("offers").cloned() {
+        if !map.contains_key("price")
+            && let Some(price) = offers.get("price").cloned()
+        {
+            map.insert("price".to_string(), price);
+        }
+        if !map.contains_key("availability")
+            && let Some(av) = offers.get("availability").cloned()
+        {
+            map.insert("availability".to_string(), av);
+        }
+    }
+    if !map.contains_key("area")
+        && let Some(floor) = map.get("floorSize").cloned()
+    {
+        map.insert("area".to_string(), floor);
+    }
+    if !map.contains_key("image_alt")
+        && let Some(alt) = first_photo_caption(map)
+    {
+        map.insert("image_alt".to_string(), serde_json::Value::String(alt));
+    }
+    let images = collect_media_urls(map);
+    if !images.is_empty() {
+        map.insert(
+            "images".to_string(),
+            serde_json::Value::Array(images.into_iter().map(serde_json::Value::String).collect()),
+        );
+    }
+    item
+}
+
+fn first_photo_caption(map: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    if let Some(alt) = map
+        .get("alt")
+        .or_else(|| map.get("caption"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(alt.to_string());
+    }
+    let photos = map.get("photos").and_then(serde_json::Value::as_array)?;
+    for photo in photos {
+        if let Some(caption) = photo
+            .get("caption")
+            .or_else(|| photo.get("alt"))
+            .or_else(|| photo.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(caption.to_string());
+        }
+    }
+    None
+}
+
+fn collect_media_urls(map: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let mut urls = BTreeSet::new();
+    for key in [
+        "images",
+        "images_uncompressed",
+        "photos",
+        "thumbnails",
+        "small_images",
+        "floorplans",
+        "floor_plans",
+        "image",
+        "photo_url",
+        "photo",
+    ] {
+        collect_media_value(map.get(key), &mut urls);
+    }
+    urls.into_iter().take(40).collect()
+}
+
+fn collect_media_value(val: Option<&serde_json::Value>, out: &mut BTreeSet<String>) {
+    let Some(val) = val else {
+        return;
+    };
+    match val {
+        serde_json::Value::String(s) if looks_like_media_url(s) => {
+            out.insert(s.clone());
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_media_value(Some(item), out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            collect_media_value(map.get("url"), out);
+            collect_media_value(map.get("src"), out);
+            collect_media_value(map.get("contentUrl"), out);
+        }
+        _ => {}
+    }
+}
+
+fn looks_like_media_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with('/'))
+        && (lower.contains(".jpg")
+            || lower.contains(".jpeg")
+            || lower.contains(".png")
+            || lower.contains(".webp")
+            || lower.contains(".gif")
+            || lower.contains("/img")
+            || lower.contains("/image")
+            || lower.contains("/photo")
+            || lower.contains("/media")
+            || lower.contains("floorplan")
+            || lower.contains("/v2/")
+            || lower.contains("/v3/"))
+}
+
+fn listing_urls_match(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) if a == b => true,
+        (Some(a), Some(b)) => {
+            listing_url_path(a) == listing_url_path(b) && listing_url_path(a).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn listing_record_url(item: &serde_json::Value) -> Option<String> {
+    item.as_object().and_then(listing_record_url_from_map)
+}
+
+fn listing_record_url_from_map(map: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    map.get("url")
+        .or_else(|| map.get("href"))
+        .or_else(|| map.get("listing_url"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn listing_url_path(raw: &str) -> Option<Vec<String>> {
+    let path = if let Ok(url) = url::Url::parse(raw) {
+        url.path().to_string()
+    } else if raw.starts_with('/') {
+        raw.split(['?', '#']).next().unwrap_or(raw).to_string()
+    } else if raw.contains('/') {
+        format!("/{}", raw.trim_start_matches('/'))
+    } else {
+        return None;
+    };
+    let segs: Vec<String> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if segs.is_empty() { None } else { Some(segs) }
+}
+
+fn common_prefix_len(paths: &[Vec<String>]) -> usize {
+    let Some(first) = paths.first() else {
+        return 0;
+    };
+    let mut n = 0usize;
+    while n < first.len() && paths.iter().all(|p| p.get(n) == first.get(n)) {
+        n += 1;
+    }
+    n
+}
+
+fn prefer_json_ld_detail(html: &str, items: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    if items.len() > 1 {
+        return items;
+    }
+    if let Some(detail) = extract_json_ld_detail_listing(html) {
+        return vec![normalize_listing_record(detail)];
+    }
+    items
+}
+
+fn extract_json_ld_detail_listing(html: &str) -> Option<serde_json::Value> {
+    let re = RE_JSON_LD.as_ref()?;
+    for cap in re.captures_iter(html) {
+        let Some(body) = cap.get(1) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(body.as_str().trim()) else {
+            continue;
+        };
+        if let Some(found) = find_detail_json_ld(&val) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_detail_listing(html: &str) -> Option<serde_json::Value> {
+    if let Some(found) = extract_json_ld_detail_listing(html) {
+        return Some(normalize_listing_record(found));
+    }
+    extract_open_graph_listing(html)
+}
+
+fn find_detail_json_ld(val: &serde_json::Value) -> Option<serde_json::Value> {
+    match val {
+        serde_json::Value::Object(map) => {
+            let ty = json_ld_type_name(map.get("@type"));
+            if matches!(
+                ty.as_deref(),
+                Some(
+                    "RealEstateListing"
+                        | "Product"
+                        | "Apartment"
+                        | "House"
+                        | "SingleFamilyResidence"
+                        | "Offer"
+                )
+            ) {
+                return Some(val.clone());
+            }
+            if let Some(graph) = map.get("@graph")
+                && let Some(found) = find_detail_json_ld(graph)
+            {
+                return Some(found);
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(find_detail_json_ld),
+        _ => None,
+    }
+}
+
+fn extract_open_graph_listing(html: &str) -> Option<serde_json::Value> {
+    let title = meta_content(html, "og:title").or_else(|| meta_content(html, "twitter:title"))?;
+    let mut rec = serde_json::Map::new();
+    rec.insert("title".to_string(), serde_json::Value::String(title));
+    if let Some(desc) = meta_content(html, "og:description") {
+        rec.insert("description".to_string(), serde_json::Value::String(desc));
+    }
+    if let Some(url) = meta_content(html, "og:url") {
+        rec.insert("url".to_string(), serde_json::Value::String(url));
+    }
+    let mut images = BTreeSet::new();
+    if let Some(img) =
+        meta_content(html, "og:image").or_else(|| meta_content(html, "twitter:image"))
+    {
+        images.insert(img);
+    }
+    collect_html_gallery_urls(html, &mut images);
+    if !images.is_empty() {
+        rec.insert(
+            "images".to_string(),
+            serde_json::Value::Array(images.into_iter().map(serde_json::Value::String).collect()),
+        );
+    }
+    Some(serde_json::Value::Object(rec))
+}
+
+fn meta_content(html: &str, key: &str) -> Option<String> {
+    let patterns = [
+        format!(
+            r#"(?is)<meta\b[^>]*(?:property|name)\s*=\s*["']{key}["'][^>]*content\s*=\s*["']([^"']+)["']"#
+        ),
+        format!(
+            r#"(?is)<meta\b[^>]*content\s*=\s*["']([^"']+)["'][^>]*(?:property|name)\s*=\s*["']{key}["']"#
+        ),
+    ];
+    for pat in patterns {
+        if let Ok(re) = Regex::new(&pat)
+            && let Some(cap) = re.captures(html)
+            && let Some(m) = cap.get(1)
+        {
+            let val = m.as_str().trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn collect_html_gallery_urls(html: &str, out: &mut BTreeSet<String>) {
+    let Ok(re) = Regex::new(r#"(?is)<img\b[^>]*\b(?:src|data-src)\s*=\s*["']([^"']+)["']"#) else {
+        return;
+    };
+    for cap in re.captures_iter(html) {
+        if let Some(m) = cap.get(1) {
+            let url = m.as_str();
+            if looks_like_media_url(url) {
+                out.insert(url.to_string());
+            }
+        }
+    }
+}
+
+fn extract_html_form_query_keys(html: &str) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    let Ok(re) = Regex::new(
+        r#"(?is)<(?:input|select|textarea)\b[^>]*\bname\s*=\s*["']([A-Za-z0-9_-]{1,64})["']"#,
+    ) else {
+        return Vec::new();
+    };
+    for cap in re.captures_iter(html) {
+        if let Some(m) = cap.get(1)
+            && is_safe_query_key(m.as_str())
+        {
+            keys.insert(m.as_str().to_string());
+        }
+    }
+    keys.into_iter().take(64).collect()
+}
+
+fn extract_rsc_listing_cards(html: &str) -> Vec<serde_json::Value> {
+    let mut items = Vec::new();
+    let mut sources = vec![html.to_string()];
+    if html.contains("__next_f.push")
+        && let Some(re) = RE_NEXT_RSC.as_ref()
+    {
+        for cap in re.captures_iter(html) {
+            if let Some(m) = cap.get(1) {
+                sources.push(
+                    m.as_str()
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                        .replace("\\/", "/"),
+                );
+            }
+        }
+    }
+    for source in sources {
+        collect_rsc_listing_cards(&source, &mut items);
+        if items.len() >= 50 {
+            items.truncate(50);
+            break;
+        }
+    }
+    items
+}
+
+fn collect_rsc_listing_cards(source: &str, out: &mut Vec<serde_json::Value>) {
+    let markers = ["\"href\":\"/", "\"url\":\"/", "\"listing_url\":\"/"];
+    for marker in markers {
+        let mut from = 0usize;
+        while let Some(rel) = source.get(from..).and_then(|s| s.find(marker)) {
+            let abs = from + rel;
+            if let Some(obj) = json_object_around(source, abs)
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&obj)
+                && val.as_object().is_some_and(looks_like_listing_object)
+            {
+                out.push(normalize_listing_record(val));
+            }
+            from = abs + marker.len();
+            if out.len() >= 50 {
+                return;
+            }
+        }
+    }
+}
+
+fn json_object_around(source: &str, idx: usize) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut start = idx;
+    while start > 0 {
+        start -= 1;
+        if bytes[start] == b'{' {
+            break;
+        }
+        if idx - start > 4000 {
+            return None;
+        }
+    }
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    parse_json_object_prefix(source.get(start..)?)
+        .ok()
+        .map(|v| v.to_string())
+}
+
+fn extract_html_listing_cards(html: &str) -> Vec<serde_json::Value> {
+    let Ok(re) = Regex::new(r#"(?is)<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#) else {
+        return Vec::new();
+    };
+    let Ok(img_re) =
+        Regex::new(r#"(?is)<img\b[^>]*\b(?:src|data-src)\s*=\s*["']([^"']+)["'][^>]*>"#)
+    else {
+        return Vec::new();
+    };
+    let Ok(alt_re) = Regex::new(r#"(?is)\balt\s*=\s*["']([^"']*)["']"#) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for cap in re.captures_iter(html) {
+        let Some(href) = cap.get(1).map(|m| m.as_str().trim()) else {
+            continue;
+        };
+        if !looks_like_listing_url(href) {
+            continue;
+        }
+        let inner = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let start = cap.get(0).map(|m| m.start()).unwrap_or(0);
+        let window_start = start.saturating_sub(900);
+        let window_end = (start + 900).min(html.len());
+        let window = html.get(window_start..window_end).unwrap_or("");
+        let img_src_alt = img_re.captures(inner).or_else(|| img_re.captures(window));
+        let Some(img) = img_src_alt else {
+            continue;
+        };
+        let Some(src) = img.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        if !looks_like_media_url(src) {
+            continue;
+        }
+        let mut rec = serde_json::Map::new();
+        rec.insert(
+            "url".to_string(),
+            serde_json::Value::String(href.to_string()),
+        );
+        rec.insert(
+            "image".to_string(),
+            serde_json::Value::String(src.to_string()),
+        );
+        let text = strip_html_tags(inner);
+        if !text.is_empty() {
+            rec.insert("name".to_string(), serde_json::Value::String(text));
+        }
+        if let Some(tag) = img.get(0)
+            && let Some(alt) = alt_re.captures(tag.as_str())
+            && let Some(alt_val) = alt.get(1)
+            && !alt_val.as_str().is_empty()
+        {
+            rec.insert(
+                "image_alt".to_string(),
+                serde_json::Value::String(alt_val.as_str().to_string()),
+            );
+            rec.entry("name".to_string())
+                .or_insert_with(|| serde_json::Value::String(alt_val.as_str().to_string()));
+        }
+        items.push(normalize_listing_record(serde_json::Value::Object(rec)));
+        if items.len() >= 50 {
+            break;
+        }
+    }
+    items
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn parse_json_object_prefix(source: &str) -> Result<serde_json::Value, serde_json::Error> {
     let mut depth = 0i32;
     let mut in_str = false;
@@ -742,6 +1447,73 @@ mod tests {
         let extracted = extract_ssr_page_json(html).unwrap();
         assert_eq!(extracted.payload["items"][0]["project_name"], "Town");
         assert_eq!(extracted.payload["total"], 1);
+    }
+
+    #[test]
+    fn rsc_listing_cards_and_detail_json_ld_include_media_urls() {
+        let search = r#"<html><script>self.__next_f.push([1,"{\"filters\":{\"keyword\":\"\",\"minPrice\":\"\"}}"])</script><script>self.__next_f.push([1,"{\"id\":\"L1\",\"title\":\"Sea view\",\"href\":\"/listing/L1-sea-view\",\"image\":\"https://cdn.example.test/a.jpg\",\"price\":\"5200\",\"beds\":3}"])</script></html>"#;
+        let extracted = extract_ssr_page_json(search).unwrap();
+        assert_eq!(extracted.payload["items"][0]["title"], "Sea view");
+        assert_eq!(
+            extracted.payload["items"][0]["images"][0],
+            "https://cdn.example.test/a.jpg"
+        );
+        assert!(
+            extracted
+                .query_keys
+                .iter()
+                .any(|k| k == "keyword" || k == "minPrice")
+        );
+
+        let detail = r#"<html><head><meta property="og:title" content="Sea view"/><meta property="og:image" content="https://cdn.example.test/og.jpg"/><script type="application/ld+json">{"@type":"RealEstateListing","name":"Sea view","url":"https://example.test/listing/L1","image":["https://cdn.example.test/1.jpg","https://cdn.example.test/2.jpg"],"description":"Bright unit","offers":{"price":5200,"availability":"https://schema.org/InStock"},"floorSize":{"value":880}}</script></head></html>"#;
+        let got = extract_ssr_page_json(detail).unwrap();
+        assert_eq!(got.payload["item"]["description"], "Bright unit");
+        assert_eq!(got.payload["item"]["price"], 5200);
+        assert!(got.payload["item"]["images"].as_array().unwrap().len() >= 2);
+
+        let cards = r#"<html><body><a href="https://www.era.com.sg/listing/1553-sea-view"><img src="https://cdn.example.test/sea.jpg" alt="Sea view apartment"></a></body></html>"#;
+        let html_cards = extract_ssr_page_json(cards).unwrap();
+        assert_eq!(
+            html_cards.payload["items"][0]["images"][0],
+            "https://cdn.example.test/sea.jpg"
+        );
+        assert_eq!(
+            html_cards.payload["items"][0]["image_alt"],
+            "Sea view apartment"
+        );
+
+        let detail_with_links = r#"<html><body><a href="https://www.era.com.sg/listing/1553-sea-view">listing</a><a href="https://www.era.com.sg/markdown/listing/1553-sea-view">markdown</a><script type="application/ld+json">{"@type":"RealEstateListing","name":"Sea view","url":"https://www.era.com.sg/listing/1553-sea-view","image":["https://cdn.example.test/1.jpg"],"description":"Bright unit","offers":{"price":5200}}</script></body></html>"#;
+        let detail_got = extract_ssr_page_json(detail_with_links).unwrap();
+        assert_eq!(detail_got.kind, "detail");
+        assert_eq!(detail_got.payload["item"]["name"], "Sea view");
+        assert_eq!(detail_got.payload["item"]["price"], 5200);
+        assert_eq!(
+            detail_got.payload["item"]["images"][0],
+            "https://cdn.example.test/1.jpg"
+        );
+    }
+
+    #[test]
+    fn json_api_listings_unwrap_nested_photos_and_detail_template() {
+        let body = r#"{"data":{"sections":[{"listings":[{"id":"abc","listing_url":"/rent/property/abc","photo_url":"https://cdn.example.test/p.jpg","photos":[{"url":"https://cdn.example.test/p2.jpg"}],"attributes":{"price":3800,"bedrooms":2,"bathrooms":1,"area_size":646}}]}]}}"#;
+        let extracted = extract_json_api_payload(body).unwrap();
+        assert_eq!(extracted.payload["items"][0]["price"], 3800);
+        assert_eq!(extracted.payload["items"][0]["bedrooms"], 2);
+        let images = extracted.payload["items"][0]["images"].as_array().unwrap();
+        assert!(images.iter().any(|v| v == "https://cdn.example.test/p.jpg"));
+        let urls = listing_urls_from_payload(&extracted.payload);
+        assert_eq!(
+            infer_listing_detail_template(&urls).as_deref(),
+            Some("/rent/property/{id}")
+        );
+        assert_eq!(
+            infer_listing_detail_template(&[
+                "/listing/apartment-condo/sea-view/m_1".to_string(),
+                "/listing/apartment-condo/city/m_2".to_string(),
+            ])
+            .as_deref(),
+            Some("/listing/apartment-condo/{listing_path}")
+        );
     }
 
     #[test]

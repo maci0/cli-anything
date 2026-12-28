@@ -8,7 +8,8 @@
 //! and synthesizes a deterministic `clispec` v0.3-conformant [`SynthesisBundle`].
 
 use crate::cdp::{
-    HydrationExtraction, SsrPageExtraction, extract_ssr_page_json, extract_web_hydration,
+    HydrationExtraction, SsrPageExtraction, extract_json_api_payload, extract_ssr_page_json,
+    extract_web_hydration, infer_listing_detail_template, listing_urls_from_payload,
 };
 use crate::fuse::fuse_specs;
 use crate::html_forms::{
@@ -1287,7 +1288,7 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
 
     let html_resp = fetcher.fetch(
         entry_url,
-        Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+        Some("text/html,application/xhtml+xml,application/json,application/xml;q=0.9,*/*;q=0.8"),
         crawl_cfg.max_bundle_bytes,
         remaining_timeout_secs(),
     )?;
@@ -1457,7 +1458,25 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     // EdgeProp listing pages are reachable as HTML while `/listing/_next/static/*` chunks 403.
     let mut ssr_pages = Vec::new();
     for (page_url, page_html) in &pages {
-        if let Some(extraction) = extract_ssr_page_json(page_html)
+        let extraction = extract_ssr_page_json(page_html).or_else(|| {
+            extract_json_api_payload(page_html).map(|mut extracted| {
+                if let Ok(parsed) = url::Url::parse(page_url) {
+                    let mut keys: BTreeSet<String> = extracted.query_keys.into_iter().collect();
+                    for (k, _) in parsed.query_pairs() {
+                        if !k.is_empty()
+                            && k.len() <= 64
+                            && k.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            keys.insert(k.into_owned());
+                        }
+                    }
+                    extracted.query_keys = keys.into_iter().collect();
+                }
+                extracted
+            })
+        });
+        if let Some(extraction) = extraction
             && let Ok(parsed) = url::Url::parse(page_url)
         {
             let path = parsed.path().to_string();
@@ -1471,6 +1490,15 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
                     clean_path.clone(),
                     format!("html:ssr-{}", extraction.kind),
                 );
+                let urls = listing_urls_from_payload(&extraction.payload);
+                if let Some(template) = infer_listing_detail_template(&urls) {
+                    record_candidate(
+                        &mut endpoint_map,
+                        "GET",
+                        template,
+                        "html:ssr-detail".to_string(),
+                    );
+                }
                 ssr_pages.push(SsrPageCapture {
                     url: page_url.clone(),
                     path: clean_path,
@@ -3920,6 +3948,11 @@ const RESERVED_FLAGS: &[&str] = &[
     "--read-only",
     "--help",
     "--version",
+    "--plain",
+    "--no-color",
+    "--images",
+    "--kitty-images",
+    "--cookie-jar",
     "--limit",
     "--offset",
     "--cursor",
@@ -4336,6 +4369,17 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
         };
         let destructive = method == "DELETE";
         let mut params = extract_web_path_params(&path_template);
+        if cand.call_site == "html:ssr-detail" {
+            for param in &mut params {
+                if param.location == ParamLocation::Path {
+                    param.cli_flag = param.name.clone();
+                    param.description = Some(format!(
+                        "Listing {} as an id, path, or absolute URL",
+                        param.name
+                    ));
+                }
+            }
+        }
         if let Some(shape) = shape {
             append_shape_params(shape, &mut params);
         }
@@ -6787,6 +6831,25 @@ const cross="https://api.acme.test/v1/status";
         assert!(ep.params.iter().any(|p| p.cli_flag == "--keyword"));
         assert!(ep.output_fields.iter().any(|f| f.name == "title"));
         assert!(
+            ep.output_fields
+                .iter()
+                .any(|f| f.name == "images" || f.name == "url")
+        );
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path.ends_with(" get") && e.path_template.contains('{')),
+            "expected listing detail get command, endpoints={:?}",
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .map(|e| (&e.command_path, &e.path_template))
+                .collect::<Vec<_>>()
+        );
+        assert!(
             bundle
                 .target
                 .unknowns
@@ -6833,6 +6896,72 @@ const cross="https://api.acme.test/v1/status";
         assert!(ep.params.iter().any(|p| p.cli_flag == "--listing-type"
             || p.cli_flag == "--keyword"
             || p.cli_flag == "--min-price"));
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path == "listing get"),
+            "endpoints={:?}",
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .map(|e| e.command_path.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn json_api_search_listings_synthesize_from_public_json_url() {
+        let body = include_str!("../../../fixtures/sg-rentals/99co-search-listings.json");
+        let mut fetcher = MockWebFetcher::new();
+        fetcher.insert_ok(
+            "https://www.99.co/api/v10/web/search/listings?listing_type=rent",
+            "application/json",
+            body,
+        );
+        let bundle = synthesize_from_web_url_with(
+            "ninetynine",
+            "https://www.99.co/api/v10/web/search/listings?listing_type=rent",
+            &WebFrontendOptions::default(),
+            PolicyMode::CleanRoom,
+            &fetcher,
+        )
+        .unwrap();
+        let ep = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/api/v10/web/search/listings")
+            .unwrap();
+        assert!(ep.params.iter().any(|p| p.cli_flag == "--listing-type"));
+        assert!(
+            ep.output_fields
+                .iter()
+                .any(|f| f.name == "price" || f.name == "images")
+        );
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.path_template.contains("/singapore/rent/property/")),
+            "endpoints={:?}",
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .map(|e| e.path_template.as_str())
+                .collect::<Vec<_>>()
+        );
+        let clispec = compile_target_to_clispec(&bundle.target);
+        let score = validate_clispec(&clispec);
+        assert!(
+            score.valid && score.score == 100,
+            "findings={:?}",
+            score.findings
+        );
     }
 
     #[test]

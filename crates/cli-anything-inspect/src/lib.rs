@@ -16,8 +16,9 @@ pub mod taint;
 pub mod web_frontend;
 
 pub use cdp::{
-    HydrationExtraction, SsrPageExtraction, extract_html_document_payload, extract_next_data_value,
-    extract_ssr_page_json, extract_web_hydration,
+    HydrationExtraction, SsrPageExtraction, extract_html_document_payload, extract_json_api_payload,
+    extract_next_data_value, extract_ssr_page_json, extract_web_hydration,
+    infer_listing_detail_template, listing_urls_from_payload, normalize_listing_json,
 };
 pub use desktop::{
     AsarReport, MacosAppReport, NativeBinaryReport, PersistedFormatReport,
@@ -1112,6 +1113,49 @@ pub fn synthesize_from_har(
             output_fields,
             media_type: None,
             evidence_ids: vec![ev_id],
+        });
+    }
+
+    let mut listing_urls = Vec::new();
+    for ex in &exchanges {
+        if let Some(payload) = response_json_value(ex) {
+            listing_urls.extend(listing_urls_from_payload(&payload));
+        }
+    }
+    if let Some(template) = infer_listing_detail_template(&listing_urls)
+        && !endpoints.iter().any(|e| e.path_template == template)
+    {
+        let command_path = derive_command_path("GET", &template);
+        let mut params = Vec::new();
+        for seg in template.split('/') {
+            if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                params.push(ParamSpec {
+                    default: None,
+                    name: inner.to_string(),
+                    cli_flag: inner.to_string(),
+                    location: ParamLocation::Path,
+                    param_type: "string".to_string(),
+                    required: true,
+                    description: Some(format!("Listing {inner} as an id, path, or absolute URL")),
+                });
+            }
+        }
+        endpoints.push(EndpointSpec {
+            command_path: command_path.clone(),
+            description: format!("{} {}", describe_verb(&command_path), template),
+            method: "GET".to_string(),
+            path_template: template,
+            effects: Effects::ReadOnly,
+            output_kind: OutputKind::Data,
+            cardinality: Some(Cardinality::Single),
+            pagination: None,
+            destructive: false,
+            idempotency_header: None,
+            static_headers: Vec::new(),
+            params,
+            output_fields: Vec::new(),
+            media_type: None,
+            evidence_ids: Vec::new(),
         });
     }
 
@@ -2869,9 +2913,15 @@ pub(crate) fn infer_output_fields(group: &[&WireExchange]) -> Vec<OutputField> {
 
 fn response_json_value(ex: &WireExchange) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
     match &ex.response.body {
-        WireBody::Json { value, .. } => Some(std::borrow::Cow::Borrowed(value)),
+        WireBody::Json { value, .. } => Some(std::borrow::Cow::Owned(normalize_listing_json(
+            value.clone(),
+        ))),
         WireBody::Text { text, .. } => extract_ssr_page_json(text)
-            .map(|extracted| std::borrow::Cow::Owned(extracted.payload)),
+            .map(|extracted| std::borrow::Cow::Owned(extracted.payload))
+            .or_else(|| {
+                extract_json_api_payload(text)
+                    .map(|extracted| std::borrow::Cow::Owned(extracted.payload))
+            }),
         _ => None,
     }
 }
@@ -9211,8 +9261,12 @@ paths:
 
         let era = include_str!("../../../fixtures/sg-rentals/era-rent.html");
         let ld = extract_ssr_page_json(era).unwrap();
-        assert_eq!(ld.kind, "json_ld");
+        assert_eq!(ld.kind, "rsc");
         assert_eq!(ld.payload["items"][0]["name"], "Sea view apartment");
+        assert_eq!(
+            ld.payload["items"][0]["images"][0],
+            "https://cdn.era.com.sg/sea-view.jpg"
+        );
         assert!(ld.query_keys.iter().any(|k| k == "listingType" || k == "keyword"));
     }
 
@@ -9230,6 +9284,14 @@ paths:
         assert!(ep.params.iter().any(|p| p.cli_flag == "--keyword"));
         assert!(ep.output_fields.iter().any(|f| f.name == "title"));
         assert_eq!(ep.cardinality, Some(Cardinality::Unbounded));
+        assert!(
+            bundle
+                .target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path.ends_with(" get")),
+            "HAR listing URLs must infer a detail get command"
+        );
 
         let era_har = include_str!("../../../fixtures/sg-rentals/era-rent.har");
         let era = synthesize_from_har("era", "era-rent.har", era_har, PolicyMode::CleanRoom).unwrap();
@@ -9240,6 +9302,13 @@ paths:
             .find(|e| e.path_template == "/property-for-rent")
             .unwrap();
         assert!(era_ep.output_fields.iter().any(|f| f.name == "url" || f.name == "name"));
+        assert!(
+            era.target
+                .endpoints
+                .iter()
+                .any(|e| e.command_path == "listing get"),
+            "ERA HAR listing URLs must infer listing get"
+        );
     }
 
     #[test]

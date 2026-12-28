@@ -16,6 +16,11 @@ const RESERVED_GLOBAL_FLAGS: &[&str] = &[
     "read-only",
     "max-bytes",
     "record-har",
+    "plain",
+    "no-color",
+    "images",
+    "kitty-images",
+    "cookie-jar",
     "help",
     "version",
 ];
@@ -81,6 +86,61 @@ pub fn enrich_clispec_in_place(target: &TargetSpec, spec: &mut CliSpecDocument) 
             default: None,
             description: "Record redacted HTTP request/response exchanges to a HAR 1.2 file"
                 .to_string(),
+        });
+    }
+    if !spec.global_args.iter().any(|g| g.name == "--plain") {
+        spec.global_args.push(GlobalArg {
+            name: "--plain".to_string(),
+            short: None,
+            arg_type: "boolean".to_string(),
+            enum_values: Vec::new(),
+            default: Some(serde_json::json!(false)),
+            description: "Linear plain-text output without tables or ANSI escapes".to_string(),
+        });
+    }
+    if !spec.global_args.iter().any(|g| g.name == "--no-color") {
+        spec.global_args.push(GlobalArg {
+            name: "--no-color".to_string(),
+            short: None,
+            arg_type: "boolean".to_string(),
+            enum_values: Vec::new(),
+            default: Some(serde_json::json!(false)),
+            description: "Disable ANSI color and table formatting; also honored via NO_COLOR"
+                .to_string(),
+        });
+    }
+    if !spec.global_args.iter().any(|g| g.name == "--images") {
+        spec.global_args.push(GlobalArg {
+            name: "--images".to_string(),
+            short: None,
+            arg_type: "string".to_string(),
+            enum_values: vec!["off".to_string(), "kitty".to_string()],
+            default: Some(serde_json::json!("off")),
+            description: "Listing photo rendering; kitty emits Kitty graphics only when requested"
+                .to_string(),
+        });
+    }
+    if !spec.global_args.iter().any(|g| g.name == "--kitty-images") {
+        spec.global_args.push(GlobalArg {
+            name: "--kitty-images".to_string(),
+            short: None,
+            arg_type: "boolean".to_string(),
+            enum_values: Vec::new(),
+            default: Some(serde_json::json!(false)),
+            description: "Alias for --images kitty; never implied by TTY, JSON, or plain modes"
+                .to_string(),
+        });
+    }
+    if !spec.global_args.iter().any(|g| g.name == "--cookie-jar") {
+        spec.global_args.push(GlobalArg {
+            name: "--cookie-jar".to_string(),
+            short: None,
+            arg_type: "string".to_string(),
+            enum_values: Vec::new(),
+            default: None,
+            description:
+                "Path to a Netscape cookies.txt or session config; cookie values stay off argv"
+                    .to_string(),
         });
     }
 
@@ -383,6 +443,8 @@ rustls = {{ version = "0.23", default-features = false, features = ["aws_lc_rs",
 flate2 = "1"
 rustls-native-certs = "0.8"
 serde_json = {{ version = "1", features = ["preserve_order", "float_roundtrip"] }}
+jpeg-decoder = "0.3"
+image-webp = "0.2"
 {extra_deps}
 [lints.rust]
 unsafe_code = "forbid"
@@ -842,6 +904,8 @@ pub(crate) fn render_generated_main_rs_head_with_json(
     let base_url_env_lit = rust_str_lit(&format!("{env_prefix}_BASE_URL"));
     let read_only_env_lit = rust_str_lit(&format!("{env_prefix}_READ_ONLY"));
     let record_har_env_lit = rust_str_lit(&format!("{env_prefix}_RECORD_HAR"));
+    let cookie_env_lit = rust_str_lit(&format!("{env_prefix}_COOKIE"));
+    let cookie_jar_env_lit = rust_str_lit(&format!("{env_prefix}_COOKIE_JAR"));
     let test_clock_env_lit = rust_str_lit(&format!("{env_prefix}_TEST_CLOCK"));
     let test_rng_seed_env_lit = rust_str_lit(&format!("{env_prefix}_TEST_RNG_SEED"));
     let primary_auth_env_lit = rust_str_lit(&primary_auth_env);
@@ -875,6 +939,8 @@ const DEFAULT_BASE_URL: &str = {base_url_lit};
 const BASE_URL_ENV: &str = {base_url_env_lit};
 const READ_ONLY_ENV: &str = {read_only_env_lit};
 const RECORD_HAR_ENV: &str = {record_har_env_lit};
+const COOKIE_ENV: &str = {cookie_env_lit};
+const COOKIE_JAR_ENV: &str = {cookie_jar_env_lit};
 const TEST_CLOCK_ENV: &str = {test_clock_env_lit};
 const TEST_RNG_SEED_ENV: &str = {test_rng_seed_env_lit};
 #[allow(dead_code)]
@@ -949,6 +1015,26 @@ struct Cli {{
     #[arg(long = "record-har", global = true)]
     record_har: Option<String>,
 
+    /// Linear plain-text output without tables or ANSI escapes
+    #[arg(long = "plain", global = true)]
+    plain: bool,
+
+    /// Disable ANSI color and table formatting
+    #[arg(long = "no-color", global = true)]
+    no_color: bool,
+
+    /// Listing photo rendering: off (default) or kitty
+    #[arg(long = "images", global = true, value_enum, default_value_t = runtime::ImageMode::Off)]
+    images: runtime::ImageMode,
+
+    /// Alias for --images kitty
+    #[arg(long = "kitty-images", global = true)]
+    kitty_images: bool,
+
+    /// Path to a Netscape cookies.txt or session config; cookie values stay off argv
+    #[arg(long = "cookie-jar", global = true)]
+    cookie_jar: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }}
@@ -962,6 +1048,10 @@ struct GlobalOpts {{
     read_only: bool,
     max_bytes: usize,
     max_bytes_explicit: Option<usize>,
+    #[allow(dead_code)]
+    plain: bool,
+    #[allow(dead_code)]
+    kitty_images: bool,
 }}
 
 #[derive(Debug, Subcommand)]
@@ -1037,13 +1127,27 @@ fn run_main() {{
         }}
     }};
 
+    if cli.plain && (cli.json_flag || matches!(cli.output, runtime::OutputFormat::Json | runtime::OutputFormat::Ndjson | runtime::OutputFormat::Yaml | runtime::OutputFormat::Toon)) {{
+        let err = runtime::CliError::new(
+            runtime::ErrorKind::Usage,
+            "--plain cannot be combined with structured output formats".to_string(),
+        )
+        .with_hint("Use --plain or -o text for linear text, or --json for structured output");
+        runtime::emit_error(&err, runtime::ResolvedFormat::Json);
+        std::process::exit(err.exit_code());
+    }}
+    let kitty_images = cli.kitty_images || matches!(cli.images, runtime::ImageMode::Kitty);
+    runtime::set_output_prefs(cli.plain, cli.no_color, kitty_images);
+    runtime::set_cookie_jar_path(cli.cookie_jar.as_deref());
     let global_opts = GlobalOpts {{
-        format: runtime::resolve_format(cli.output, cli.json_flag),
+        format: runtime::resolve_format(cli.output, cli.json_flag, cli.plain),
         quiet: cli.quiet,
         no_input: cli.no_input,
         read_only: cli.read_only || runtime::is_truthy_env(READ_ONLY_ENV),
         max_bytes: cli.max_bytes.unwrap_or(65536),
         max_bytes_explicit: cli.max_bytes,
+        plain: cli.plain,
+        kitty_images,
     }};
     let global = &global_opts;
 
@@ -1346,11 +1450,12 @@ mod runtime {
     use clap::ValueEnum;
     use serde_json::{Map, Value, json};
     use std::fs::{self, OpenOptions};
-    use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+    use std::io::{BufRead, BufReader, Cursor, IsTerminal, Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1361,6 +1466,182 @@ mod runtime {
         Ndjson,
         Yaml,
         Toon,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+    pub enum ImageMode {
+        Off,
+        Kitty,
+    }
+
+    static PLAIN_OUTPUT: AtomicBool = AtomicBool::new(false);
+    static NO_COLOR_FLAG: AtomicBool = AtomicBool::new(false);
+    static KITTY_IMAGES: AtomicBool = AtomicBool::new(false);
+    static COOKIE_JAR_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+    pub fn set_output_prefs(plain: bool, no_color: bool, kitty_images: bool) {
+        PLAIN_OUTPUT.store(plain, Ordering::Relaxed);
+        NO_COLOR_FLAG.store(no_color, Ordering::Relaxed);
+        KITTY_IMAGES.store(kitty_images, Ordering::Relaxed);
+    }
+
+    pub fn set_cookie_jar_path(path: Option<&str>) {
+        if let Ok(mut slot) = COOKIE_JAR_PATH.lock() {
+            *slot = path.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        }
+    }
+
+    pub fn apply_user_session_cookies(
+        cookies: &mut Vec<String>,
+        base_url: &str,
+        cookie_env: &str,
+        cookie_jar_env: &str,
+    ) -> Result<(), CliError> {
+        if let Some(header) = std::env::var(cookie_env)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            && !cookies.iter().any(|c| c == &header)
+        {
+            cookies.push(header);
+        }
+        let jar_path = COOKIE_JAR_PATH
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                std::env::var(cookie_jar_env)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(path) = jar_path else {
+            return Ok(());
+        };
+        let text = fs::read_to_string(&path).map_err(|e| {
+            CliError::new(
+                ErrorKind::Usage,
+                format!("failed reading cookie jar '{path}': {e}"),
+            )
+            .with_hint("Pass --cookie-jar with a Netscape cookies.txt or session config you exported yourself")
+        })?;
+        let host = cookie_request_host(base_url);
+        for pair in parse_cookie_jar_text(&text, &host) {
+            if !cookies.iter().any(|c| c == &pair) {
+                cookies.push(pair);
+            }
+        }
+        Ok(())
+    }
+
+    fn cookie_request_host(base_url: &str) -> String {
+        let rest = base_url
+            .split("://")
+            .nth(1)
+            .unwrap_or(base_url);
+        rest.split('/')
+            .next()
+            .unwrap_or(rest)
+            .split(':')
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+    }
+
+    fn parse_cookie_jar_text(text: &str, host: &str) -> Vec<String> {
+        let trimmed = text.trim();
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            return parse_session_config(&val, host);
+        }
+        let netscape = parse_netscape_cookies(text, host);
+        if !netscape.is_empty() {
+            return netscape;
+        }
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.contains('=') {
+                out.push(line.trim_start_matches("Cookie:").trim().to_string());
+            }
+        }
+        out
+    }
+
+    fn parse_session_config(val: &Value, host: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(cookie) = val
+            .get("cookie")
+            .or_else(|| val.get("cookies"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(cookie.to_string());
+        }
+        if let Some(headers) = val.get("headers").and_then(Value::as_object)
+            && let Some(cookie) = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .and_then(|(_, v)| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.push(cookie.to_string());
+        }
+        if let Some(nested) = val.get("cookie_jar").and_then(Value::as_str)
+            && let Ok(text) = fs::read_to_string(nested)
+        {
+            out.extend(parse_cookie_jar_text(&text, host));
+        }
+        out
+    }
+
+    fn parse_netscape_cookies(text: &str, host: &str) -> Vec<String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        for raw in text.lines() {
+            let mut line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+                line = rest;
+            } else if line.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            let domain = cols[0].trim().trim_start_matches('.').to_ascii_lowercase();
+            let include_sub = cols[1].eq_ignore_ascii_case("TRUE");
+            let expires = cols[4].parse::<u64>().unwrap_or(0);
+            if expires > 0 && expires < now {
+                continue;
+            }
+            let name = cols[5].trim();
+            let value = cols[6].trim();
+            if name.is_empty() {
+                continue;
+            }
+            let host_ok = host == domain
+                || (include_sub && host.ends_with(&format!(".{domain}")))
+                || host.ends_with(&format!(".{domain}"));
+            if host_ok {
+                out.push(format!("{name}={value}"));
+            }
+        }
+        out
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1379,9 +1660,12 @@ mod runtime {
         Done,
     }
 
-    pub fn resolve_format(output: OutputFormat, json_flag: bool) -> ResolvedFormat {
+    pub fn resolve_format(output: OutputFormat, json_flag: bool, plain_flag: bool) -> ResolvedFormat {
         if json_flag {
             return ResolvedFormat::Json;
+        }
+        if plain_flag {
+            return ResolvedFormat::Text;
         }
         match output {
             OutputFormat::Auto => {
@@ -1469,7 +1753,10 @@ mod runtime {
             }
             idx += 1;
         }
-        resolve_format(OutputFormat::Auto, false)
+        if args.iter().any(|a| a == "--plain") {
+            return ResolvedFormat::Text;
+        }
+        resolve_format(OutputFormat::Auto, false, false)
     }
 
     fn parse_format_str(s: &str) -> ResolvedFormat {
@@ -1479,7 +1766,7 @@ mod runtime {
             "ndjson" => ResolvedFormat::Ndjson,
             "yaml" => ResolvedFormat::Yaml,
             "toon" => ResolvedFormat::Toon,
-            _ => resolve_format(OutputFormat::Auto, false),
+            _ => resolve_format(OutputFormat::Auto, false, false),
         }
     }
 
@@ -1711,7 +1998,14 @@ mod runtime {
                 println!("{}", render_toon(val));
             }
             ResolvedFormat::Text => {
-                println!("{}", render_text(val));
+                if linear_text_enabled() {
+                    println!("{}", render_plain(val));
+                } else {
+                    println!("{}", render_text(val));
+                }
+                if KITTY_IMAGES.load(Ordering::Relaxed) {
+                    emit_kitty_images(val)?;
+                }
             }
         }
         Ok(())
@@ -1813,6 +2107,119 @@ mod runtime {
             out.push(line);
         }
         out.join("\n")
+    }
+
+    fn linear_text_enabled() -> bool {
+        PLAIN_OUTPUT.load(Ordering::Relaxed)
+            || NO_COLOR_FLAG.load(Ordering::Relaxed)
+            || std::env::var_os("NO_COLOR").is_some()
+            || !std::io::stdout().is_terminal()
+            || std::env::var("TERM").ok().is_some_and(|t| t == "dumb")
+    }
+
+    fn render_plain(val: &Value) -> String {
+        let mut lines = Vec::new();
+        render_plain_value(val, None, &mut lines);
+        if lines.is_empty() {
+            "(empty)".to_string()
+        } else {
+            lines.join("\n")
+        }
+    }
+
+    fn render_plain_value(val: &Value, prefix: Option<&str>, lines: &mut Vec<String>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(items) = map.get("items").and_then(Value::as_array) {
+                    if items.is_empty() {
+                        lines.push("items: (empty)".to_string());
+                    }
+                    for (idx, item) in items.iter().enumerate() {
+                        lines.push(format!("listing {}", idx + 1));
+                        render_plain_value(item, None, lines);
+                    }
+                    for (k, v) in map {
+                        if k != "items" {
+                            render_plain_field(k, v, lines);
+                        }
+                    }
+                    return;
+                }
+                if let Some(item) = map.get("item") {
+                    lines.push("listing 1".to_string());
+                    render_plain_value(item, None, lines);
+                    for (k, v) in map {
+                        if k != "item" && k != "items" {
+                            render_plain_field(k, v, lines);
+                        }
+                    }
+                    return;
+                }
+                for (k, v) in map {
+                    if k == "image" && map.contains_key("images") {
+                        continue;
+                    }
+                    let key = match prefix {
+                        Some(p) => format!("{p}.{k}"),
+                        None => k.clone(),
+                    };
+                    render_plain_field(&key, v, lines);
+                }
+            }
+            Value::Array(arr) => {
+                if arr.iter().all(|v| v.is_object()) {
+                    for (idx, item) in arr.iter().enumerate() {
+                        lines.push(format!("listing {}", idx + 1));
+                        render_plain_value(item, None, lines);
+                    }
+                } else {
+                    for (idx, item) in arr.iter().enumerate() {
+                        let key = match prefix {
+                            Some(p) => format!("{p}[{}]", idx + 1),
+                            None => format!("item {}", idx + 1),
+                        };
+                        render_plain_field(&key, item, lines);
+                    }
+                }
+            }
+            other => {
+                let text = scalar_text(other);
+                match prefix {
+                    Some(p) => lines.push(format!("{p}: {text}")),
+                    None => lines.push(text),
+                }
+            }
+        }
+    }
+
+    fn render_plain_field(key: &str, val: &Value, lines: &mut Vec<String>) {
+        match val {
+            Value::Array(arr) if key == "images" || key == "image" || key.ends_with(".images") => {
+                for item in arr {
+                    if let Some(url) = item.as_str() {
+                        lines.push(format!("image: {url}"));
+                    } else if let Some(obj) = item.as_object() {
+                        let url = obj
+                            .get("url")
+                            .or_else(|| obj.get("src"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let alt = obj
+                            .get("alt")
+                            .or_else(|| obj.get("caption"))
+                            .or_else(|| obj.get("title"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        lines.push(format!("image: {url}"));
+                        if !alt.is_empty() {
+                            lines.push(format!("image_alt: {alt}"));
+                        }
+                    }
+                }
+            }
+            Value::Object(_) | Value::Array(_) => render_plain_value(val, Some(key), lines),
+            other => lines.push(format!("{key}: {}", scalar_text(other))),
+        }
     }
 
     fn render_toon(val: &Value) -> String {
@@ -1936,12 +2343,29 @@ mod runtime {
         }
     }
 
+    fn strip_plain_html(input: &str) -> String {
+        if !input.contains('<') {
+            return input.to_string();
+        }
+        let mut out = String::new();
+        let mut in_tag = false;
+        for ch in input.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     fn scalar_text(v: &Value) -> String {
         match v {
             Value::Null => "null".to_string(),
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => n.to_string(),
-            Value::String(s) => s.clone(),
+            Value::String(s) => strip_plain_html(s),
             other => serde_json::to_string(other).unwrap_or_default(),
         }
     }
@@ -2008,6 +2432,34 @@ mod runtime {
             }
         }
         out
+    }
+
+    pub fn apply_path_or_url(template: &str, name: &str, value: &str) -> String {
+        let trimmed = value.trim();
+        if let Some(path) = absolute_url_path(trimmed) {
+            return path;
+        }
+        if trimmed.starts_with('/') {
+            return trimmed.to_string();
+        }
+        let encoded = if trimmed.contains('/') {
+            trimmed
+                .split('/')
+                .map(percent_encode)
+                .collect::<Vec<_>>()
+                .join("/")
+        } else {
+            percent_encode(trimmed)
+        };
+        template.replace(&format!("{{{name}}}"), &encoded)
+    }
+
+    fn absolute_url_path(value: &str) -> Option<String> {
+        let rest = value
+            .strip_prefix("https://")
+            .or_else(|| value.strip_prefix("http://"))?;
+        let path = rest.find('/').map(|idx| &rest[idx..]).unwrap_or("/");
+        Some(path.to_string())
     }
 
     pub fn base64_encode(input: &[u8]) -> String {
@@ -2926,6 +3378,13 @@ mod runtime {
         {
             wire.push_str("Accept: application/json, text/html;q=0.9, */*;q=0.8\r\n");
         }
+        if !req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
+        {
+            wire.push_str("Accept-Language: en\r\n");
+        }
         for (k, v) in &req.headers {
             wire.push_str(&format!("{}: {}\r\n", strip_crlf(k), strip_crlf(v)));
         }
@@ -3288,7 +3747,7 @@ mod runtime {
             return json!({"ok": true, "status": status});
         }
         if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
-            return parsed;
+            return normalize_listing_json(parsed);
         }
         let text = String::from_utf8_lossy(body);
         if let Some(ssr) = extract_ssr_html_json(&text) {
@@ -3314,12 +3773,26 @@ mod runtime {
                 if let Some(query) = next.get("query").cloned() {
                     out.insert("query".to_string(), query);
                 }
-                if let Some(items) = listing_array_from_page_props(&page_props) {
+                let mut items = listing_array_from_page_props(&page_props).unwrap_or_default();
+                merge_runtime_listings(&mut items, extract_listing_json_ld_items(html));
+                merge_runtime_listings(&mut items, extract_rsc_listing_cards(html));
+                merge_runtime_listings(&mut items, extract_html_listing_cards(html));
+                items = prefer_json_ld_detail(html, items);
+                if items.is_empty()
+                    && let Some(detail) = extract_detail_listing(html)
+                {
+                    items.push(detail);
+                }
+                if !items.is_empty() {
+                    let items: Vec<Value> = items.into_iter().map(normalize_listing_record).collect();
                     let total = page_props
                         .get("listingCounter")
                         .cloned()
                         .or_else(|| page_props.get("total").cloned())
                         .unwrap_or_else(|| json!(items.len()));
+                    if items.len() == 1 {
+                        out.insert("item".to_string(), items[0].clone());
+                    }
                     out.insert("items".to_string(), Value::Array(items));
                     out.insert("total".to_string(), total);
                 }
@@ -3327,11 +3800,27 @@ mod runtime {
                 return Some(Value::Object(out));
             }
         }
-        let items = extract_listing_json_ld_items(html);
-        if !items.is_empty() {
-            return Some(json!({"items": items, "total": items.len()}));
+        let mut items = extract_listing_json_ld_items(html);
+        merge_runtime_listings(&mut items, extract_rsc_listing_cards(html));
+        merge_runtime_listings(&mut items, extract_html_listing_cards(html));
+        items = prefer_json_ld_detail(html, items);
+        if items.is_empty()
+            && let Some(detail) = extract_detail_listing(html)
+        {
+            items.push(detail);
         }
-        extract_html_document_json(html)
+        if items.is_empty() {
+            extract_html_document_json(html)
+        } else {
+            let items: Vec<Value> = items.into_iter().map(normalize_listing_record).collect();
+            let mut out = Map::new();
+            if items.len() == 1 {
+                out.insert("item".to_string(), items[0].clone());
+            }
+            out.insert("total".to_string(), json!(items.len()));
+            out.insert("items".to_string(), Value::Array(items));
+            Some(Value::Object(out))
+        }
     }
 
     fn strip_html_tags(raw: &str) -> String {
@@ -3440,6 +3929,616 @@ mod runtime {
         Some(Value::Object(out))
     }
 
+    fn normalize_listing_json(value: Value) -> Value {
+        if let Some(items) = listing_array_from_json(&value) {
+            let items: Vec<Value> = items.into_iter().map(normalize_listing_record).collect();
+            let mut out = match value {
+                Value::Object(map) => map,
+                other => {
+                    let mut map = Map::new();
+                    map.insert("data".to_string(), other);
+                    map
+                }
+            };
+            let total = out
+                .get("total")
+                .cloned()
+                .or_else(|| out.get("listingCounter").cloned())
+                .unwrap_or_else(|| json!(items.len()));
+            out.insert("items".to_string(), Value::Array(items.clone()));
+            out.insert("total".to_string(), total);
+            if items.len() == 1 {
+                out.insert("item".to_string(), items[0].clone());
+            }
+            return Value::Object(out);
+        }
+        if value.as_object().is_some_and(looks_like_listing_object) {
+            let item = normalize_listing_record(value);
+            return json!({"item": item, "items": [item], "total": 1});
+        }
+        value
+    }
+
+    fn listing_array_from_json(value: &Value) -> Option<Vec<Value>> {
+        if let Some(arr) = value.as_array()
+            && listing_array_is_usable(arr)
+        {
+            return Some(arr.clone());
+        }
+        listing_array_from_page_props(value).or_else(|| find_nested_listing_array(value, 0))
+    }
+
+    fn looks_like_listing_object(obj: &Map<String, Value>) -> bool {
+        obj.contains_key("asking_price")
+            || obj.contains_key("askingPrice")
+            || obj.contains_key("listing_id")
+            || obj.contains_key("listingId")
+            || obj.contains_key("listing_url")
+            || obj.contains_key("asset_id")
+            || obj.contains_key("project_name")
+            || obj.contains_key("photo_url")
+            || obj.contains_key("photos")
+            || ((obj.contains_key("title") || obj.contains_key("name"))
+                && (obj.contains_key("id")
+                    || obj
+                        .get("url")
+                        .or_else(|| obj.get("href"))
+                        .and_then(Value::as_str)
+                        .is_some_and(looks_like_listing_url)))
+            || (obj.contains_key("name")
+                && (obj.contains_key("image") || obj.contains_key("offers") || obj.contains_key("price")))
+    }
+
+    fn looks_like_listing_url(url: &str) -> bool {
+        let lower = url.to_ascii_lowercase();
+        lower.contains("/listing/")
+            || lower.starts_with("listing/")
+            || lower.contains("/property/")
+            || lower.starts_with("property/")
+            || lower.contains("/rent")
+            || lower.contains("/sale")
+    }
+
+    fn normalize_listing_record(mut item: Value) -> Value {
+        let Some(map) = item.as_object_mut() else {
+            return item;
+        };
+        if !map.contains_key("url")
+            && let Some(url) = map.get("href").or_else(|| map.get("listing_url")).cloned()
+        {
+            map.insert("url".to_string(), url);
+        }
+        if let Some(attrs) = map.get("attributes").and_then(Value::as_object).cloned() {
+            for key in ["price", "bedrooms", "bathrooms", "area_size", "area_size_formatted"] {
+                if !map.contains_key(key)
+                    && let Some(v) = attrs.get(key).cloned()
+                {
+                    map.insert(key.to_string(), v);
+                }
+            }
+        }
+        if let Some(offers) = map.get("offers").cloned()
+            && !map.contains_key("price")
+            && let Some(price) = offers.get("price").cloned()
+        {
+            map.insert("price".to_string(), price);
+        }
+        let images = collect_media_urls(map);
+        if !images.is_empty() {
+            map.insert(
+                "images".to_string(),
+                Value::Array(images.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !map.contains_key("image_alt")
+            && let Some(alt) = map
+                .get("alt")
+                .or_else(|| map.get("caption"))
+                .cloned()
+        {
+            map.insert("image_alt".to_string(), alt);
+        }
+        if !map.contains_key("image_alt")
+            && let Some(photos) = map.get("photos").and_then(Value::as_array)
+        {
+            for photo in photos {
+                if let Some(caption) = photo
+                    .get("caption")
+                    .or_else(|| photo.get("alt"))
+                    .or_else(|| photo.get("title"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    map.insert("image_alt".to_string(), Value::String(caption.to_string()));
+                    break;
+                }
+            }
+        }
+        item
+    }
+
+    fn collect_media_urls(map: &Map<String, Value>) -> Vec<String> {
+        let mut urls = Vec::new();
+        for key in [
+            "images",
+            "photos",
+            "thumbnails",
+            "floorplans",
+            "floor_plans",
+            "image",
+            "photo_url",
+            "photo",
+        ] {
+            collect_media_value(map.get(key), &mut urls);
+        }
+        urls.truncate(40);
+        urls
+    }
+
+    fn collect_media_value(val: Option<&Value>, out: &mut Vec<String>) {
+        let Some(val) = val else {
+            return;
+        };
+        match val {
+            Value::String(s) if looks_like_media_url(s) && !out.iter().any(|u| u == s) => {
+                out.push(s.clone());
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_media_value(Some(item), out);
+                }
+            }
+            Value::Object(map) => {
+                collect_media_value(map.get("url"), out);
+                collect_media_value(map.get("src"), out);
+                collect_media_value(map.get("contentUrl"), out);
+            }
+            _ => {}
+        }
+    }
+
+    fn looks_like_media_url(url: &str) -> bool {
+        let lower = url.to_ascii_lowercase();
+        (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with('/'))
+            && (lower.contains(".jpg")
+                || lower.contains(".jpeg")
+                || lower.contains(".png")
+                || lower.contains(".webp")
+                || lower.contains(".gif")
+                || lower.contains("/img")
+                || lower.contains("/image")
+                || lower.contains("/photo")
+                || lower.contains("/media")
+                || lower.contains("floorplan")
+                || lower.contains("/v2/")
+                || lower.contains("/v3/"))
+    }
+
+    fn listing_url_path(raw: &str) -> Option<String> {
+        let path = if let Some(idx) = raw.find("://") {
+            raw.get(idx + 3..)
+                .and_then(|rest| rest.find('/').map(|p| rest.get(p..).unwrap_or("/")))
+                .unwrap_or("/")
+        } else {
+            raw
+        };
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        if path.is_empty() {
+            None
+        } else {
+            Some(path.to_string())
+        }
+    }
+
+    fn listing_urls_match(left: Option<&str>, right: Option<&str>) -> bool {
+        match (left, right) {
+            (Some(a), Some(b)) if a == b => true,
+            (Some(a), Some(b)) => listing_url_path(a) == listing_url_path(b) && listing_url_path(a).is_some(),
+            _ => false,
+        }
+    }
+
+    fn merge_runtime_listings(dst: &mut Vec<Value>, extra: Vec<Value>) {
+        for item in extra {
+            let key = item
+                .get("url")
+                .or_else(|| item.get("href"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(key) = key
+                && let Some(existing) = dst.iter_mut().find(|cur| {
+                    listing_urls_match(cur.get("url").and_then(Value::as_str), Some(key.as_str()))
+                        || listing_urls_match(cur.get("href").and_then(Value::as_str), Some(key.as_str()))
+                })
+            {
+                if let (Some(dst_map), Some(src_map)) = (existing.as_object_mut(), item.as_object()) {
+                    for (k, v) in src_map {
+                        dst_map.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                continue;
+            }
+            dst.push(item);
+        }
+    }
+
+    fn extract_html_listing_cards(html: &str) -> Vec<Value> {
+        let mut items = Vec::new();
+        let mut rest = html;
+        while let Some(idx) = rest.find("href=\"") {
+            let after = rest.get(idx + 6..).unwrap_or("");
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            let href = after.get(..end).unwrap_or("").trim();
+            if looks_like_listing_url(href) {
+                let window_start = idx.saturating_sub(900);
+                let window = rest.get(window_start..).unwrap_or(rest);
+                let window = window.get(..window.len().min(1800)).unwrap_or(window);
+                let mut rec = Map::new();
+                rec.insert("url".to_string(), Value::String(href.to_string()));
+                let mut found_image = false;
+                if let Some(src_idx) = window.find("src=\"") {
+                    let src_after = window.get(src_idx + 5..).unwrap_or("");
+                    if let Some(src_end) = src_after.find('"') {
+                        let src = src_after.get(..src_end).unwrap_or("");
+                        if looks_like_media_url(src) {
+                            rec.insert("image".to_string(), Value::String(src.to_string()));
+                            found_image = true;
+                        }
+                    }
+                }
+                if !found_image {
+                    rest = after.get(end + 1..).unwrap_or("");
+                    continue;
+                }
+                if let Some(alt_idx) = window.find("alt=\"") {
+                    let alt_after = window.get(alt_idx + 5..).unwrap_or("");
+                    if let Some(alt_end) = alt_after.find('"') {
+                        let alt = alt_after.get(..alt_end).unwrap_or("");
+                        if !alt.is_empty() {
+                            rec.insert("image_alt".to_string(), Value::String(alt.to_string()));
+                            rec.insert("name".to_string(), Value::String(alt.to_string()));
+                        }
+                    }
+                }
+                items.push(normalize_listing_record(Value::Object(rec)));
+            }
+            rest = after.get(end + 1..).unwrap_or("");
+            if items.len() >= 50 {
+                break;
+            }
+        }
+        items
+    }
+
+    fn extract_rsc_listing_cards(html: &str) -> Vec<Value> {
+        let mut items = Vec::new();
+        let mut rest = html;
+        while let Some(idx) = rest.find("\"href\":\"/") {
+            let window = rest.get(idx.saturating_sub(240)..).unwrap_or(rest);
+            if let Some(start) = window.rfind('{')
+                && let Some(obj) = parse_json_object_prefix(window.get(start..).unwrap_or(""))
+                && obj.as_object().is_some_and(looks_like_listing_object)
+            {
+                items.push(obj);
+            }
+            rest = rest.get(idx + 8..).unwrap_or("");
+            if items.len() >= 50 {
+                break;
+            }
+        }
+        items
+    }
+
+    fn parse_json_object_prefix(source: &str) -> Option<Value> {
+        let bytes = source.as_bytes();
+        if bytes.first().copied() != Some(b'{') {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut escape = false;
+        for (idx, b) in bytes.iter().enumerate() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if *b == b'\\' {
+                    escape = true;
+                } else if *b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match *b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return serde_json::from_str(source.get(..=idx)?).ok();
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn prefer_json_ld_detail(html: &str, items: Vec<Value>) -> Vec<Value> {
+        if items.len() > 1 {
+            return items;
+        }
+        let mut rest = html;
+        while let Some(idx) = rest.find("application/ld+json") {
+            let after = rest.get(idx..).unwrap_or("");
+            let Some(gt) = after.find('>') else {
+                break;
+            };
+            let body = after.get(gt + 1..).unwrap_or("");
+            let Some(end) = body.find("</script>") else {
+                break;
+            };
+            if let Ok(val) = serde_json::from_str::<Value>(body.get(..end).unwrap_or("").trim())
+                && let Some(found) = find_detail_json_ld(&val)
+            {
+                return vec![normalize_listing_record(found)];
+            }
+            rest = body.get(end + 9..).unwrap_or("");
+        }
+        items
+    }
+
+    fn extract_detail_listing(html: &str) -> Option<Value> {
+        let mut rest = html;
+        while let Some(idx) = rest.find("application/ld+json") {
+            let after = rest.get(idx..).unwrap_or("");
+            let Some(gt) = after.find('>') else {
+                break;
+            };
+            let body = after.get(gt + 1..).unwrap_or("");
+            let Some(end) = body.find("</script>") else {
+                break;
+            };
+            if let Ok(val) = serde_json::from_str::<Value>(body.get(..end).unwrap_or("").trim())
+                && let Some(found) = find_detail_json_ld(&val)
+            {
+                return Some(found);
+            }
+            rest = body.get(end + 9..).unwrap_or("");
+        }
+        extract_open_graph_listing(html)
+    }
+
+    fn find_detail_json_ld(val: &Value) -> Option<Value> {
+        match val {
+            Value::Object(map) => {
+                let ty = json_ld_type_name(map.get("@type"));
+                if matches!(
+                    ty.as_deref(),
+                    Some("RealEstateListing" | "Product" | "Apartment" | "House" | "Offer")
+                ) {
+                    return Some(val.clone());
+                }
+                map.get("@graph").and_then(find_detail_json_ld)
+            }
+            Value::Array(arr) => arr.iter().find_map(find_detail_json_ld),
+            _ => None,
+        }
+    }
+
+    fn extract_open_graph_listing(html: &str) -> Option<Value> {
+        let title = meta_content(html, "og:title")?;
+        let mut rec = Map::new();
+        rec.insert("title".to_string(), Value::String(title));
+        if let Some(desc) = meta_content(html, "og:description") {
+            rec.insert("description".to_string(), Value::String(desc));
+        }
+        if let Some(url) = meta_content(html, "og:url") {
+            rec.insert("url".to_string(), Value::String(url));
+        }
+        if let Some(img) = meta_content(html, "og:image") {
+            rec.insert("image".to_string(), Value::String(img));
+        }
+        Some(Value::Object(rec))
+    }
+
+    fn meta_content(html: &str, key: &str) -> Option<String> {
+        let needle = format!("property=\"{key}\"");
+        let idx = html.find(&needle).or_else(|| html.find(&format!("name=\"{key}\"")))?;
+        let after = html.get(idx..)?;
+        let cidx = after.find("content=\"")?;
+        let rest = after.get(cidx + 9..)?;
+        let end = rest.find('"')?;
+        let val = rest.get(..end)?.trim();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val.to_string())
+        }
+    }
+
+    fn emit_kitty_images(val: &Value) -> Result<(), CliError> {
+        let mut photos = Vec::new();
+        collect_photo_refs(val, &mut photos);
+        photos.truncate(12);
+        for (url, alt) in photos {
+            if !alt.is_empty() {
+                println!("image_alt: {alt}");
+            }
+            println!("image: {url}");
+            match fetch_image_bytes(&url) {
+                Ok(bytes) => {
+                    if let Some(seq) = kitty_graphics_sequence(&bytes) {
+                        print!("{seq}");
+                        let _ = std::io::stdout().flush();
+                        println!();
+                    }
+                }
+                Err(err) => {
+                    eprintln!("warning: could not fetch listing photo {url}: {}", err.message);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_photo_refs(val: &Value, out: &mut Vec<(String, String)>) {
+        match val {
+            Value::Object(map) => {
+                let alt = map
+                    .get("image_alt")
+                    .or_else(|| map.get("alt"))
+                    .or_else(|| map.get("title"))
+                    .or_else(|| map.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(images) = map.get("images").and_then(Value::as_array) {
+                    for item in images {
+                        if let Some(url) = item.as_str() {
+                            push_photo_ref(out, url, &alt);
+                        }
+                    }
+                }
+                if let Some(url) = map.get("image").and_then(Value::as_str) {
+                    push_photo_ref(out, url, &alt);
+                }
+                if let Some(url) = map.get("photo_url").and_then(Value::as_str) {
+                    push_photo_ref(out, url, &alt);
+                }
+                if let Some(photos) = map.get("photos").and_then(Value::as_array) {
+                    for photo in photos {
+                        let photo_alt = photo
+                            .get("caption")
+                            .or_else(|| photo.get("alt"))
+                            .or_else(|| photo.get("title"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(alt.as_str());
+                        if let Some(url) = photo.as_str().or_else(|| photo.get("url").and_then(Value::as_str)) {
+                            push_photo_ref(out, url, photo_alt);
+                        }
+                    }
+                }
+                for (k, v) in map {
+                    if k != "images" && k != "image" && k != "photo_url" && k != "photos" {
+                        collect_photo_refs(v, out);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_photo_refs(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_photo_ref(out: &mut Vec<(String, String)>, url: &str, alt: &str) {
+        if url.is_empty() || out.iter().any(|(existing, _)| existing == url) {
+            return;
+        }
+        out.push((url.to_string(), alt.to_string()));
+    }
+
+    fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, CliError> {
+        let absolute = if url.starts_with("http://") || url.starts_with("https://") {
+            url.to_string()
+        } else if url.starts_with('/') {
+            format!("{}{url}", super::DEFAULT_BASE_URL.trim_end_matches('/'))
+        } else {
+            return Err(CliError::new(ErrorKind::Usage, format!("unsupported image URL '{url}'")));
+        };
+        let origin_end = absolute
+            .find("://")
+            .and_then(|idx| absolute.get(idx + 3..).and_then(|rest| rest.find('/').map(|p| idx + 3 + p)))
+            .unwrap_or(absolute.len());
+        let base = absolute.get(..origin_end).unwrap_or(&absolute).to_string();
+        let path = absolute.get(origin_end..).unwrap_or("/").to_string();
+        let req = WireRequestSpec {
+            command: "images",
+            method: "GET",
+            base_url: base,
+            path_and_query: if path.is_empty() { "/".to_string() } else { path },
+            headers: vec![
+                (
+                    "Accept".to_string(),
+                    "image/png,image/jpeg,image/*;q=0.8".to_string(),
+                ),
+            ],
+            body: None,
+            raw_body: None,
+        };
+        let resp = execute_http11(&req, false)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CliError::new(
+                ErrorKind::Network,
+                format!("image fetch HTTP {}", resp.status),
+            ));
+        }
+        if resp.body.len() > 2_097_152 {
+            return Err(CliError::new(ErrorKind::Network, "image exceeds 2 MiB cap"));
+        }
+        Ok(resp.body)
+    }
+
+    fn kitty_graphics_sequence(bytes: &[u8]) -> Option<String> {
+        if bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']) {
+            return Some(kitty_transmit(bytes, "f=100,a=T,t=d"));
+        }
+        if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+            let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+            let pixels = decoder.decode().ok()?;
+            let info = decoder.info()?;
+            let rgb = match info.pixel_format {
+                jpeg_decoder::PixelFormat::RGB24 => pixels,
+                jpeg_decoder::PixelFormat::L8 => pixels.iter().flat_map(|g| [*g, *g, *g]).collect(),
+                _ => return None,
+            };
+            let control = format!("f=24,s={},v={},a=T,t=d", info.width, info.height);
+            return Some(kitty_transmit(&rgb, &control));
+        }
+        if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            let (width, height) = decoder.dimensions();
+            let size = decoder.output_buffer_size()?;
+            let mut buf = vec![0u8; size];
+            decoder.read_image(&mut buf).ok()?;
+            let rgb = if decoder.has_alpha() {
+                buf.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|px| [px[0], px[1], px[2]])
+                    .collect::<Vec<u8>>()
+            } else {
+                buf
+            };
+            let control = format!("f=24,s={width},v={height},a=T,t=d");
+            return Some(kitty_transmit(&rgb, &control));
+        }
+        None
+    }
+
+    fn kitty_transmit(data: &[u8], control: &str) -> String {
+        let encoded = base64_encode(data);
+        let chunks: Vec<&str> = encoded
+            .as_bytes()
+            .chunks(4096)
+            .map(|c| std::str::from_utf8(c).unwrap_or(""))
+            .collect();
+        let mut out = String::new();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let more = if idx + 1 == chunks.len() { 0 } else { 1 };
+            if idx == 0 {
+                out.push_str(&format!("\x1b_G{control},m={more};{chunk}\x1b\\"));
+            } else {
+                out.push_str(&format!("\x1b_Gm={more};{chunk}\x1b\\"));
+            }
+        }
+        out
+    }
+
     fn script_body_after_marker<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
         let idx = html.find(marker)?;
         let after = html.get(idx..)?;
@@ -3456,7 +4555,7 @@ mod runtime {
         let obj = page_props.as_object()?;
         for key in KEYS {
             if let Some(arr) = obj.get(*key).and_then(Value::as_array)
-                && !arr.is_empty()
+                && listing_array_is_usable(arr)
             {
                 return Some(arr.clone());
             }
@@ -3472,18 +4571,11 @@ mod runtime {
         let Some(obj) = val.as_object() else {
             return false;
         };
-        obj.contains_key("asking_price")
-            || obj.contains_key("askingPrice")
-            || obj.contains_key("listing_id")
-            || obj.contains_key("listingId")
-            || obj.contains_key("asset_id")
-            || obj.contains_key("project_name")
-            || (obj.contains_key("title")
-                && (obj.contains_key("url") || obj.contains_key("id") || obj.contains_key("href")))
+        looks_like_listing_object(obj)
     }
 
     fn find_nested_listing_array(val: &Value, depth: usize) -> Option<Vec<Value>> {
-        if depth > 3 {
+        if depth > 6 {
             return None;
         }
         match val {
@@ -3611,6 +4703,9 @@ mod runtime {
                 }
                 if let Some(price) = map.get("price").cloned() {
                     rec.insert("price".to_string(), price);
+                }
+                if let Some(image) = map.get("image").cloned() {
+                    rec.insert("image".to_string(), image);
                 }
                 out.push(Value::Object(rec));
             }
@@ -5238,7 +6333,7 @@ fn emit_endpoint_struct_and_handler(
         body.push_str(".to_string()));\n");
     }
 
-    body.push_str("    apply_auth_to_request(&mut headers, &mut query_pairs, &mut cookies);\n");
+    body.push_str("    apply_auth_to_request(&mut headers, &mut query_pairs, &mut cookies);\n    runtime::apply_user_session_cookies(&mut cookies, &effective_base_url(), COOKIE_ENV, COOKIE_JAR_ENV)?;\n");
 
     let dry_run_field: Option<&str> = bindings
         .iter()
@@ -5310,17 +6405,17 @@ fn emit_endpoint_struct_and_handler(
                         if is_opt {
                             body.push_str("    if let Some(ref v) = args.");
                             body.push_str(f);
-                            body.push_str(" {\n        path = path.replace(\"{");
-                            push_rust_str_body(body, wire);
                             body.push_str(
-                                "}\", &runtime::percent_encode(&v.to_string()));\n    }\n",
+                                " {\n        path = runtime::apply_path_or_url(&path, \"",
                             );
-                        } else {
-                            body.push_str("    path = path.replace(\"{");
                             push_rust_str_body(body, wire);
-                            body.push_str("}\", &runtime::percent_encode(&args.");
+                            body.push_str("\", &v.to_string());\n    }\n");
+                        } else {
+                            body.push_str("    path = runtime::apply_path_or_url(&path, \"");
+                            push_rust_str_body(body, wire);
+                            body.push_str("\", &args.");
                             body.push_str(f);
-                            body.push_str(".to_string()));\n");
+                            body.push_str(".to_string());\n");
                         }
                     }
                     ParamLocation::Query
@@ -7755,6 +8850,16 @@ mod tests {
 
         // 2. pre-parse json_requested, NO_TUI / NO_MOTION / REDUCED_MOTION, and 1 MiB NDJSON cap
         assert!(main_rs.contains("pub fn json_requested(raw_argv: &[String]) -> bool"));
+        assert!(main_rs.contains("long = \"plain\""));
+        assert!(main_rs.contains("long = \"no-color\""));
+        assert!(main_rs.contains("long = \"images\""));
+        assert!(main_rs.contains("long = \"kitty-images\""));
+        assert!(main_rs.contains("long = \"cookie-jar\""));
+        assert!(main_rs.contains("fn apply_user_session_cookies"));
+        assert!(main_rs.contains("image-webp") || main_rs.contains("WebPDecoder"));
+        assert!(main_rs.contains("User-Agent: cli-anything/0.1"));
+        assert!(main_rs.contains("fn kitty_transmit"));
+        assert!(main_rs.contains("fn render_plain"));
         assert!(main_rs.contains("NO_TUI"));
         assert!(main_rs.contains("NO_MOTION"));
         assert!(main_rs.contains("REDUCED_MOTION"));

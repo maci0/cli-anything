@@ -1184,6 +1184,39 @@ const ENRICHED_GLOBAL_ARGS_JSON: &str = r#",
       "name": "--record-har",
       "type": "string",
       "description": "Record redacted HTTP request/response exchanges to a HAR 1.2 file"
+    },
+    {
+      "name": "--plain",
+      "type": "boolean",
+      "default": false,
+      "description": "Linear plain-text output without tables or ANSI escapes"
+    },
+    {
+      "name": "--no-color",
+      "type": "boolean",
+      "default": false,
+      "description": "Disable ANSI color and table formatting; also honored via NO_COLOR"
+    },
+    {
+      "name": "--images",
+      "type": "string",
+      "enum": [
+        "off",
+        "kitty"
+      ],
+      "default": "off",
+      "description": "Listing photo rendering; kitty emits Kitty graphics only when requested"
+    },
+    {
+      "name": "--kitty-images",
+      "type": "boolean",
+      "default": false,
+      "description": "Alias for --images kitty; never implied by TTY, JSON, or plain modes"
+    },
+    {
+      "name": "--cookie-jar",
+      "type": "string",
+      "description": "Path to a Netscape cookies.txt or session config; cookie values stay off argv"
     }
   ],
   "commands": [
@@ -1438,7 +1471,7 @@ const AUTH_PROFILES_CMD_JSON: &str = r#",
       ]
     }"#;
 
-const ENRICHED_GLOBAL_FLAGS_KDL: &str = "\nflag \"-o --output\" help=\"Output format; auto emits text on TTY and JSON when piped\" global=#true\nflag \"-q --quiet\" help=\"Suppress non-error diagnostics on stderr\" global=#true\nflag \"--no-input\" help=\"Force non-interactive mode even on a TTY\" global=#true\nflag \"--read-only\" help=\"Block any mutating command before execution\" global=#true\nflag \"--max-bytes\" help=\"Maximum bytes for structured JSON output before spilling to a temp file\" global=#true\nflag \"--record-har\" help=\"Record redacted HTTP request/response exchanges to a HAR 1.2 file\" global=#true\n\ncmd \"schema\" help=\"Print clispec v0.3 schema (offline, zero auth)\" {\n  arg \"<subpath>\" help=\"Optional command prefix to narrow schema output\"\n}\ncmd \"doctor\" help=\"Check installation, config, and auth readiness\" {\n}\ncmd \"completions\" help=\"Generate shell completion script\" {\n  arg \"<shell>\" help=\"Target shell (bash, zsh, fish, powershell)\"\n}\n";
+const ENRICHED_GLOBAL_FLAGS_KDL: &str = "\nflag \"-o --output\" help=\"Output format; auto emits text on TTY and JSON when piped\" global=#true\nflag \"-q --quiet\" help=\"Suppress non-error diagnostics on stderr\" global=#true\nflag \"--no-input\" help=\"Force non-interactive mode even on a TTY\" global=#true\nflag \"--read-only\" help=\"Block any mutating command before execution\" global=#true\nflag \"--max-bytes\" help=\"Maximum bytes for structured JSON output before spilling to a temp file\" global=#true\nflag \"--record-har\" help=\"Record redacted HTTP request/response exchanges to a HAR 1.2 file\" global=#true\nflag \"--plain\" help=\"Linear plain-text output without tables or ANSI escapes\" global=#true\nflag \"--no-color\" help=\"Disable ANSI color and table formatting; also honored via NO_COLOR\" global=#true\nflag \"--images\" help=\"Listing photo rendering; kitty emits Kitty graphics only when requested\" global=#true\nflag \"--kitty-images\" help=\"Alias for --images kitty; never implied by TTY, JSON, or plain modes\" global=#true\nflag \"--cookie-jar\" help=\"Path to a Netscape cookies.txt or session config; cookie values stay off argv\" global=#true\n\ncmd \"schema\" help=\"Print clispec v0.3 schema (offline, zero auth)\" {\n  arg \"<subpath>\" help=\"Optional command prefix to narrow schema output\"\n}\ncmd \"doctor\" help=\"Check installation, config, and auth readiness\" {\n}\ncmd \"completions\" help=\"Generate shell completion script\" {\n  arg \"<shell>\" help=\"Target shell (bash, zsh, fish, powershell)\"\n}\n";
 
 const AUTH_STATUS_CMD_KDL: &str =
     "cmd \"auth status\" help=\"Check active profile authentication state\" {\n}\n";

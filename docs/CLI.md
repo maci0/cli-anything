@@ -12,6 +12,22 @@
 | `--no-input` | `false` | Force non-interactive mode even on a TTY (fails with exit `7` if interactive input is required). |
 | `--read-only` | `false` | Block any mutating command before execution (exits with `10` / `PolicyDenied`). |
 
+## Generated CLI Output, Accessibility, and Listing Photos
+
+Generated per-site CLIs add these global flags (declared in `--help` and `schema`):
+
+| Flag | Default | Behavior |
+|---|---|---|
+| `--plain` | `false` | Force linear plain-text output: one `key: value` per line, no tables, no ANSI. Image URLs print as `image:` / `image_alt:`. Cannot combine with `--json` or structured `-o` formats. |
+| `--no-color` | `false` | Same linear text layout as `--plain` when the resolved format is text. Also honored when `NO_COLOR` is set or `TERM=dumb`. |
+| `--images <MODE>` | `off` | `off` or `kitty`. `kitty` fetches listing photo URLs and draws them with the Kitty graphics protocol (`ESC _ G … ST`, chunked base64 PNG or RGB). |
+| `--kitty-images` | `false` | Alias for `--images kitty`. |
+| `--cookie-jar <PATH>` | unset | Path to a Netscape `cookies.txt` or session config (`{"cookie":"..."}` or `{"headers":{"Cookie":"..."}}`). Cookie values stay off argv. Also honored via `<CLI>_COOKIE_JAR`. `<CLI>_COOKIE` still accepts a raw `Cookie` header value. |
+
+`-o text` on a non-TTY, `--plain`, `--no-color`, and `NO_COLOR` never emit Kitty escapes unless `--images kitty` or `--kitty-images` is set. `--json` / `ndjson` / `yaml` / `toon` never emit Kitty escapes; photo URLs and alt text stay in the structured payload. Kitty rendering is for listing photos only; CAPTCHA images are never fetched or drawn.
+
+See [WALKTHROUGH-SG-RENTALS.md](WALKTHROUGH-SG-RENTALS.md) for per-site synthesize/generate/run commands, official accessibility options, HAR import, and cookie-jar/session cookies.
+
 ### Structured Error Envelope
 In structured output modes (`json`, `ndjson`, `yaml`, `toon`, or piped `auto`), failures — including pre-parse argument errors — emit a single-line JSON envelope on the last line of `stderr`:
 
