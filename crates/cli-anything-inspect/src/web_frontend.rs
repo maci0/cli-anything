@@ -11,13 +11,18 @@ use crate::cdp::{
     HydrationExtraction, SsrPageExtraction, extract_json_api_payload, extract_ssr_page_json,
     extract_web_hydration, infer_listing_detail_template, listing_urls_from_payload,
 };
-use crate::js_ast::{
-    JsEndpointCandidate, JsGraphqlOperation, extract_js_graphql_operations,
+use crate::fuse::fuse_specs;
+use crate::html_forms::{
+    WELL_KNOWN_OPENAPI_PATHS, extract_git_clone_urls, extract_html_forms, extract_login_page_urls,
+    extract_openapi_document_urls, extract_ssh_remotes, html_forms_to_request_shapes,
+    looks_like_openapi_document,
 };
+use crate::js_ast::{JsEndpointCandidate, JsGraphqlOperation, extract_js_graphql_operations};
 use crate::js_shapes::{
     FieldShape, FieldType, RequestShape, ShapeCollector, is_password_name, login_constants,
     login_fields, structural_key,
 };
+use crate::synthesize_from_openapi_with_origin;
 use crate::{
     SynthesisBundle, deduplicate_command_paths, derive_command_path, describe_verb,
     infer_cardinality_and_pagination, infer_output_fields, to_kebab_flag,
@@ -201,6 +206,20 @@ pub struct WebFrontendReport {
     /// First-party JS/data URLs that returned a bot challenge and were skipped.
     #[serde(default)]
     pub challenged_bundles: usize,
+    /// OpenAPI/Swagger documents discovered from the live site.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openapi_documents: Vec<DiscoveredOpenApi>,
+    /// Documented SSH remotes and `git clone` URLs recovered from public HTML.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documented_remotes: Vec<String>,
+}
+
+/// One OpenAPI document fetched from a live origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredOpenApi {
+    pub url: String,
+    #[serde(skip, default)]
+    pub body: String,
 }
 
 /// One crawled HTML page that exposed a structured SSR listing/search payload.
@@ -302,29 +321,27 @@ impl WebFetcher for CurlWebFetcher {
 
         let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 
-        let (body_part, status_and_rest) = raw_stdout
-            .rsplit_once(CURL_STATUS_MARKER)
-            .ok_or_else(|| {
+        let (body_part, status_and_rest) =
+            raw_stdout.rsplit_once(CURL_STATUS_MARKER).ok_or_else(|| {
                 ToolError::new(
                     ErrorKind::Network,
                     format!("malformed curl response metadata for '{url}'"),
                 )
             })?;
 
-        let (status_and_ctype, effective_url) = match status_and_rest
-            .split_once(CURL_EFFECTIVE_URL_MARKER)
-        {
-            Some((prefix, eff)) => {
-                let trimmed = eff.trim();
-                let resolved = if trimmed.is_empty() {
-                    url.to_string()
-                } else {
-                    trimmed.to_string()
-                };
-                (prefix, resolved)
-            }
-            None => (status_and_rest, url.to_string()),
-        };
+        let (status_and_ctype, effective_url) =
+            match status_and_rest.split_once(CURL_EFFECTIVE_URL_MARKER) {
+                Some((prefix, eff)) => {
+                    let trimmed = eff.trim();
+                    let resolved = if trimmed.is_empty() {
+                        url.to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    (prefix, resolved)
+                }
+                None => (status_and_rest, url.to_string()),
+            };
 
         let (status_str, ctype_opt) = match status_and_ctype.split_once(CURL_CTYPE_MARKER) {
             Some((st, ct)) => {
@@ -408,8 +425,8 @@ fn check_bot_challenge_with_ctype(
         }
         if let Some(ct) = content_type {
             let ct_lower = ct.to_ascii_lowercase();
-            let is_html_doc = ct_lower.contains("text/html")
-                || ct_lower.contains("application/xhtml+xml");
+            let is_html_doc =
+                ct_lower.contains("text/html") || ct_lower.contains("application/xhtml+xml");
             if !is_html_doc {
                 return Ok(());
             }
@@ -435,6 +452,10 @@ fn check_bot_challenge_with_ctype(
         "perimeterx",
         "datadome",
         "<title>client challenge</title>",
+        "oh noes!",
+        "/.within.website/",
+        "anubis_challenge",
+        "making sure you're not a bot",
     ];
     if challenge_markers.iter().any(|m| prefix.contains(m)) {
         return Err(ToolError::new(
@@ -576,7 +597,9 @@ pub(crate) fn canonicalize_bundle_url(raw_url: &str) -> String {
 /// from HTML, resolves relative paths against `entry_url`, filters analytics/tracker/ad/font/CDN
 /// library hosts, canonicalizes, deduplicates, and sorts deterministically.
 pub fn extract_script_urls(entry_url: &str, html: &str) -> Vec<String> {
-    let urls: BTreeSet<String> = extract_script_urls_raw(entry_url, html).into_iter().collect();
+    let urls: BTreeSet<String> = extract_script_urls_raw(entry_url, html)
+        .into_iter()
+        .collect();
     urls.into_iter().collect()
 }
 
@@ -595,9 +618,7 @@ fn extract_script_urls_raw(entry_url: &str, html: &str) -> Vec<String> {
         return Vec::new();
     };
     let href_re_opt = HREF_ATTR_RE
-        .get_or_init(|| {
-            Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#).ok()
-        })
+        .get_or_init(|| Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))"#).ok())
         .as_ref();
     // Honor HTML5 `<base href="...">` (critical for Angular / PeerTube / subpath-hosted SPAs
     // that emit relative `<script src="main-*.js">` resolved against `<base href="/client/en-US/">`).
@@ -708,12 +729,16 @@ fn extract_script_urls_raw(entry_url: &str, html: &str) -> Vec<String> {
     static IMPORTMAP_RE: OnceLock<Option<Regex>> = OnceLock::new();
     if let Some(re) = IMPORTMAP_RE
         .get_or_init(|| {
-            Regex::new(r#"(?is)<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>(.*?)</script>"#).ok()
+            Regex::new(r#"(?is)<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>(.*?)</script>"#)
+                .ok()
         })
         .as_ref()
     {
         for cap in re.captures_iter(html) {
-            let Some(Ok(map)) = cap.get(1).map(|m| serde_json::from_str::<serde_json::Value>(m.as_str())) else {
+            let Some(Ok(map)) = cap
+                .get(1)
+                .map(|m| serde_json::from_str::<serde_json::Value>(m.as_str()))
+            else {
                 continue;
             };
             let scoped = map
@@ -1040,9 +1065,7 @@ pub(crate) fn extract_html_link_discovery(entry_url: &str, html: &str) -> HtmlLi
             continue;
         }
 
-        if rel_tokens.contains(&"search")
-            && type_val == "application/opensearchdescription+xml"
-        {
+        if rel_tokens.contains(&"search") && type_val == "application/opensearchdescription+xml" {
             out.endpoints.push(JsEndpointCandidate {
                 method: "GET".to_string(),
                 path: clean_path,
@@ -1079,11 +1102,7 @@ fn wp_route_to_template(route: &str) -> Option<String> {
             let name_start = i + 4;
             let rel_end = route[name_start..].find('>')?;
             let name = &route[name_start..name_start + rel_end];
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return None;
             }
             let mut depth = 1usize;
@@ -1260,7 +1279,10 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
     if !matches!(parsed_entry.scheme(), "http" | "https") {
         return Err(ToolError::new(
             ErrorKind::Usage,
-            format!("unsupported URL scheme '{}'; expected http:// or https://", parsed_entry.scheme()),
+            format!(
+                "unsupported URL scheme '{}'; expected http:// or https://",
+                parsed_entry.scheme()
+            ),
         ));
     }
 
@@ -1280,7 +1302,10 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         entry_url
     };
     let entry_origin = parsed_entry.origin().ascii_serialization();
-    let entry_host = parsed_entry.host_str().unwrap_or_default().to_ascii_lowercase();
+    let entry_host = parsed_entry
+        .host_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
 
     check_bot_challenge_with_ctype(
         effective_entry_url,
@@ -1340,6 +1365,55 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         pages.push((eff_page, resp.body));
     }
 
+    // Follow same-origin login/sign-in links so HTML password forms are visible without --page.
+    let mut login_fetches = 0usize;
+    let mut pending_login = Vec::new();
+    for (page_url, page_html) in &pages {
+        for login_url in extract_login_page_urls(page_url, page_html) {
+            if pages.iter().any(|(u, _)| u == &login_url)
+                || pending_login.iter().any(|u| u == &login_url)
+            {
+                continue;
+            }
+            pending_login.push(login_url);
+        }
+    }
+    for login_url in pending_login {
+        if login_fetches >= 2
+            || crawl_start.elapsed().as_millis() >= u128::from(crawl_cfg.max_crawl_duration_ms)
+        {
+            break;
+        }
+        let Ok(resp) = fetcher.fetch(
+            &login_url,
+            Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            crawl_cfg.max_bundle_bytes,
+            remaining_timeout_secs(),
+        ) else {
+            continue;
+        };
+        if check_bot_challenge_with_ctype(
+            &resp.url,
+            resp.status,
+            resp.content_type.as_deref(),
+            &resp.body,
+        )
+        .is_err()
+            || !(200..300).contains(&resp.status)
+        {
+            continue;
+        }
+        login_fetches += 1;
+        pages.push((
+            if resp.url.is_empty() {
+                login_url
+            } else {
+                resp.url
+            },
+            resp.body,
+        ));
+    }
+
     let hydration = extract_web_hydration(&html_resp.body);
 
     let mut crawl_stats = WebFrontendCrawlStats::default();
@@ -1375,9 +1449,10 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
 
     let mut endpoint_map: BTreeMap<(String, String), JsEndpointCandidate> = BTreeMap::new();
     let mut ast_resolved_paths: BTreeSet<String> = BTreeSet::new();
-    let mut graphql_ops: BTreeSet<JsGraphqlOperation> = extract_js_graphql_operations(&html_resp.body)
-        .into_iter()
-        .collect();
+    let mut graphql_ops: BTreeSet<JsGraphqlOperation> =
+        extract_js_graphql_operations(&html_resp.body)
+            .into_iter()
+            .collect();
 
     // Seed with public SSR HTML payloads (`__NEXT_DATA__`, listing JSON-LD) before JS crawl.
     // EdgeProp listing pages are reachable as HTML while `/listing/_next/static/*` chunks 403.
@@ -1558,7 +1633,11 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             {
                 api_origins.insert(origin);
             }
-            let method = if is_ws_url { "WS" } else { cand.method.as_str() };
+            let method = if is_ws_url {
+                "WS"
+            } else {
+                cand.method.as_str()
+            };
             record_candidate(&mut endpoint_map, method, clean_path, cand.call_site);
         }
     }
@@ -1580,92 +1659,100 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
 
     // Helper closure: merge one analyzed bundle in deterministic original order and return
     // whether it yielded >=1 endpoint.
-    let mut merge_analysis = |analysis: BundleAnalysis,
-                              mut hop1_out: Option<&mut BTreeSet<String>>|
-     -> bool {
-        let mut yielded_endpoint = false;
-        auth_signals.merge(analysis.auth_signals);
-        for origin in analysis.api_origins {
-            if is_valid_api_origin(&origin) {
-                api_origins.insert(origin);
-            }
-        }
-        for op in analysis.graphql_ops {
-            graphql_ops.insert(op);
-        }
-        if let Some(hop1_urls) = hop1_out.as_deref_mut() {
-            for raw_chunk_url in analysis.dynamic_chunk_urls {
-                let canon = canonicalize_bundle_url(&raw_chunk_url);
-                if seen_urls.insert(canon.clone()) {
-                    crawl_stats.bundles_discovered += 1;
-                    hop1_urls.insert(canon);
-                } else {
-                    crawl_stats.bundles_deduped += 1;
-                }
-            }
-        }
-
-        shapes.merge(analysis.shapes);
-        let filename = analysis.filename;
-
-        for cand in analysis.ast_cands {
-            let is_ws_url = cand.path.starts_with("ws://") || cand.path.starts_with("wss://");
-            if let Some((origin_opt, clean_path)) =
-                normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
-            {
-                if let Some(origin) = origin_opt
-                    && is_valid_api_origin(&origin)
-                {
+    let mut merge_analysis =
+        |analysis: BundleAnalysis, mut hop1_out: Option<&mut BTreeSet<String>>| -> bool {
+            let mut yielded_endpoint = false;
+            auth_signals.merge(analysis.auth_signals);
+            for origin in analysis.api_origins {
+                if is_valid_api_origin(&origin) {
                     api_origins.insert(origin);
                 }
-                ast_resolved_paths.insert(clean_path.clone());
-                let method = if is_ws_url { "WS" } else { cand.method.as_str() };
-                record_candidate(
-                    &mut endpoint_map,
-                    method,
-                    clean_path,
-                    format!("ast:{}:{}", filename, cand.call_site),
-                );
-                yielded_endpoint = true;
             }
-        }
-
-        for cand in analysis.minified_cands {
-            let is_ws_url = cand.path.starts_with("ws://") || cand.path.starts_with("wss://");
-            if let Some((origin_opt, clean_path)) =
-                normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
-            {
-                if let Some(origin) = origin_opt
-                    && is_valid_api_origin(&origin)
-                {
-                    api_origins.insert(origin);
+            for op in analysis.graphql_ops {
+                graphql_ops.insert(op);
+            }
+            if let Some(hop1_urls) = hop1_out.as_deref_mut() {
+                for raw_chunk_url in analysis.dynamic_chunk_urls {
+                    let canon = canonicalize_bundle_url(&raw_chunk_url);
+                    if seen_urls.insert(canon.clone()) {
+                        crawl_stats.bundles_discovered += 1;
+                        hop1_urls.insert(canon);
+                    } else {
+                        crawl_stats.bundles_deduped += 1;
+                    }
                 }
-                if matches!(
-                    cand.call_site.as_str(),
-                    "string_literal" | "template_literal" | "absolute_url" | "api_origin_url"
-                ) && ast_resolved_paths.contains(&clean_path)
+            }
+
+            shapes.merge(analysis.shapes);
+            let filename = analysis.filename;
+
+            for cand in analysis.ast_cands {
+                let is_ws_url = cand.path.starts_with("ws://") || cand.path.starts_with("wss://");
+                if let Some((origin_opt, clean_path)) =
+                    normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
                 {
+                    if let Some(origin) = origin_opt
+                        && is_valid_api_origin(&origin)
+                    {
+                        api_origins.insert(origin);
+                    }
+                    ast_resolved_paths.insert(clean_path.clone());
+                    let method = if is_ws_url {
+                        "WS"
+                    } else {
+                        cand.method.as_str()
+                    };
+                    record_candidate(
+                        &mut endpoint_map,
+                        method,
+                        clean_path,
+                        format!("ast:{}:{}", filename, cand.call_site),
+                    );
                     yielded_endpoint = true;
-                    continue;
                 }
-                let method = if is_ws_url { "WS" } else { cand.method.as_str() };
-                record_candidate(
-                    &mut endpoint_map,
-                    method,
-                    clean_path,
-                    format!("bundle:{}:{}", filename, cand.call_site),
-                );
-                yielded_endpoint = true;
             }
-        }
-        yielded_endpoint
-    };
 
-    let is_budget_exhausted = |fetched: usize, total_bytes: usize, max_bundles_cap: usize| -> bool {
-        fetched >= max_bundles_cap
-            || total_bytes >= crawl_cfg.max_total_bundle_bytes
-            || crawl_start.elapsed().as_millis() >= u128::from(crawl_cfg.max_crawl_duration_ms)
-    };
+            for cand in analysis.minified_cands {
+                let is_ws_url = cand.path.starts_with("ws://") || cand.path.starts_with("wss://");
+                if let Some((origin_opt, clean_path)) =
+                    normalize_and_filter_api_candidate(&cand.path, &entry_origin, &entry_host)
+                {
+                    if let Some(origin) = origin_opt
+                        && is_valid_api_origin(&origin)
+                    {
+                        api_origins.insert(origin);
+                    }
+                    if matches!(
+                        cand.call_site.as_str(),
+                        "string_literal" | "template_literal" | "absolute_url" | "api_origin_url"
+                    ) && ast_resolved_paths.contains(&clean_path)
+                    {
+                        yielded_endpoint = true;
+                        continue;
+                    }
+                    let method = if is_ws_url {
+                        "WS"
+                    } else {
+                        cand.method.as_str()
+                    };
+                    record_candidate(
+                        &mut endpoint_map,
+                        method,
+                        clean_path,
+                        format!("bundle:{}:{}", filename, cand.call_site),
+                    );
+                    yielded_endpoint = true;
+                }
+            }
+            yielded_endpoint
+        };
+
+    let is_budget_exhausted =
+        |fetched: usize, total_bytes: usize, max_bundles_cap: usize| -> bool {
+            fetched >= max_bundles_cap
+                || total_bytes >= crawl_cfg.max_total_bundle_bytes
+                || crawl_start.elapsed().as_millis() >= u128::from(crawl_cfg.max_crawl_duration_ms)
+        };
 
     // Pass 1: Fetch hop-0 scripts up to `hop0_initial_cap` within total byte/time budgets,
     // then analyze fetched bundles in parallel across available CPU cores.
@@ -1837,6 +1924,32 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
             request_shapes.push(shape);
         }
     }
+    for (page_url, page_html) in &pages {
+        let forms = extract_html_forms(page_html);
+        for shape in html_forms_to_request_shapes(page_url, &forms) {
+            if let Some((_, clean_path)) =
+                normalize_and_filter_api_candidate(&shape.path, &entry_origin, &entry_host)
+            {
+                let mut shape = shape;
+                shape.path = clean_path.clone();
+                record_candidate(
+                    &mut endpoint_map,
+                    &shape.method,
+                    clean_path,
+                    "html:form".to_string(),
+                );
+                request_shapes.push(shape);
+            } else if shape.path.starts_with('/') && shape.path.len() > 1 {
+                record_candidate(
+                    &mut endpoint_map,
+                    &shape.method,
+                    shape.path.clone(),
+                    "html:form".to_string(),
+                );
+                request_shapes.push(shape);
+            }
+        }
+    }
     for page in &ssr_pages {
         let mut query_keys: BTreeSet<String> = page.extraction.query_keys.iter().cloned().collect();
         if let Ok(parsed) = url::Url::parse(&page.url) {
@@ -1899,7 +2012,101 @@ pub fn inspect_web_frontend_with<F: WebFetcher>(
         crawl_stats,
         ssr_pages,
         challenged_bundles,
+        openapi_documents: if crawl_start.elapsed().as_millis()
+            >= u128::from(crawl_cfg.max_crawl_duration_ms)
+        {
+            Vec::new()
+        } else {
+            discover_openapi_documents(
+                fetcher,
+                effective_entry_url,
+                &entry_origin,
+                &pages,
+                &html_resp,
+                crawl_cfg.max_bundle_bytes,
+                remaining_timeout_secs(),
+            )
+        },
+        documented_remotes: collect_documented_remotes(&pages),
     })
+}
+
+fn discover_openapi_documents<F: WebFetcher>(
+    fetcher: &F,
+    entry_url: &str,
+    entry_origin: &str,
+    pages: &[(String, String)],
+    entry_resp: &WebResponse,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Vec<DiscoveredOpenApi> {
+    let mut urls = BTreeSet::new();
+    if looks_like_openapi_document(&entry_resp.body) {
+        urls.insert(entry_url.to_string());
+    }
+    for (page_url, html) in pages {
+        for url in extract_openapi_document_urls(page_url, html) {
+            urls.insert(url);
+        }
+    }
+    for path in WELL_KNOWN_OPENAPI_PATHS {
+        urls.insert(format!("{entry_origin}{path}"));
+    }
+    let mut docs = Vec::new();
+    let mut seen_bodies = BTreeSet::new();
+    let mut seen_urls = BTreeSet::new();
+    let mut pending: Vec<String> = urls.into_iter().collect();
+    let mut hops = 0usize;
+    while let Some(url) = pending.pop() {
+        if hops >= 12 || docs.len() >= 4 {
+            break;
+        }
+        if !seen_urls.insert(url.clone()) {
+            continue;
+        }
+        hops += 1;
+        if looks_like_openapi_document(&entry_resp.body) && url == entry_url {
+            if seen_bodies.insert(entry_resp.body.clone()) {
+                docs.push(DiscoveredOpenApi {
+                    url: entry_url.to_string(),
+                    body: entry_resp.body.clone(),
+                });
+            }
+            continue;
+        }
+        let Ok(resp) = fetcher.fetch(
+            &url,
+            Some("application/json,application/yaml,text/yaml,text/html;q=0.8,*/*;q=0.5"),
+            max_bytes,
+            timeout_secs,
+        ) else {
+            continue;
+        };
+        if !(200..300).contains(&resp.status) {
+            continue;
+        }
+        if looks_like_openapi_document(&resp.body) {
+            if seen_bodies.insert(resp.body.clone()) {
+                docs.push(DiscoveredOpenApi {
+                    url: if resp.url.is_empty() { url } else { resp.url },
+                    body: resp.body,
+                });
+            }
+            continue;
+        }
+        let nested_base = if resp.url.is_empty() {
+            url.as_str()
+        } else {
+            resp.url.as_str()
+        };
+        for nested in extract_openapi_document_urls(nested_base, &resp.body) {
+            if !pending.iter().any(|u| u == &nested) {
+                pending.push(nested);
+            }
+        }
+    }
+    docs.sort_by(|a, b| a.url.cmp(&b.url));
+    docs
 }
 
 /// Deterministically prioritizes likely application entry bundles (`/entry/`, `app`, `main`, `index`)
@@ -1929,11 +2136,7 @@ fn prioritize_hop0_scripts(urls: &[String]) -> Vec<String> {
 ///
 /// Deduplicates only overlapping regex spans (not distinct reference occurrences) so callers can
 /// accurately count deduplicated references prior to fetching.
-fn extract_dynamic_chunk_urls_raw(
-    bundle_url: &str,
-    source: &str,
-    entry_host: &str,
-) -> Vec<String> {
+fn extract_dynamic_chunk_urls_raw(bundle_url: &str, source: &str, entry_host: &str) -> Vec<String> {
     static DYNAMIC_IMPORT_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static RELATIVE_FROM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static FRAMEWORK_CHUNK_RE: OnceLock<Option<Regex>> = OnceLock::new();
@@ -2484,10 +2687,7 @@ impl SpaAuthSignals {
                 oauth_alts,
             );
         }
-        if self.csrf_header.is_some()
-            || self.has_credentials_include
-            || self.has_session_endpoint
-        {
+        if self.csrf_header.is_some() || self.has_credentials_include || self.has_session_endpoint {
             return (
                 AuthFlow::BrowserSession {
                     login_url: self.login_url.unwrap_or_default(),
@@ -2627,7 +2827,8 @@ fn param_descriptiveness_score(path: &str) -> usize {
         .filter_map(|seg| seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
         .map(|name| {
             let len_score = name.len().min(20);
-            let has_lower_word = name.len() >= 3 && name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+            let has_lower_word =
+                name.len() >= 3 && name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
             len_score + if has_lower_word { 10 } else { 0 }
         })
         .sum()
@@ -2986,7 +3187,8 @@ fn extract_minified_bundle_endpoints(
             || memchr::memmem::find(src_bytes, b"wss://").is_some())
         && let Some(re) = WS_URL_RE
             .get_or_init(|| {
-                Regex::new(r#"["'`](wss?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[^"'`\s\r\n]*)?)["'`]"#).ok()
+                Regex::new(r#"["'`](wss?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[^"'`\s\r\n]*)?)["'`]"#)
+                    .ok()
             })
             .as_ref()
     {
@@ -3085,14 +3287,13 @@ fn normalize_template_placeholders(raw: &str) -> String {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
-        let param_name = if cleaned.is_empty()
-            || cleaned.chars().next().is_some_and(|c| c.is_ascii_digit())
-        {
-            counter += 1;
-            format!("param_{counter}")
-        } else {
-            cleaned
-        };
+        let param_name =
+            if cleaned.is_empty() || cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                counter += 1;
+                format!("param_{counter}")
+            } else {
+                cleaned
+            };
         out.push('{');
         out.push_str(&param_name);
         out.push('}');
@@ -3105,7 +3306,11 @@ fn normalize_template_placeholders(raw: &str) -> String {
 fn registrable_domain(host: &str) -> Option<String> {
     let parts: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
     if parts.len() >= 2 {
-        Some(format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]))
+        Some(format!(
+            "{}.{}",
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        ))
     } else {
         None
     }
@@ -3165,8 +3370,7 @@ fn is_same_site_as_entry(host_lower: &str, entry_host: &str) -> bool {
     if host_lower == entry_lower {
         return true;
     }
-    registrable_domain(&entry_lower)
-        .is_some_and(|dom| host_matches_domain(host_lower, &dom))
+    registrable_domain(&entry_lower).is_some_and(|dom| host_matches_domain(host_lower, &dom))
 }
 
 fn is_static_asset_host(host: &str) -> bool {
@@ -3213,9 +3417,9 @@ fn normalize_ssr_page_path(
     // SSR HTML routes are public pages, not `/api/` prefixes; keep the observed path.
     if !clean.starts_with('/')
         || clean.contains("//")
-        || !clean.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.')
-        })
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
     {
         return normalize_and_filter_api_candidate(clean, entry_origin, entry_host);
     }
@@ -3410,7 +3614,11 @@ fn singularize_parent_noun(raw_seg: &str) -> String {
 /// Infers `POST` for GraphQL and mutating auth/action leaf paths when no explicit HTTP method
 /// was captured from a JS bundle literal.
 fn infer_default_web_method(path: &str) -> &'static str {
-    let clean = path.split(['?', '#']).next().unwrap_or(path).trim_end_matches('/');
+    let clean = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches('/');
     let leaf = clean.rsplit('/').next().unwrap_or("");
     if leaf.eq_ignore_ascii_case("graphql")
         || leaf.eq_ignore_ascii_case("logout")
@@ -3443,8 +3651,13 @@ fn semantic_param_name_for_minified(normalized_segments: &[String]) -> String {
         .rev()
         .find(|s| {
             !s.starts_with('{')
-                && !matches!(s.to_ascii_lowercase().as_str(), "api" | "ws" | "js" | "rest")
-                && !(s.starts_with('v') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit()))
+                && !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "api" | "ws" | "js" | "rest"
+                )
+                && !(s.starts_with('v')
+                    && s.len() > 1
+                    && s[1..].chars().all(|c| c.is_ascii_digit()))
         })
         .map_or_else(|| "item".to_string(), |s| singularize_parent_noun(s));
     let base = format!("{parent}_id");
@@ -3469,7 +3682,8 @@ fn is_resource_id_literal(seg: &str) -> bool {
     let hex = seg.chars().filter(char::is_ascii_hexdigit).count();
     let dashes = seg.matches('-').count();
     let is_uuid = seg.len() == 36 && dashes == 4 && hex == 32;
-    let is_long_hex = seg.len() >= 16 && hex == seg.len() && seg.chars().any(|c| c.is_ascii_digit());
+    let is_long_hex =
+        seg.len() >= 16 && hex == seg.len() && seg.chars().any(|c| c.is_ascii_digit());
     is_uuid || is_long_hex
 }
 
@@ -3479,8 +3693,24 @@ fn is_text_field_name(leaf: &str) -> bool {
     let last = flag.rsplit('-').next().unwrap_or_default();
     matches!(
         last,
-        "name" | "username" | "email" | "message" | "content" | "description" | "text" | "title" | "code"
-            | "comment" | "note" | "notes" | "caption" | "url" | "country" | "confirm" | "phone" | "reason"
+        "name"
+            | "username"
+            | "email"
+            | "message"
+            | "content"
+            | "description"
+            | "text"
+            | "title"
+            | "code"
+            | "comment"
+            | "note"
+            | "notes"
+            | "caption"
+            | "url"
+            | "country"
+            | "confirm"
+            | "phone"
+            | "reason"
     )
 }
 
@@ -3617,7 +3847,16 @@ fn normalize_and_filter_api_candidate(
     // unless it is `/graphql`, and bare `/_next/data/{buildId}` with no data route.
     if matches!(
         lower.as_str(),
-        "/api" | "/api/v1" | "/api/v2" | "/api/v3" | "/v1" | "/v2" | "/v3" | "/_next/data" | "/api/trpc" | "/trpc"
+        "/api"
+            | "/api/v1"
+            | "/api/v2"
+            | "/api/v3"
+            | "/v1"
+            | "/v2"
+            | "/v3"
+            | "/_next/data"
+            | "/api/trpc"
+            | "/trpc"
     ) {
         return None;
     }
@@ -3817,6 +4056,7 @@ fn detect_password_login(shapes: &[RequestShape], bearer: bool) -> Option<AuthFl
             password_md5: password.ty == FieldType::Md5,
             static_fields: login_constants(shape),
             bearer,
+            form_urlencoded: !shape.sends_json && !shape.multipart,
         })
     })
 }
@@ -3862,7 +4102,12 @@ fn append_shape_params(shape: &RequestShape, params: &mut Vec<ParamSpec>) {
                     name: field.name.clone(),
                     cli_flag: format!("--{kind}-stdin"),
                     location,
-                    param_type: if field.ty == FieldType::Md5 { "secret_md5" } else { "secret" }.to_string(),
+                    param_type: if field.ty == FieldType::Md5 {
+                        "secret_md5"
+                    } else {
+                        "secret"
+                    }
+                    .to_string(),
                     required: field.required,
                     description: Some(format!("Read the {kind} from one line of stdin")),
                     default: None,
@@ -3890,13 +4135,21 @@ fn append_shape_params(shape: &RequestShape, params: &mut Vec<ParamSpec>) {
             let is_file = shape.multipart
                 && in_body
                 && matches!(field.ty, FieldType::Unknown)
-                && (leaf.starts_with("attachment") || leaf.starts_with("file") || shape.body.len() == 1);
+                && (leaf.starts_with("attachment")
+                    || leaf.starts_with("file")
+                    || shape.body.len() == 1);
             let ptype = match field.ty {
                 _ if is_file => "file",
                 FieldType::Array if !in_body => "string[]",
                 _ if !in_body && leaf.ends_with("[]") => "string[]",
-                FieldType::Unknown if in_body && !shape.multipart && !is_text_field_name(&leaf) => "json",
-                FieldType::Unknown | FieldType::String | FieldType::Md5 | FieldType::Object if !in_body => "string",
+                FieldType::Unknown if in_body && !shape.multipart && !is_text_field_name(&leaf) => {
+                    "json"
+                }
+                FieldType::Unknown | FieldType::String | FieldType::Md5 | FieldType::Object
+                    if !in_body =>
+                {
+                    "string"
+                }
                 FieldType::Unknown | FieldType::String | FieldType::Md5 => "string",
                 FieldType::Integer => "integer",
                 FieldType::Number => "number",
@@ -3912,18 +4165,27 @@ fn append_shape_params(shape: &RequestShape, params: &mut Vec<ParamSpec>) {
                 "string[]" => "comma-separated list",
                 other => other,
             };
-            let place = if in_body { "Body field" } else { "Query parameter" };
+            let place = if in_body {
+                "Body field"
+            } else {
+                "Query parameter"
+            };
             // `data.exercise.id` reads as `--exercise-id`; a bare `--id` would look like the route's id.
             let flag_name = match segments.as_slice() {
                 [.., parent, id] if in_body && id == "id" => format!("{parent}_id"),
                 _ => leaf,
             };
-            (to_kebab_flag(&flag_name), ptype, format!("{place} '{label}' ({what})"))
+            (
+                to_kebab_flag(&flag_name),
+                ptype,
+                format!("{place} '{label}' ({what})"),
+            )
         };
 
         let taken = |flag: &str, params: &[ParamSpec]| {
             params.iter().any(|p| p.cli_flag == flag)
-                || (RESERVED_FLAGS.contains(&flag) && !matches!(flag, "--limit" | "--offset" | "--cursor"))
+                || (RESERVED_FLAGS.contains(&flag)
+                    && !matches!(flag, "--limit" | "--offset" | "--cursor"))
                 || flag == "--dry-run"
         };
         let mut flag = base_flag.clone();
@@ -3971,7 +4233,9 @@ fn qualify_colliding_command_paths(endpoints: &mut [EndpointSpec]) {
             .path_template
             .split('/')
             .filter(|s| !s.is_empty() && !s.starts_with('{') && *s != "api")
-            .filter(|s| !(s.starts_with('v') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit())))
+            .filter(|s| {
+                !(s.starts_with('v') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit()))
+            })
             .map(|s| to_kebab_flag(s).trim_start_matches('-').to_string())
             .collect();
         let resource = segments.join("-");
@@ -3984,7 +4248,9 @@ fn qualify_colliding_command_paths(endpoints: &mut [EndpointSpec]) {
 
 /// `credentialLogin` -> `Credential login`
 fn humanize_operation(name: &str) -> String {
-    let words = to_kebab_flag(name).trim_start_matches('-').replace('-', " ");
+    let words = to_kebab_flag(name)
+        .trim_start_matches('-')
+        .replace('-', " ");
     let mut chars = words.chars();
     chars
         .next()
@@ -4012,7 +4278,7 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
 ) -> Result<SynthesisBundle, ToolError> {
     let report = inspect_web_frontend_with(entry_url, opts, fetcher)?;
 
-    if report.endpoints.is_empty() {
+    if report.endpoints.is_empty() && report.openapi_documents.is_empty() {
         return Err(ToolError::new(
             ErrorKind::Usage,
             format!(
@@ -4025,6 +4291,21 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
         ));
     }
 
+    let fetch_origin = url::Url::parse(entry_url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization());
+    if report.endpoints.is_empty() {
+        let mut bundle = fuse_discovered_openapi(
+            cli_name,
+            fetch_origin.as_deref(),
+            policy,
+            None,
+            &report.openapi_documents,
+        )?;
+        attach_documented_remote_unknowns(&mut bundle, &report.documented_remotes);
+        return Ok(bundle);
+    }
+
     let parsed_entry = url::Url::parse(entry_url).map_err(|e| {
         ToolError::new(
             ErrorKind::Usage,
@@ -4032,7 +4313,10 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
         )
     })?;
     let entry_origin = parsed_entry.origin().ascii_serialization();
-    let entry_host = parsed_entry.host_str().unwrap_or_default().to_ascii_lowercase();
+    let entry_host = parsed_entry
+        .host_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let (base_url, extra_origins) = select_preferred_base_url(
         &entry_origin,
         &entry_host,
@@ -4282,6 +4566,8 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
                     Some("multipart/form-data".to_string())
                 } else if s.sends_json {
                     Some("application/json".to_string())
+                } else if !s.body.is_empty() {
+                    Some("application/x-www-form-urlencoded".to_string())
                 } else {
                     None
                 }
@@ -4312,7 +4598,10 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
             let rec = EvidenceRecord::new(
                 SourceKind::JsBundleAst,
                 format!("{base_url}#GRAPHQL:{}:{}", op.kind, op.name),
-                format!("GraphQL {} {} via {} -> {command_path}", op.kind, op.name, gql_ep.path),
+                format!(
+                    "GraphQL {} {} via {} -> {command_path}",
+                    op.kind, op.name, gql_ep.path
+                ),
                 Confidence::Medium,
                 serde_json::json!({
                     "method": "POST",
@@ -4390,7 +4679,7 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
         other => other,
     };
 
-    Ok(SynthesisBundle {
+    let bundle = SynthesisBundle {
         target: TargetSpec {
             schema_version: 1,
             cli_name: cli_name.to_string(),
@@ -4407,6 +4696,96 @@ pub fn synthesize_from_web_url_with<F: WebFetcher>(
         },
         scrubbed_exchanges,
         ledger,
+    };
+    let mut bundle = fuse_discovered_openapi(
+        cli_name,
+        fetch_origin.as_deref(),
+        policy,
+        Some(bundle),
+        &report.openapi_documents,
+    )?;
+    attach_documented_remote_unknowns(&mut bundle, &report.documented_remotes);
+    Ok(bundle)
+}
+
+fn collect_documented_remotes(pages: &[(String, String)]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for (_, html) in pages {
+        for remote in extract_ssh_remotes(html) {
+            let line = match remote.command {
+                Some(cmd) => format!("ssh {} {cmd}", remote.user_host),
+                None => format!("ssh {}", remote.user_host),
+            };
+            out.insert(line);
+        }
+        for url in extract_git_clone_urls(html) {
+            out.insert(format!("git clone {url}"));
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn attach_documented_remote_unknowns(bundle: &mut SynthesisBundle, remotes: &[String]) {
+    if remotes.is_empty() {
+        return;
+    }
+    if bundle
+        .target
+        .unknowns
+        .iter()
+        .any(|u| u.id == "unk_web_documented_remotes")
+    {
+        return;
+    }
+    bundle.target.unknowns.push(ResidualUnknown {
+        id: "unk_web_documented_remotes".to_string(),
+        kind: "documented_ssh_or_git_remote".to_string(),
+        question: format!(
+            "Public HTML documents non-HTTP remotes that are outside the generated HTTP CLI: {}.",
+            remotes.join("; ")
+        ),
+        suggested_action: "Use the documented SSH/Git remote with the site's published client; HTTP maintainer actions remain available when the site exposes them as forms or OpenAPI operations.".to_string(),
+        resolved: false,
+    });
+}
+
+fn fuse_discovered_openapi(
+    cli_name: &str,
+    fetch_origin: Option<&str>,
+    policy: PolicyMode,
+    web_bundle: Option<SynthesisBundle>,
+    docs: &[DiscoveredOpenApi],
+) -> Result<SynthesisBundle, ToolError> {
+    let mut merged = web_bundle;
+    for doc in docs {
+        let spec = synthesize_from_openapi_with_origin(
+            cli_name,
+            &doc.url,
+            &doc.body,
+            policy,
+            fetch_origin,
+        )?;
+        merged = Some(match merged {
+            Some(mut current) => {
+                let fused = fuse_specs(&spec.target, &current.target);
+                for rec in spec.ledger.iter() {
+                    current.ledger.insert(rec.clone());
+                }
+                current.scrubbed_exchanges.extend(spec.scrubbed_exchanges);
+                SynthesisBundle {
+                    target: fused.merged,
+                    scrubbed_exchanges: current.scrubbed_exchanges,
+                    ledger: current.ledger,
+                }
+            }
+            None => spec,
+        });
+    }
+    merged.ok_or_else(|| {
+        ToolError::new(
+            ErrorKind::Usage,
+            "no frontend API endpoints or OpenAPI documents discovered",
+        )
     })
 }
 
@@ -4623,8 +5002,13 @@ mod tests {
             assert!(urls.iter().any(|u| u == want), "missing {want} in {urls:?}");
         }
         let page = "<!doctype html><html><head><title>Client Challenge</title></head></html>";
-        let err = check_bot_challenge_with_ctype("https://app.example.test/", 200, Some("text/html"), page)
-            .unwrap_err();
+        let err = check_bot_challenge_with_ctype(
+            "https://app.example.test/",
+            200,
+            Some("text/html"),
+            page,
+        )
+        .unwrap_err();
         assert_eq!(err.kind, ErrorKind::BotChallengeRequired);
     }
 
@@ -4685,10 +5069,16 @@ mod tests {
                <a href="https://login.microsoftonline.com/common/oauth2/v2.0/authorize">MS</a>"#,
         );
         let (primary, alts) = signals.into_auth_flow_and_alternatives("DEMO");
-        assert!(matches!(primary, AuthFlow::OAuth2Pkce { ref authorize_url, .. } if authorize_url.contains("accounts.google.com")));
+        assert!(
+            matches!(primary, AuthFlow::OAuth2Pkce { ref authorize_url, .. } if authorize_url.contains("accounts.google.com"))
+        );
         assert_eq!(alts.len(), 2);
-        assert!(matches!(&alts[0], AuthFlow::OAuth2Pkce { authorize_url, .. } if authorize_url.contains("github.com/login/oauth")));
-        assert!(matches!(&alts[1], AuthFlow::OAuth2Pkce { authorize_url, .. } if authorize_url.contains("login.microsoftonline.com")));
+        assert!(
+            matches!(&alts[0], AuthFlow::OAuth2Pkce { authorize_url, .. } if authorize_url.contains("github.com/login/oauth"))
+        );
+        assert!(
+            matches!(&alts[1], AuthFlow::OAuth2Pkce { authorize_url, .. } if authorize_url.contains("login.microsoftonline.com"))
+        );
     }
 
     #[test]
@@ -4776,11 +5166,21 @@ const cross="https://api.acme.test/v1/status";
             .map(|e| e.path_template.as_str())
             .collect();
         assert!(paths.contains(&"/api/v1/crates"), "paths={paths:?}");
-        assert!(paths.contains(&"/api/v1/crates/{crate_id}/versions"), "paths={paths:?}");
-        assert!(paths.contains(&"/api/v1/users/{id}/profile"), "paths={paths:?}");
+        assert!(
+            paths.contains(&"/api/v1/crates/{crate_id}/versions"),
+            "paths={paths:?}"
+        );
+        assert!(
+            paths.contains(&"/api/v1/users/{id}/profile"),
+            "paths={paths:?}"
+        );
         assert!(paths.contains(&"/api/v1/summary"), "paths={paths:?}");
         assert!(paths.contains(&"/api/v1/health"), "paths={paths:?}");
-        assert!(!paths.iter().any(|p| p.contains("svg") || p.contains("logo.png")));
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("svg") || p.contains("logo.png"))
+        );
 
         // Probe-get captured scrubbed exchanges and inferred output fields + cursor pagination!
         assert!(bundle_a.scrubbed_exchanges.len() >= 2);
@@ -4890,15 +5290,24 @@ const cross="https://api.acme.test/v1/status";
             .collect();
 
         assert!(pairs.contains(&("POST".to_string(), "/api/v2/exercises".to_string())));
-        assert!(pairs.contains(&("PATCH".to_string(), "/api/v2/exercises/{exercise_id}".to_string())));
-        assert!(pairs.contains(&("DELETE".to_string(), "/api/v2/exercises/{exercise_id}".to_string())));
+        assert!(pairs.contains(&(
+            "PATCH".to_string(),
+            "/api/v2/exercises/{exercise_id}".to_string()
+        )));
+        assert!(pairs.contains(&(
+            "DELETE".to_string(),
+            "/api/v2/exercises/{exercise_id}".to_string()
+        )));
         assert!(pairs.contains(&("GET".to_string(), "/api/v2/equipment-types".to_string())));
         assert!(pairs.contains(&("GET".to_string(), "/api/v2/profile".to_string())));
         assert!(pairs.contains(&("GET".to_string(), "/api/v2/logs".to_string())));
 
         // AST-resolved write-only paths must NOT be polluted by phantom fallback `GET`s.
         assert!(!pairs.contains(&("GET".to_string(), "/api/v2/exercises".to_string())));
-        assert!(!pairs.contains(&("GET".to_string(), "/api/v2/exercises/{exercise_id}".to_string())));
+        assert!(!pairs.contains(&(
+            "GET".to_string(),
+            "/api/v2/exercises/{exercise_id}".to_string()
+        )));
         // Next.js internal framework keys must be filtered out.
         assert!(!pairs.iter().any(|(_, p)| p == "/_head" || p == "/_next"));
     }
@@ -4967,7 +5376,11 @@ const cross="https://api.acme.test/v1/status";
         assert!(paths.contains("/api/v1/search"), "paths={paths:?}");
 
         // Must reject w3.org SVG/MathML namespaces and Next.js internal noise routes.
-        assert!(!paths.iter().any(|p| p.contains("svg") || p.contains("MathML")));
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("svg") || p.contains("MathML"))
+        );
         assert!(!paths.contains("/_not-found"));
         assert!(!paths.contains("/_global-error"));
         assert!(!paths.iter().any(|p| p.starts_with("/_next/data")));
@@ -5017,7 +5430,12 @@ const cross="https://api.acme.test/v1/status";
 
         // Must prefer dedicated `https://api.modrinth.test` as base_url and keep entry origin in extra_origins.
         assert_eq!(bundle.target.base_url, "https://api.modrinth.test");
-        assert!(bundle.target.extra_origins.contains(&"https://modrinth.test".to_string()));
+        assert!(
+            bundle
+                .target
+                .extra_origins
+                .contains(&"https://modrinth.test".to_string())
+        );
 
         // Must probe against `https://api.modrinth.test/v2/tag/category` and capture cassette.
         assert_eq!(bundle.scrubbed_exchanges.len(), 1);
@@ -5034,7 +5452,10 @@ const cross="https://api.acme.test/v1/status";
             .map(|e| e.path_template.as_str())
             .collect();
         assert!(paths.contains(&"/v2/project/{id}"), "paths={paths:?}");
-        assert!(paths.contains(&"/v3/collection/{collection_id}"), "paths={paths:?}");
+        assert!(
+            paths.contains(&"/v3/collection/{collection_id}"),
+            "paths={paths:?}"
+        );
         assert!(!paths.contains(&"/v3/collection/{C4}"), "paths={paths:?}");
 
         let clispec = compile_target_to_clispec(&bundle.target);
@@ -5135,12 +5556,9 @@ const cross="https://api.acme.test/v1/status";
             }),
         );
 
-        let report = inspect_web_frontend_with(
-            "https://hf.test/",
-            &WebFrontendOptions::default(),
-            &fetcher,
-        )
-        .unwrap();
+        let report =
+            inspect_web_frontend_with("https://hf.test/", &WebFrontendOptions::default(), &fetcher)
+                .unwrap();
         let paths: BTreeSet<&str> = report.endpoints.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains("/api/v1/models"), "paths={paths:?}");
         assert!(paths.contains("/api/v1/datasets"), "paths={paths:?}");
@@ -5297,9 +5715,15 @@ const cross="https://api.acme.test/v1/status";
             ..WebFrontendOptions::default()
         };
         let run = |opts: &WebFrontendOptions| {
-            synthesize_from_web_url_with("gym", "https://gym.test/login", opts, PolicyMode::CleanRoom, &fetcher)
-                .unwrap()
-                .target
+            synthesize_from_web_url_with(
+                "gym",
+                "https://gym.test/login",
+                opts,
+                PolicyMode::CleanRoom,
+                &fetcher,
+            )
+            .unwrap()
+            .target
         };
         let target = run(&options);
 
@@ -5312,31 +5736,60 @@ const cross="https://api.acme.test/v1/status";
                 password_md5: true,
                 static_fields: vec![("/platform".to_string(), serde_json::json!("web"))],
                 bearer: false,
+                form_urlencoded: false,
             }
         );
         let routes: BTreeMap<&str, (&str, &str)> = target
             .endpoints
             .iter()
-            .map(|e| (e.command_path.as_str(), (e.method.as_str(), e.path_template.as_str())))
+            .map(|e| {
+                (
+                    e.command_path.as_str(),
+                    (e.method.as_str(), e.path_template.as_str()),
+                )
+            })
             .collect();
         assert_eq!(
             routes,
             BTreeMap::from([
-                ("comments-like create", ("POST", "/api/comments/{comment_id}/like")),
+                (
+                    "comments-like create",
+                    ("POST", "/api/comments/{comment_id}/like")
+                ),
                 ("days create", ("POST", "/api/routines/{id}/days")),
                 ("media get", ("GET", "/api/media/{media_id}")),
                 ("posts-like create", ("POST", "/api/posts/{post_id}/like")),
             ]),
             "login is `auth login`, admin is excluded, a UUID is a parameter"
         );
-        let day = &target.endpoints.iter().find(|e| e.command_path == "days create").unwrap();
+        let day = &target
+            .endpoints
+            .iter()
+            .find(|e| e.command_path == "days create")
+            .unwrap();
         let name = day.params.iter().find(|p| p.name == "/data/name").unwrap();
-        assert_eq!((name.cli_flag.as_str(), name.param_type.as_str()), ("--name", "string"));
+        assert_eq!(
+            (name.cli_flag.as_str(), name.param_type.as_str()),
+            ("--name", "string")
+        );
         assert_eq!(name.default, Some(serde_json::json!("New Day")));
-        assert!(!target.unknowns.iter().any(|u| u.id == "unk_web_crawl_budget"));
+        assert!(
+            !target
+                .unknowns
+                .iter()
+                .any(|u| u.id == "unk_web_crawl_budget")
+        );
 
-        let truncated = WebFrontendOptions { max_bundles: 1, ..options };
-        assert!(run(&truncated).unknowns.iter().any(|u| u.id == "unk_web_crawl_budget"));
+        let truncated = WebFrontendOptions {
+            max_bundles: 1,
+            ..options
+        };
+        assert!(
+            run(&truncated)
+                .unknowns
+                .iter()
+                .any(|u| u.id == "unk_web_crawl_budget")
+        );
     }
 
     #[test]
@@ -5364,8 +5817,14 @@ const cross="https://api.acme.test/v1/status";
         )
         .unwrap();
         let paths: BTreeSet<&str> = report.endpoints.iter().map(|e| e.path.as_str()).collect();
-        assert!(!paths.contains("/api/event"), "plausible /api/event must be filtered: {paths:?}");
-        assert!(paths.contains("/api/page_views/{page_view_id}"), "paths={paths:?}");
+        assert!(
+            !paths.contains("/api/event"),
+            "plausible /api/event must be filtered: {paths:?}"
+        );
+        assert!(
+            paths.contains("/api/page_views/{page_view_id}"),
+            "paths={paths:?}"
+        );
         assert!(
             paths.contains("/api/v1/entities/{entity_id}/items/{item_id}"),
             "paths={paths:?}"
@@ -5421,8 +5880,14 @@ const cross="https://api.acme.test/v1/status";
             .iter()
             .map(|e| (e.method.as_str(), e.path.as_str()))
             .collect();
-        assert!(pairs.contains(&("GET", "/api/v1/guides")), "pairs={pairs:?}");
-        assert!(pairs.contains(&("POST", "/api/v1/docs/{slug}")), "pairs={pairs:?}");
+        assert!(
+            pairs.contains(&("GET", "/api/v1/guides")),
+            "pairs={pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("POST", "/api/v1/docs/{slug}")),
+            "pairs={pairs:?}"
+        );
     }
 
     #[test]
@@ -5527,11 +5992,20 @@ const cross="https://api.acme.test/v1/status";
             .map(|e| (e.method.as_str(), e.path_template.as_str()))
             .collect();
         assert!(pairs.contains(&("GET", "/clicked")), "pairs={pairs:?}");
-        assert!(pairs.contains(&("POST", "/items/create")), "pairs={pairs:?}");
+        assert!(
+            pairs.contains(&("POST", "/items/create")),
+            "pairs={pairs:?}"
+        );
         assert!(pairs.contains(&("PUT", "/items/42")), "pairs={pairs:?}");
-        assert!(pairs.contains(&("PATCH", "/items/42/title")), "pairs={pairs:?}");
+        assert!(
+            pairs.contains(&("PATCH", "/items/42/title")),
+            "pairs={pairs:?}"
+        );
         assert!(pairs.contains(&("DELETE", "/items/42")), "pairs={pairs:?}");
-        assert!(pairs.contains(&("GET", "/packages/search")), "pairs={pairs:?}");
+        assert!(
+            pairs.contains(&("GET", "/packages/search")),
+            "pairs={pairs:?}"
+        );
         assert!(pairs.contains(&("POST", "/sessions")), "pairs={pairs:?}");
 
         let clispec = compile_target_to_clispec(&bundle.target);
@@ -5604,15 +6078,30 @@ const cross="https://api.acme.test/v1/status";
             .iter()
             .map(|e| (e.method.as_str(), e.path.as_str()))
             .collect();
-        assert!(pairs.contains(&("POST", "/api/v1/remix-data")), "pairs={pairs:?}");
-        assert!(pairs.contains(&("GET", "/api/v1/route-detail")), "pairs={pairs:?}");
+        assert!(
+            pairs.contains(&("POST", "/api/v1/remix-data")),
+            "pairs={pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("GET", "/api/v1/route-detail")),
+            "pairs={pairs:?}"
+        );
         assert!(
             pairs.contains(&("GET", "/docs/getting-started/__data.json")),
             "pairs={pairs:?}"
         );
-        assert!(pairs.contains(&("GET", "/api/trpc/user.byId")), "pairs={pairs:?}");
-        assert!(pairs.contains(&("GET", "/api/trpc/post.list")), "pairs={pairs:?}");
-        assert!(pairs.contains(&("GET", "/api/trpc/tag.list")), "pairs={pairs:?}");
+        assert!(
+            pairs.contains(&("GET", "/api/trpc/user.byId")),
+            "pairs={pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("GET", "/api/trpc/post.list")),
+            "pairs={pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("GET", "/api/trpc/tag.list")),
+            "pairs={pairs:?}"
+        );
     }
 
     #[test]
@@ -5649,13 +6138,23 @@ const cross="https://api.acme.test/v1/status";
                 csrf_header: None,
             }
         );
-        let paths: BTreeSet<&str> = svelte_report.endpoints.iter().map(|e| e.path.as_str()).collect();
+        let paths: BTreeSet<&str> = svelte_report
+            .endpoints
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
         // entry_host (`svelte.dev`) must be exempted from NOISY_URL_HOSTS!
         assert!(paths.contains("/api/v1/packages"), "paths={paths:?}");
         // Third-party noisy host (`vuejs.org`) and docs placeholders must still be filtered!
         assert!(!paths.contains("/api/v1/should-ignore"), "paths={paths:?}");
-        assert!(!paths.iter().any(|p| p.contains("RECORD_ID")), "paths={paths:?}");
-        assert!(!paths.iter().any(|p| p.contains("myapp")), "paths={paths:?}");
+        assert!(
+            !paths.iter().any(|p| p.contains("RECORD_ID")),
+            "paths={paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("myapp")),
+            "paths={paths:?}"
+        );
 
         // 2. /api/auth/get-session must trigger BrowserSession (nextjs.org / nuxt.com scenario).
         let mut session_fetcher = MockWebFetcher::new();
@@ -5911,8 +6410,14 @@ const cross="https://api.acme.test/v1/status";
         assert_eq!(report.crawl_stats.bundles_skipped_budget, 0);
         // app.js and chunk.js yielded endpoints; query.js was UI-only -> 2 / 3 useful.
         assert_eq!(report.crawl_stats.useful_bundles, 2);
-        let prec = report.crawl_stats.precision().expect("precision must be Some");
-        assert!((prec - (2.0 / 3.0)).abs() < 1e-9, "unexpected precision: {prec}");
+        let prec = report
+            .crawl_stats
+            .precision()
+            .expect("precision must be Some");
+        assert!(
+            (prec - (2.0 / 3.0)).abs() < 1e-9,
+            "unexpected precision: {prec}"
+        );
     }
 
     #[test]
@@ -5945,10 +6450,26 @@ const cross="https://api.acme.test/v1/status";
             "w".repeat(60)
         );
         let expected_two_bytes = body_a.len() + body_b.len();
-        inner.insert_ok("https://budget.test/assets/a.js", "application/javascript", &body_a);
-        inner.insert_ok("https://budget.test/assets/b.js", "application/javascript", &body_b);
-        inner.insert_ok("https://budget.test/assets/c.js", "application/javascript", &body_c);
-        inner.insert_ok("https://budget.test/assets/d.js", "application/javascript", &body_d);
+        inner.insert_ok(
+            "https://budget.test/assets/a.js",
+            "application/javascript",
+            &body_a,
+        );
+        inner.insert_ok(
+            "https://budget.test/assets/b.js",
+            "application/javascript",
+            &body_b,
+        );
+        inner.insert_ok(
+            "https://budget.test/assets/c.js",
+            "application/javascript",
+            &body_c,
+        );
+        inner.insert_ok(
+            "https://budget.test/assets/d.js",
+            "application/javascript",
+            &body_d,
+        );
 
         // Byte budget allows fetching a.js and b.js (crossing 150 bytes), then skips c.js and d.js.
         let byte_opts = WebFrontendOptions {
@@ -5965,7 +6486,11 @@ const cross="https://api.acme.test/v1/status";
         assert_eq!(report.crawl_stats.total_bundle_bytes, expected_two_bytes);
         assert_eq!(report.bundles_fetched.len(), 2);
         let fetched = fetcher.fetched_urls();
-        assert!(!fetched.iter().any(|u| u.ends_with("/c.js") || u.ends_with("/d.js")));
+        assert!(
+            !fetched
+                .iter()
+                .any(|u| u.ends_with("/c.js") || u.ends_with("/d.js"))
+        );
 
         // Duration budget of 0 ms must immediately skip all 4 speculative bundles.
         let mut inner_time = MockWebFetcher::new();
@@ -5977,8 +6502,16 @@ const cross="https://api.acme.test/v1/status";
                 <script src="/assets/b.js"></script>
             </head><body></body></html>"#,
         );
-        inner_time.insert_ok("https://budget.test/assets/a.js", "application/javascript", &body_a);
-        inner_time.insert_ok("https://budget.test/assets/b.js", "application/javascript", &body_b);
+        inner_time.insert_ok(
+            "https://budget.test/assets/a.js",
+            "application/javascript",
+            &body_a,
+        );
+        inner_time.insert_ok(
+            "https://budget.test/assets/b.js",
+            "application/javascript",
+            &body_b,
+        );
         let time_opts = WebFrontendOptions {
             max_crawl_duration_ms: 0,
             ..WebFrontendOptions::default()
@@ -6100,7 +6633,10 @@ const cross="https://api.acme.test/v1/status";
 </head><body></body></html>"#;
 
         let disc = extract_html_link_discovery("https://blog.example.com/", html);
-        assert_eq!(disc.wp_json_roots, vec!["https://blog.example.com/wp-json/"]);
+        assert_eq!(
+            disc.wp_json_roots,
+            vec!["https://blog.example.com/wp-json/"]
+        );
         let paths: Vec<String> = disc.endpoints.iter().map(|e| e.path.clone()).collect();
         assert!(paths.contains(&"/wp-json/".to_string()));
         assert!(paths.contains(&"/wp-json/wp/v2/pages/42".to_string()));
@@ -6117,7 +6653,8 @@ const cross="https://api.acme.test/v1/status";
                 "/wp/v2/posts/(?P<id>[\\d]+)": {"methods": ["GET", "DELETE"]}
             }
         }"#;
-        let (routes, has_app_pw) = parse_wp_json_routes("https://blog.example.com/wp-json/", wp_v2_json);
+        let (routes, has_app_pw) =
+            parse_wp_json_routes("https://blog.example.com/wp-json/", wp_v2_json);
         assert!(has_app_pw);
         let pairs: Vec<(&str, &str)> = routes
             .iter()
@@ -6131,7 +6668,10 @@ const cross="https://api.acme.test/v1/status";
 
     #[test]
     fn effective_redirect_url_resolves_relative_scripts_and_origin() {
-        assert_eq!(WebFrontendCrawlConfig::default().max_bundle_bytes, 12 * 1024 * 1024);
+        assert_eq!(
+            WebFrontendCrawlConfig::default().max_bundle_bytes,
+            12 * 1024 * 1024
+        );
 
         struct RedirectFetcher;
         impl WebFetcher for RedirectFetcher {
@@ -6154,10 +6694,15 @@ const cross="https://api.acme.test/v1/status";
                         url: url.to_string(),
                         status: 200,
                         content_type: Some("application/javascript".to_string()),
-                        body: r#"export async function load() { return fetch("/api/v1/catalog"); }"#.to_string(),
+                        body:
+                            r#"export async function load() { return fetch("/api/v1/catalog"); }"#
+                                .to_string(),
                     })
                 } else {
-                    Err(ToolError::new(ErrorKind::Network, format!("unexpected url {url}")))
+                    Err(ToolError::new(
+                        ErrorKind::Network,
+                        format!("unexpected url {url}"),
+                    ))
                 }
             }
         }
@@ -6222,7 +6767,10 @@ const cross="https://api.acme.test/v1/status";
             max_crawl_duration_ms: 0,
             ..WebFrontendOptions::default()
         };
-        assert!(inspect_web_frontend_with("https://budget.example/", &opts, &RejectExtraFetcher).is_ok());
+        assert!(
+            inspect_web_frontend_with("https://budget.example/", &opts, &RejectExtraFetcher)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -6310,7 +6858,11 @@ const cross="https://api.acme.test/v1/status";
         );
         let clispec = compile_target_to_clispec(&bundle.target);
         let score = validate_clispec(&clispec);
-        assert!(score.valid && score.score == 100, "findings={:?}", score.findings);
+        assert!(
+            score.valid && score.score == 100,
+            "findings={:?}",
+            score.findings
+        );
     }
 
     #[test]
@@ -6336,8 +6888,14 @@ const cross="https://api.acme.test/v1/status";
             .iter()
             .find(|e| e.path_template == "/property-for-rent")
             .unwrap();
-        assert!(ep.output_fields.iter().any(|f| f.name == "url" || f.name == "name"));
-        assert!(ep.params.iter().any(|p| p.cli_flag == "--listing-type" || p.cli_flag == "--keyword" || p.cli_flag == "--min-price"));
+        assert!(
+            ep.output_fields
+                .iter()
+                .any(|f| f.name == "url" || f.name == "name")
+        );
+        assert!(ep.params.iter().any(|p| p.cli_flag == "--listing-type"
+            || p.cli_flag == "--keyword"
+            || p.cli_flag == "--min-price"));
         assert!(
             bundle
                 .target
@@ -6399,7 +6957,11 @@ const cross="https://api.acme.test/v1/status";
         );
         let clispec = compile_target_to_clispec(&bundle.target);
         let score = validate_clispec(&clispec);
-        assert!(score.valid && score.score == 100, "findings={:?}", score.findings);
+        assert!(
+            score.valid && score.score == 100,
+            "findings={:?}",
+            score.findings
+        );
     }
 
     #[test]
@@ -6428,6 +6990,116 @@ const cross="https://api.acme.test/v1/status";
             !report.api_origins.iter().any(|o| o.contains("pic3.99.co")),
             "origins={:?}",
             report.api_origins
+        );
+    }
+
+    #[test]
+    fn live_html_forms_openapi_and_login_are_discovered_without_site_special_cases() {
+        let mut fetcher = MockWebFetcher::new();
+        fetcher.insert_ok(
+            "https://session.test/",
+            "text/html",
+            include_str!("../../../fixtures/html-session/home.html"),
+        );
+        fetcher.insert_ok(
+            "https://session.test/login",
+            "text/html",
+            include_str!("../../../fixtures/html-session/login.html"),
+        );
+        fetcher.insert_ok(
+            "https://session.test/openapi.json",
+            "application/json",
+            include_str!("../../../fixtures/html-session/openapi.json"),
+        );
+        fetcher.insert_ok(
+            "https://session.test/rpc/swagger",
+            "text/html",
+            include_str!("../../../fixtures/html-session/swagger.html"),
+        );
+        fetcher.insert_ok(
+            "https://session.test/rpc/openapi.json",
+            "application/json",
+            include_str!("../../../fixtures/html-session/rpc-openapi.json"),
+        );
+        let bundle = synthesize_from_web_url_with(
+            "session-cli",
+            "https://session.test/",
+            &WebFrontendOptions::default(),
+            PolicyMode::CleanRoom,
+            &fetcher,
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "https://session.test");
+        assert!(
+            matches!(
+                bundle.target.auth,
+                AuthFlow::PasswordLogin {
+                    ref login_path,
+                    form_urlencoded: true,
+                    ..
+                } if login_path == "/login"
+            ),
+            "auth={:?}",
+            bundle.target.auth
+        );
+        let pairs: BTreeSet<(&str, &str)> = bundle
+            .target
+            .endpoints
+            .iter()
+            .map(|e| (e.method.as_str(), e.path_template.as_str()))
+            .collect();
+        assert!(pairs.contains(&("GET", "/packages")), "pairs={pairs:?}");
+        assert!(pairs.contains(&("GET", "/rpc")), "pairs={pairs:?}");
+        assert!(
+            pairs.contains(&("POST", "/pkgbase/{name}/adopt")),
+            "pairs={pairs:?}"
+        );
+        assert!(
+            pairs.contains(&("GET", "/rpc/v5/search/{arg}")),
+            "pairs={pairs:?}"
+        );
+        let rpc = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.method == "GET" && e.path_template == "/rpc")
+            .unwrap();
+        assert!(
+            rpc.params
+                .iter()
+                .any(|p| p.name == "arg[]" && p.param_type == "string[]"),
+            "params={:?}",
+            rpc.params
+        );
+        let packages = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.method == "GET" && e.path_template == "/packages")
+            .unwrap();
+        assert!(
+            packages.params.iter().any(|p| p.name == "K"),
+            "params={:?}",
+            packages.params
+        );
+        for ep in &bundle.target.endpoints {
+            for ev_id in &ep.evidence_ids {
+                assert!(
+                    bundle.ledger.get(ev_id).is_some(),
+                    "endpoint '{}' references missing evidence id '{}'",
+                    ep.command_path,
+                    ev_id
+                );
+            }
+        }
+        assert!(
+            bundle
+                .target
+                .unknowns
+                .iter()
+                .any(|u| u.id == "unk_web_documented_remotes"),
+            "unknowns={:?}",
+            bundle.target.unknowns
         );
     }
 }

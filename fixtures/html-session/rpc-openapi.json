@@ -1,0 +1,15 @@
+{
+  "openapi": "3.0.1",
+  "info": { "title": "Example RPC", "version": "1.0.0" },
+  "paths": {
+    "/rpc/v5/search/{arg}": {
+      "get": {
+        "summary": "Search",
+        "parameters": [
+          { "name": "arg", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "ok" } }
+      }
+    }
+  }
+}

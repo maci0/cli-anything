@@ -2666,6 +2666,55 @@ mod runtime {
     }
 
     #[allow(dead_code)]
+    /// Hidden CSRF/XSRF inputs from a public login form.
+    pub fn extract_html_csrf_fields(html: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let lower = html.to_ascii_lowercase();
+        let mut rest = html;
+        let mut rest_lower = lower.as_str();
+        while let Some(idx) = rest_lower.find("<input") {
+            rest = rest.get(idx..).unwrap_or("");
+            rest_lower = rest_lower.get(idx..).unwrap_or("");
+            let end = rest.find('>').unwrap_or(rest.len());
+            let tag = rest.get(..end).unwrap_or("");
+            rest = rest.get(end..).unwrap_or("");
+            rest_lower = rest_lower.get(end..).unwrap_or("");
+            let tag_lower = tag.to_ascii_lowercase();
+            if !(tag_lower.contains("csrf")
+                || tag_lower.contains("xsrf")
+                || tag_lower.contains("authenticity_token")
+                || tag_lower.contains("name=\"_token\"")
+                || tag_lower.contains("name='_token'"))
+            {
+                continue;
+            }
+            let name = html_attr(tag, "name").unwrap_or_default();
+            let value = html_attr(tag, "value").unwrap_or_default();
+            if !name.is_empty() {
+                out.push((name, value));
+            }
+            if out.len() >= 8 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn html_attr(tag: &str, name: &str) -> Option<String> {
+        let lower = tag.to_ascii_lowercase();
+        let key = format!("{name}=");
+        let idx = lower.find(&key)?;
+        let after = tag.get(idx + key.len()..)?.trim_start();
+        let value = if let Some(stripped) = after.strip_prefix('"') {
+            stripped.split('"').next().unwrap_or("")
+        } else if let Some(stripped) = after.strip_prefix('\'') {
+            stripped.split('\'').next().unwrap_or("")
+        } else {
+            after.split_whitespace().next().unwrap_or("")
+        };
+        Some(value.to_string())
+    }
+
     pub fn build_form_urlencoded_body(fields: &[(String, String)]) -> Vec<u8> {
         fields
             .iter()
@@ -3130,11 +3179,32 @@ mod runtime {
             body: req.body.clone(),
             raw_body: req.raw_body.clone(),
         };
+        let mut accumulated_cookies = current
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let mut accumulated_set_cookie: Vec<(String, String)> = Vec::new();
         for _ in 0..5 {
             let hop_start = std::time::Instant::now();
-            let resp = execute_once(&current, non_idempotent_without_key)?;
+            let mut resp = execute_once(&current, non_idempotent_without_key)?;
             record_har_exchange(&current, &resp, hop_start.elapsed().as_millis());
+            accumulated_cookies = merge_set_cookies(&accumulated_cookies, &resp.headers);
+            accumulated_set_cookie.extend(
+                resp.headers
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                    .cloned(),
+            );
             if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+                for cookie in accumulated_set_cookie {
+                    if !resp.headers.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("set-cookie") && v == &cookie.1
+                    }) {
+                        resp.headers.push(cookie);
+                    }
+                }
                 return Ok(resp);
             }
             let Some(location) = resp
@@ -3179,6 +3249,14 @@ mod runtime {
                 current
                     .headers
                     .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+            }
+            current.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+            if next_origin != first_origin {
+                accumulated_cookies.clear();
+            } else if !accumulated_cookies.is_empty() {
+                current
+                    .headers
+                    .push(("Cookie".to_string(), accumulated_cookies.clone()));
             }
             current.base_url = next_origin;
             current.path_and_query = path;
@@ -3261,6 +3339,52 @@ mod runtime {
         if !has_host {
             wire.push_str(&format!("Host: {}\r\n", strip_crlf(&host_header)));
         }
+        if !req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        {
+            wire.push_str("User-Agent: cli-anything/0.1\r\n");
+        }
+        if !req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        {
+            let path = req
+                .path_and_query
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("/");
+            let origin = format!(
+                "{}://{}",
+                if tls { "https" } else { "http" },
+                strip_crlf(&host_header)
+            );
+            wire.push_str(&format!(
+                "Referer: {}{}\r\n",
+                origin,
+                if path.starts_with('/') {
+                    path.to_string()
+                } else {
+                    format!("/{path}")
+                }
+            ));
+        }
+        if !req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        {
+            wire.push_str("Accept: application/json, text/html;q=0.9, */*;q=0.8\r\n");
+        }
+        if !req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
+        {
+            wire.push_str("Accept-Language: en\r\n");
+        }
         for (k, v) in &req.headers {
             wire.push_str(&format!("{}: {}\r\n", strip_crlf(k), strip_crlf(v)));
         }
@@ -3281,15 +3405,6 @@ mod runtime {
         }
         if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding")) {
             wire.push_str("Accept-Encoding: gzip\r\n");
-        }
-        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
-            wire.push_str("User-Agent: cli-anything/0.1\r\n");
-        }
-        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
-            wire.push_str("Accept: application/json, text/html;q=0.9, */*;q=0.8\r\n");
-        }
-        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-language")) {
-            wire.push_str("Accept-Language: en\r\n");
         }
         wire.push_str("\r\n");
 
@@ -3685,7 +3800,7 @@ mod runtime {
                 return Some(Value::Object(out));
             }
         }
-            let mut items = extract_listing_json_ld_items(html);
+        let mut items = extract_listing_json_ld_items(html);
         merge_runtime_listings(&mut items, extract_rsc_listing_cards(html));
         merge_runtime_listings(&mut items, extract_html_listing_cards(html));
         items = prefer_json_ld_detail(html, items);
@@ -3695,7 +3810,7 @@ mod runtime {
             items.push(detail);
         }
         if items.is_empty() {
-            None
+            extract_html_document_json(html)
         } else {
             let items: Vec<Value> = items.into_iter().map(normalize_listing_record).collect();
             let mut out = Map::new();
@@ -3706,6 +3821,112 @@ mod runtime {
             out.insert("items".to_string(), Value::Array(items));
             Some(Value::Object(out))
         }
+    }
+
+    fn strip_html_tags(raw: &str) -> String {
+        let mut out = String::new();
+        let mut in_tag = false;
+        for ch in raw.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out.replace("&amp;", "&")
+            .replace("&nbsp;", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn extract_html_document_json(html: &str) -> Option<Value> {
+        let lower = html.to_ascii_lowercase();
+        if !lower.contains("<table") && !lower.contains("<dl") && !lower.contains("comment") {
+            return None;
+        }
+        let mut fields = Map::new();
+        let mut items = Vec::new();
+        let mut comments = Vec::new();
+        // Key/value detail rows: <tr><th>Label</th><td>Value</td></tr>
+        let mut rest = html;
+        while let Some(tr) = rest.to_ascii_lowercase().find("<tr") {
+            rest = rest.get(tr..).unwrap_or("");
+            let Some(end) = rest.to_ascii_lowercase().find("</tr>") else { break };
+            let row = rest.get(..end).unwrap_or("");
+            rest = rest.get(end + 5..).unwrap_or("");
+            let row_lower = row.to_ascii_lowercase();
+            if let (Some(th), Some(td)) = (row_lower.find("<th"), row_lower.find("<td"))
+                && th < td
+            {
+                let key = strip_html_tags(row.get(th..td).unwrap_or(""))
+                    .trim_end_matches(':')
+                    .trim()
+                    .to_string();
+                let value = strip_html_tags(row.get(td..).unwrap_or(""));
+                if !key.is_empty() && !value.is_empty() && key.len() <= 80 {
+                    fields.insert(key, Value::String(value));
+                }
+            }
+        }
+        if let Some(table_idx) = lower.find("<thead") {
+            let table = html.get(table_idx..).unwrap_or("");
+            let headers: Vec<String> = table
+                .split("</th>")
+                .take(16)
+                .map(strip_html_tags)
+                .filter(|h| !h.is_empty() && h.len() < 40)
+                .collect();
+            if headers.len() >= 2
+                && let Some(body_idx) = table.to_ascii_lowercase().find("<tbody").or(Some(0))
+            {
+                let body = table.get(body_idx..).unwrap_or(table);
+                for row in body.split("</tr>").take(80) {
+                    if !row.to_ascii_lowercase().contains("<td") {
+                        continue;
+                    }
+                    let cells: Vec<String> = row
+                        .split("</td>")
+                        .map(strip_html_tags)
+                        .filter(|c| !c.is_empty())
+                        .collect();
+                    if cells.len() < 2 {
+                        continue;
+                    }
+                    let mut rec = Map::new();
+                    for (i, header) in headers.iter().enumerate() {
+                        if let Some(value) = cells.get(i) {
+                            rec.insert(header.clone(), Value::String(value.clone()));
+                        }
+                    }
+                    if !rec.is_empty() {
+                        items.push(Value::Object(rec));
+                    }
+                }
+            }
+        }
+        for marker in ["comment-header", "article-content", "id=\"comment-"] {
+            if html.contains(marker) {
+                comments.push(json!({"present": true, "marker": marker}));
+                break;
+            }
+        }
+        if fields.is_empty() && items.is_empty() && comments.is_empty() {
+            return None;
+        }
+        let mut out = Map::new();
+        if !fields.is_empty() {
+            out.insert("fields".to_string(), Value::Object(fields));
+        }
+        if !items.is_empty() {
+            out.insert("total".to_string(), json!(items.len()));
+            out.insert("items".to_string(), Value::Array(items));
+        }
+        if !comments.is_empty() {
+            out.insert("comments".to_string(), Value::Array(comments));
+        }
+        Some(Value::Object(out))
     }
 
     fn normalize_listing_json(value: Value) -> Value {
@@ -4521,6 +4742,10 @@ mod runtime {
             "perimeterx",
             "datadome",
             "<title>client challenge</title>",
+            "oh noes!",
+            "/.within.website/",
+            "anubis_challenge",
+            "making sure you're not a bot",
         ];
         if markers.iter().any(|m| prefix.contains(m)) {
             // Successful SSR listing pages may include CDN challenge scripts after the payload.
@@ -5224,7 +5449,7 @@ mod runtime {
                         "integer" => "integer",
                         "number" => "number",
                         "boolean" => "boolean",
-                        "string[]" => "array",
+                        "string[]" | "array" => "array",
                         _ => "string",
                     };
                     let mut prop = Map::new();
@@ -6193,7 +6418,9 @@ fn emit_endpoint_struct_and_handler(
                             body.push_str(".to_string());\n");
                         }
                     }
-                    ParamLocation::Query if matches!(b.param_type, "string[]" | "query_string") => {
+                    ParamLocation::Query
+                        if matches!(b.param_type, "string[]" | "array" | "query_string") =>
+                    {
                         if is_opt {
                             body.push_str("    if let Some(v) = &args.");
                             body.push_str(f);
@@ -6203,7 +6430,7 @@ fn emit_endpoint_struct_and_handler(
                             body.push_str(f);
                             body.push_str(") {\n        ");
                         }
-                        if b.param_type == "string[]" {
+                        if matches!(b.param_type, "string[]" | "array") {
                             body.push_str("for item in v.split(',').filter(|s| !s.is_empty()) {\n            query_pairs.push((");
                             push_rust_str_lit(body, wire);
                             body.push_str(".to_string(), item.to_string()));\n        }\n    }\n");
@@ -6838,6 +7065,7 @@ fn render_password_login_fn(flow: &AuthFlow, env_prefix: &str) -> String {
         password_md5,
         static_fields,
         bearer,
+        form_urlencoded,
     } = flow
     else {
         return String::new();
@@ -6856,6 +7084,30 @@ fn render_password_login_fn(flow: &AuthFlow, env_prefix: &str) -> String {
         "Some(tok)"
     } else {
         "Some(tok) if cookies.is_empty()"
+    };
+    let (content_type, body_expr, raw_expr) = if *form_urlencoded {
+        (
+            "application/x-www-form-urlencoded",
+            "Some(Value::Object(body.clone()))",
+            "Some(runtime::build_form_urlencoded_body(&form_fields))",
+        )
+    } else {
+        ("application/json", "Some(Value::Object(body))", "None")
+    };
+    let form_fields_setup = if *form_urlencoded {
+        r#"    let form_fields: Vec<(String, String)> = body
+        .iter()
+        .map(|(k, v)| {
+            let s = match v {
+                Value::String(st) => st.clone(),
+                other => other.to_string(),
+            };
+            (k.clone(), s)
+        })
+        .collect();
+"#
+    } else {
+        ""
     };
     let statics: String = static_fields
         .iter()
@@ -6899,14 +7151,37 @@ fn handle_password_login(
 {statics}    runtime::body_set(&mut body, {user_field}, Value::String(username));
     runtime::body_set(&mut body, {pass_field}, Value::String({wire_password}));
     let base_url = effective_base_url();
+    let mut login_cookies = String::new();
+    if {form_urlencoded} {{
+        let login_get = runtime::WireRequestSpec {{
+            command: "auth login",
+            method: "GET",
+            base_url: base_url.clone(),
+            path_and_query: {path_lit}.to_string(),
+            headers: Vec::new(),
+            body: None,
+            raw_body: None,
+        }};
+        if let Ok(pre) = runtime::execute_http11(&login_get, false) {{
+            login_cookies = runtime::merge_set_cookies("", &pre.headers);
+            let html = String::from_utf8_lossy(&pre.body);
+            for (name, value) in runtime::extract_html_csrf_fields(&html) {{
+                runtime::body_set(&mut body, &name, Value::String(value));
+            }}
+        }}
+    }}
+{form_fields_setup}    let mut login_headers = vec![("Content-Type".to_string(), "{content_type}".to_string())];
+    if !login_cookies.is_empty() {{
+        login_headers.push(("Cookie".to_string(), login_cookies));
+    }}
     let req = runtime::WireRequestSpec {{
         command: "auth login",
         method: "POST",
         base_url: base_url.clone(),
         path_and_query: {path_lit}.to_string(),
-        headers: vec![("Content-Type".to_string(), "application/json".to_string())],
-        body: Some(Value::Object(body)),
-        raw_body: None,
+        headers: login_headers,
+        body: {body_expr},
+        raw_body: {raw_expr},
     }};
     let resp = runtime::execute_http11(&req, true)?;
     if matches!(resp.status, 401 | 403) {{

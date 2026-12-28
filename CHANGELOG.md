@@ -11,10 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cli-anything-inspect`: recover listing details, photo URLs, RSC cards, OpenGraph/JSON-LD detail pages, and public JSON search APIs; infer listing `get` commands from observed listing URLs.
 - `cli-anything-codegen`: generated CLIs send standard `User-Agent`/`Accept`/`Accept-Language`, parse the same listing envelopes, accept listing id or URL on detail `get`, emit linear `--plain` text, optionally render listing photos with `--images kitty` / `--kitty-images`, and accept user-supplied sessions via `<CLI>_COOKIE`, `<CLI>_COOKIE_JAR`, or `--cookie-jar` (Netscape `cookies.txt` or session config). Cookie values stay off argv. CAPTCHA relay, Kitty CAPTCHA rendering, and challenge bypass stay out of the CLI.
 - `docs/WALKTHROUGH-SG-RENTALS.md`: per-site synthesize/generate/run steps, filters, details, photo URLs, `--plain`, Kitty listing photos, official accessibility options, and HAR/cookie-jar import for human-challenge sites.
+- `cli-anything-inspect`: recover HTML form fields, CSRF hidden inputs, login pages, Swagger UI / well-known OpenAPI documents, SSR tables/definition lists/comments, and documented SSH/`git clone` remotes from public pages; fuse discovered OpenAPI with live-web synthesis, keep fused evidence IDs in the merged ledger, and use the fetch origin when a spec omits `servers`.
+- `cli-anything-codegen`: generated CLIs send `User-Agent`/`Referer`, POST HTML password forms as `application/x-www-form-urlencoded`, keep session cookies across redirects, parse SSR HTML tables into JSON, treat query `array` params as repeated keys, remap reserved flags such as `--version` to `--param-version` in clispec/skill recipes, and classify Anubis-style challenge pages as `bot_challenge_required`.
+- `fixtures/html-session/`: generic HTML form, login, Swagger UI, and OpenAPI fixtures covering session/CSRF discovery without site-specific cases.
 - `cli-anything-inspect`: recover public SSR listing payloads from Next.js `__NEXT_DATA__` and schema.org `ItemList`/`CollectionPage` JSON-LD (including nested `pageProps` collections), seed `GET` page endpoints with observed query keys, and keep discovery alive when first-party JS bundles return bot challenges.
 - `cli-anything-inspect`: infer HAR HTML listing schemas from the same SSR payloads; challenge-only HAR captures exit `RC=11` (`bot_challenge_required`).
 - `cli-anything-codegen`: generated CLIs parse SSR HTML into JSON listing envelopes and map HTML 403/429 or challenge pages to `bot_challenge_required`.
 - `fixtures/sg-rentals/`: scrubbed EdgeProp/ERA HTML+HAR fixtures and PropertyGuru/SRX challenge HAR captures.
+
+### Changed
+- Workspace dependencies updated to latest crates.io releases, including `oxc_*` 0.165.0, `flate2` 1.2.0, `lzma-rust2` 0.27.0, and `thiserror` 2.0.27. MSRV raised from 1.97 to 1.100 to match `oxc` 0.165 and `smallvec` 2.0.0.
 
 ### Fixed
 - Filter image-CDN hosts (`pic3.*`) and opaque `/vN/<mixed-case-id>` document paths that inflated 99.co discovery with hundreds of non-API URLs.
