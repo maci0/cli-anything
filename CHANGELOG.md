@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cli-anything-inspect`: recover public SSR listing payloads from Next.js `__NEXT_DATA__` and schema.org `ItemList`/`CollectionPage` JSON-LD (including nested `pageProps` collections), seed `GET` page endpoints with observed query keys, and keep discovery alive when first-party JS bundles return bot challenges.
+- `cli-anything-inspect`: infer HAR HTML listing schemas from the same SSR payloads; challenge-only HAR captures exit `RC=11` (`bot_challenge_required`).
+- `cli-anything-codegen`: generated CLIs parse SSR HTML into JSON listing envelopes and map HTML 403/429 or challenge pages to `bot_challenge_required`.
+- `fixtures/sg-rentals/`: scrubbed EdgeProp/ERA HTML+HAR fixtures and PropertyGuru/SRX challenge HAR captures.
+
+### Fixed
+- Filter image-CDN hosts (`pic3.*`) and opaque `/vN/<mixed-case-id>` document paths that inflated 99.co discovery with hundreds of non-API URLs.
+- Skip `/_not-found/*` App Router placeholders during web endpoint normalization.
+
 ## [0.8.1] - 2026-12-26
 
 ### Added

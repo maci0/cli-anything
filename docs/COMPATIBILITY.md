@@ -170,9 +170,13 @@ All 21 open-source APKs (`8.6 MB`–`103.7 MB` across Dalvik DEX, Flutter AOT, K
 | Google Drive/Gmail/Calendar/YouTube/CircleCI/OpenAI/Stripe/K8s | OpenAPI 3.0/3.1 YAML/JSON | PASS | 3–1,163 | Multi-auth (`OAuth2Pkce`, `Bearer`, `ApiKey`, `Basic`) | 100/100 (`circleci` `cargo test` + `score --binary` 100/100) |
 | GitHub GraphQL SDL / etcd `.proto` | GraphQL SDL / gRPC `.proto` | PASS | 316 / 42 | `bearer_token` / `none` | 100/100 (`cargo test` + `score --binary` 100/100) |
 | `coinbase.com` / `gitlab.com` / `npmjs.com` / `stackoverflow.com` | Bot-Gated Websites | REFUSED (`RC=11`) | 0 | - | Cloudflare/WAF 403/429 (supply authorized HAR 1.2 or official spec) |
+| `edgeprop.sg` condo/HDB rent search | Public Next.js SSR HTML | PASS | 1 | `none` | `__NEXT_DATA__` listings; first-party `/listing/_next/static/*` 403 recorded as `unk_web_bundle_bot_challenge` |
+| `era.com.sg/property-for-rent` | Public App Router HTML | PASS | 2 | `browser_session` | JSON-LD `ItemList` + RSC `filters`; generated CLI parses listing JSON-LD live |
+| `99.co` homepage | Public Next.js + `/api/v1|v10/web/*` | PASS | 13 | `none` | Image CDN `/v3/<id>` paths filtered; `/singapore/rent` is `RC=11` |
+| `srx.com.sg` / `propertyguru.com.sg` | Bot-Gated Websites | REFUSED (`RC=11`) | 0 | - | HTTP 403 challenge HTML; challenge-only HAR also `RC=11` |
 
 ## 5. Known Limitations & Workarounds
 
-- **Bot-Protected Sites (`RC=11`)**: Sites behind Cloudflare Turnstile, DataDome, PerimeterX, or HTTP 403/429 walls are refused cleanly. Use an authorized browser HAR 1.2 export (`cli-anything synthesize capture.har`) or official OpenAPI/GraphQL/gRPC spec instead.
+- **Bot-Protected Sites (`RC=11`)**: Sites behind Cloudflare Turnstile, DataDome, PerimeterX, or HTTP 403/429 walls are refused cleanly. Use an authorized browser HAR 1.2 export (`cli-anything synthesize capture.har`) or official OpenAPI/GraphQL/gRPC spec instead. Public SSR HTML remains usable when the document itself is reachable; challenged first-party bundles are skipped with `unk_web_bundle_bot_challenge`.
 - **Multi-Page / Login-Gated SPAs**: Pass `--page /login` (or `--page /de/home/login-online-banking.html` for Sparkasse) to crawl secondary pages where login forms and authenticated JS bundles live.
 - **Live Packet Recording & Replay**: Use `cli-anything capture proxy` (MITM proxy) or pass `--record-har <FILE>` (or set `<CLI>_RECORD_HAR=<FILE>`) on generated CLIs to record redacted HTTP request/response pairs for debugging and `cli-anything replay`.

@@ -30,6 +30,8 @@ In structured output modes (`json`, `ndjson`, `yaml`, `toon`, or piped `auto`), 
 
 If a budget ends the crawl early, the result has the unknown `unk_web_crawl_budget` and endpoints may be missing.
 
+Public SSR HTML (`__NEXT_DATA__`, listing JSON-LD) is enough to synthesize a `GET` page command when first-party JS is challenged. Challenged first-party bundles add `unk_web_bundle_bot_challenge`. HTTP 403/429 entry pages and challenge-only HAR captures exit `RC=11`.
+
 ## Password Login in Generated CLIs
 
 When a bundle posts a username and password to a login route, the generated CLI has:
