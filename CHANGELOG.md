@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cli-anything-codegen`: generated CLIs parse SSR HTML into JSON listing envelopes and map HTML 403/429 or challenge pages to `bot_challenge_required`.
 - `fixtures/sg-rentals/`: scrubbed EdgeProp/ERA HTML+HAR fixtures and PropertyGuru/SRX challenge HAR captures.
 
+### Changed
+- Workspace dependencies updated to latest crates.io releases, including `oxc_*` 0.165.0, `flate2` 1.2.0, `lzma-rust2` 0.27.0, and `thiserror` 2.0.27. MSRV raised from 1.97 to 1.100 to match `oxc` 0.165 and `smallvec` 2.0.0.
+
 ### Fixed
 - Filter image-CDN hosts (`pic3.*`) and opaque `/vN/<mixed-case-id>` document paths that inflated 99.co discovery with hundreds of non-API URLs.
 - Skip `/_not-found/*` App Router placeholders during web endpoint normalization.

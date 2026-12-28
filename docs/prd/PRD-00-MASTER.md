@@ -5,7 +5,7 @@
 | **Document ID** | `PRD-00` |
 | **Status** | Draft v1.0 |
 | **Owner** | `cli-anything` Core Architecture |
-| **Target Language** | Rust (Edition 2024, MSRV 1.97+) |
+| **Target Language** | Rust (Edition 2024, MSRV 1.100+) |
 | **Primary Standards** | [`clig.dev`](https://clig.dev/), [`clispec.dev`](https://clispec.dev/) v0.3 (and v0.2 export), [`maci0/gauntlet`](../research/GAUNTLET-STANDARDS.md) CLI/security/supply-chain standards, [`jdx/usage`](https://usage.jdx.dev/), OpenCLI, [`agentskills.io`](https://agentskills.io/), MCP 2025/2026 |
 
 ---
