@@ -42,18 +42,22 @@ pub fn fuse_specs(spec_based: &TargetSpec, wire_based: &TargetSpec) -> FusionRes
         spec_based.base_url.clone()
     };
 
-    let auth = if !matches!(wire_based.auth, AuthFlow::None) {
-        if !matches!(spec_based.auth, AuthFlow::None) && spec_based.auth != wire_based.auth {
-            conflicts.push(FusionConflict {
-                command_path: "<target>".to_string(),
-                field: "auth".to_string(),
-                spec_value: format!("{:?}", spec_based.auth),
-                wire_value: format!("{:?}", wire_based.auth),
-            });
+    let auth = match (&spec_based.auth, &wire_based.auth) {
+        (AuthFlow::PasswordLogin { .. }, AuthFlow::PasswordLogin { .. }) => wire_based.auth.clone(),
+        (_, AuthFlow::PasswordLogin { .. }) => wire_based.auth.clone(),
+        (AuthFlow::PasswordLogin { .. }, _) => spec_based.auth.clone(),
+        (_, wire) if !matches!(wire, AuthFlow::None) => {
+            if !matches!(spec_based.auth, AuthFlow::None) && spec_based.auth != wire_based.auth {
+                conflicts.push(FusionConflict {
+                    command_path: "<target>".to_string(),
+                    field: "auth".to_string(),
+                    spec_value: format!("{:?}", spec_based.auth),
+                    wire_value: format!("{:?}", wire_based.auth),
+                });
+            }
+            wire_based.auth.clone()
         }
-        wire_based.auth.clone()
-    } else {
-        spec_based.auth.clone()
+        _ => spec_based.auth.clone(),
     };
 
     let mut extra_origins_set = BTreeSet::new();
@@ -282,7 +286,10 @@ fn merge_endpoint(
         static_headers,
         params,
         output_fields,
-        media_type: wire_ep.media_type.clone().or_else(|| spec_ep.media_type.clone()),
+        media_type: wire_ep
+            .media_type
+            .clone()
+            .or_else(|| spec_ep.media_type.clone()),
         evidence_ids,
     }
 }

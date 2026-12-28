@@ -2,7 +2,55 @@ use crate::clispec::{
     ArgSpec, Cardinality, CliSpecDocument, CommandSpec, Effects, FieldType, OutputDefaults,
     OutputField, OutputKind, PaginationStyle,
 };
-use crate::target::{AuthFlow, TargetSpec};
+use crate::target::{AuthFlow, EndpointSpec, TargetSpec};
+use std::borrow::Cow;
+
+const RESERVED_GLOBAL_FLAGS: &[&str] = &[
+    "output",
+    "json",
+    "quiet",
+    "no-input",
+    "read-only",
+    "max-bytes",
+    "record-har",
+    "help",
+    "version",
+];
+
+/// Rewrites a command flag that collides with a generated CLI reserved flag to `--param-<flag>`.
+pub fn remap_reserved_cli_flag(ep: &EndpointSpec, flag: &str) -> String {
+    if !flag.starts_with('-') {
+        return flag.to_string();
+    }
+    let trimmed = flag.trim_start_matches('-');
+    if is_command_reserved_flag(ep, trimmed) {
+        format!("--param-{trimmed}")
+    } else {
+        flag.to_string()
+    }
+}
+
+fn is_command_reserved_flag(ep: &EndpointSpec, flag_no_dashes: &str) -> bool {
+    if RESERVED_GLOBAL_FLAGS.contains(&flag_no_dashes) {
+        return true;
+    }
+    if flag_no_dashes == "dry-run" && ep.effects != Effects::ReadOnly {
+        return true;
+    }
+    if flag_no_dashes == "yes" && ep.destructive {
+        return true;
+    }
+    if flag_no_dashes == "fields"
+        && ep.output_kind == OutputKind::Data
+        && (ep.cardinality == Some(Cardinality::Unbounded) || ep.output_fields.len() > 10)
+    {
+        return true;
+    }
+    if flag_no_dashes == "idempotency-key" && ep.effects == Effects::NonIdempotent {
+        return true;
+    }
+    false
+}
 
 /// Compiles a [`TargetSpec`] IR into a fully conformant `clispec` v0.3 document,
 /// including universal commands (`schema`, `doctor`, `auth status`, `completions`).
@@ -138,11 +186,12 @@ pub fn compile_target_to_clispec(target: &TargetSpec) -> CliSpecDocument {
         let mut args: Vec<ArgSpec> = Vec::with_capacity(ep.params.len() + 6);
         for p in ep.params.iter().filter(|p| p.param_type != "const") {
             // Several body fields may share one secret flag.
-            if p.param_type.starts_with("secret") && args.iter().any(|a| a.name == p.cli_flag) {
+            let cli_flag = remap_reserved_cli_flag(ep, &p.cli_flag);
+            if p.param_type.starts_with("secret") && args.iter().any(|a| a.name == cli_flag) {
                 continue;
             }
             args.push(ArgSpec {
-                name: p.cli_flag.clone(),
+                name: cli_flag,
                 short: None,
                 arg_type: match p.param_type.as_str() {
                     "json" | "query_string" | "file" => "string".to_string(),
@@ -1059,7 +1108,7 @@ enum ArgDefaultView<'a> {
 }
 
 struct ArgView<'a> {
-    name: &'a str,
+    name: Cow<'a, str>,
     arg_type: &'a str,
     required: bool,
     default: Option<ArgDefaultView<'a>>,
@@ -1077,7 +1126,7 @@ fn ensure_arg_view<'a>(
         return;
     }
     args.push(ArgView {
-        name,
+        name: Cow::Borrowed(name),
         arg_type,
         required: false,
         default,
@@ -1611,11 +1660,12 @@ pub fn render_enriched_specs_from_target(target: &TargetSpec) -> EnrichedSpecStr
 
         args.clear();
         for p in ep.params.iter().filter(|p| p.param_type != "const") {
-            if p.param_type.starts_with("secret") && args.iter().any(|a| a.name == p.cli_flag) {
+            let cli_flag = remap_reserved_cli_flag(ep, &p.cli_flag);
+            if p.param_type.starts_with("secret") && args.iter().any(|a| a.name == cli_flag) {
                 continue;
             }
             args.push(ArgView {
-                name: p.cli_flag.as_str(),
+                name: Cow::Owned(cli_flag),
                 arg_type: match p.param_type.as_str() {
                     "json" | "query_string" | "file" => "string",
                     "json_body" => "object",
@@ -1719,16 +1769,13 @@ pub fn render_enriched_specs_from_target(target: &TargetSpec) -> EnrichedSpecStr
             None
         };
 
-        if has_password_login
-            && !injected_login_username
-            && ep.command_path == "auth login"
-        {
+        if has_password_login && !injected_login_username && ep.command_path == "auth login" {
             injected_login_username = true;
             if !args.iter().any(|a| a.name == "--username") {
                 args.insert(
                     0,
                     ArgView {
-                        name: "--username",
+                        name: Cow::Borrowed("--username"),
                         arg_type: "string",
                         required: false,
                         default: None,
@@ -1822,7 +1869,7 @@ pub fn render_enriched_specs_from_target(target: &TargetSpec) -> EnrichedSpecStr
                     clispec.push_str(",\n");
                 }
                 clispec.push_str("        {\n          \"name\": ");
-                push_json_str(&mut clispec, a.name);
+                push_json_str(&mut clispec, a.name.as_ref());
                 clispec.push_str(",\n          \"type\": ");
                 push_json_str(&mut clispec, a.arg_type);
                 clispec.push_str(",\n          \"required\": ");
@@ -1879,13 +1926,13 @@ pub fn render_enriched_specs_from_target(target: &TargetSpec) -> EnrichedSpecStr
             let help = a.description.unwrap_or("");
             if a.name.starts_with('-') {
                 kdl.push_str("  flag \"");
-                push_escaped_kdl(&mut kdl, a.name);
+                push_escaped_kdl(&mut kdl, a.name.as_ref());
                 kdl.push_str("\" help=\"");
                 push_escaped_kdl(&mut kdl, help);
                 kdl.push_str("\"\n");
             } else {
                 kdl.push_str("  arg \"<");
-                push_escaped_kdl(&mut kdl, a.name);
+                push_escaped_kdl(&mut kdl, a.name.as_ref());
                 kdl.push_str(">\" help=\"");
                 push_escaped_kdl(&mut kdl, help);
                 kdl.push_str("\"\n");
@@ -1909,7 +1956,7 @@ pub fn render_enriched_specs_from_target(target: &TargetSpec) -> EnrichedSpecStr
                 }
                 arg_count += 1;
                 opencli.push_str("        {\n          \"name\": ");
-                push_json_str(&mut opencli, a.name);
+                push_json_str(&mut opencli, a.name.as_ref());
                 opencli.push_str(",\n          \"required\": ");
                 opencli.push_str(if a.required { "true" } else { "false" });
                 opencli.push_str(",\n          \"description\": ");
@@ -1936,7 +1983,7 @@ pub fn render_enriched_specs_from_target(target: &TargetSpec) -> EnrichedSpecStr
                 }
                 opt_count += 1;
                 opencli.push_str("        {\n          \"name\": ");
-                push_json_str(&mut opencli, a.name);
+                push_json_str(&mut opencli, a.name.as_ref());
                 opencli.push_str(",\n          \"type\": ");
                 push_json_str(&mut opencli, a.arg_type);
                 opencli.push_str(",\n          \"required\": ");
@@ -2123,11 +2170,70 @@ mod tests {
             errors: vec!["usage".to_string()],
         });
         let kdl = render_usage_kdl(&doc);
-        assert!(kdl.contains(r#"about "line1\nline2\r\t\u{00}\u{1f}""#), "{kdl}");
+        assert!(
+            kdl.contains(r#"about "line1\nline2\r\t\u{00}\u{1f}""#),
+            "{kdl}"
+        );
         assert!(
             kdl.contains(r#"flag "-x\"\\\n --opt" help="desc\nwith\tcontrols\u{07}" global=#true"#),
             "{kdl}"
         );
         assert!(kdl.contains(r#"cmd "ping" help="Ping\r\nnow""#), "{kdl}");
+    }
+
+    #[test]
+    fn reserved_version_flag_is_remapped_in_clispec() {
+        let target = TargetSpec {
+            schema_version: 1,
+            cli_name: "demo".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Demo".to_string(),
+            kind: TargetKind::Spec,
+            policy: PolicyMode::CleanRoom,
+            base_url: "https://api.example.com".to_string(),
+            extra_origins: vec![],
+            auth: AuthFlow::None,
+            auth_alternatives: vec![],
+            endpoints: vec![EndpointSpec {
+                command_path: "search get".to_string(),
+                description: "Search".to_string(),
+                method: "GET".to_string(),
+                path_template: "/rpc/v{version}/search/{arg}".to_string(),
+                effects: Effects::ReadOnly,
+                output_kind: OutputKind::Data,
+                cardinality: Some(Cardinality::Single),
+                pagination: None,
+                destructive: false,
+                idempotency_header: None,
+                static_headers: vec![],
+                params: vec![ParamSpec {
+                    name: "version".to_string(),
+                    cli_flag: "--version".to_string(),
+                    location: ParamLocation::Path,
+                    required: true,
+                    param_type: "integer".to_string(),
+                    description: None,
+                    default: None,
+                }],
+                output_fields: vec![],
+                media_type: None,
+                evidence_ids: vec![],
+            }],
+            unknowns: vec![],
+        };
+        let doc = compile_target_to_clispec(&target);
+        let cmd = doc
+            .commands
+            .iter()
+            .find(|c| c.name == "search get")
+            .unwrap();
+        assert!(
+            cmd.args.iter().any(|a| a.name == "--param-version"),
+            "args={:?}",
+            cmd.args
+        );
+        let rendered = render_enriched_specs_from_target(&target);
+        assert!(rendered.clispec_json.contains("--param-version"));
+        assert!(!rendered.clispec_json.contains("\"name\": \"--version\""));
     }
 }

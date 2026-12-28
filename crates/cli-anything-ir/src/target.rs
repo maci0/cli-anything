@@ -77,6 +77,9 @@ pub enum AuthFlow {
         static_fields: Vec<(String, serde_json::Value)>,
         #[serde(default)]
         bearer: bool,
+        /// POST `application/x-www-form-urlencoded` instead of JSON.
+        #[serde(default)]
+        form_urlencoded: bool,
     },
     MutualTls {
         cert_env_var: String,
