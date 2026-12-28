@@ -9,9 +9,9 @@
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionExpression, AssignmentExpression,
-    AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern, BindingPatternKind,
-    CallExpression, ChainElement, ClassBody, ClassElement, ConditionalExpression, Declaration,
-    ExportDefaultDeclarationKind, ExportNamedDeclaration, Expression, ForStatementInit,
+    AssignmentOperator, AssignmentTarget, BinaryOperator, BindingPattern, CallExpression,
+    ChainElement, ClassBody, ClassElement, ConditionalExpression, Declaration,
+    ExportDeclaration, ExportDefaultDeclarationKind, ExportNamedDeclaration, Expression, ForStatementInit,
     FormalParameters, Function, FunctionBody, IfStatement, JSXAttributeItem, JSXAttributeValue,
     JSXChild, JSXElement, JSXExpression, LogicalExpression, ModuleExportName, NewExpression,
     ObjectPropertyKind, Program, PropertyKey, ReturnStatement, Statement, UnaryOperator,
@@ -266,7 +266,7 @@ impl ShapeCollector {
         for module in [true, false] {
             let allocator = Allocator::default();
             let parsed = Parser::new(&allocator, source, base.with_module(module)).parse();
-            if parsed.panicked {
+            if parsed.fatal_error {
                 continue;
             }
             self.add_program(source, &parsed.program);
@@ -1464,8 +1464,8 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         for stmt in stmts {
             let func = match stmt {
                 Statement::FunctionDeclaration(f) => f,
-                Statement::ExportNamedDeclaration(e) => match &e.declaration {
-                    Some(Declaration::FunctionDeclaration(f)) => f,
+                Statement::ExportDeclaration(e) => match &e.declaration {
+                    Declaration::FunctionDeclaration(f) => f,
                     _ => continue,
                 },
                 _ => continue,
@@ -1483,21 +1483,31 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         self.scopes.push(scope);
         let saved = std::mem::take(&mut self.cond_depth);
         for (idx, param) in params.items.iter().enumerate() {
-            match &param.pattern.kind {
-                BindingPatternKind::AssignmentPattern(a) => {
-                    let default = self.eval(&a.right, 0);
-                    // A defaulted parameter is optional at the call site.
-                    let val = match value_type(&default) {
-                        FieldType::Unknown => match default {
-                            Val::Ext(_) | Val::Search { .. } => Val::Opt(Box::new(default)),
-                            _ => Val::Opt(Box::new(Val::Param(id, idx))),
-                        },
-                        FieldType::Object | FieldType::Array => Val::Opt(Box::new(Val::Param(id, idx))),
-                        t => Val::Opt(Box::new(Val::Typed(t))),
-                    };
-                    self.bind_pattern(&a.left, val);
-                }
-                _ => self.bind_pattern(&param.pattern, Val::Param(id, idx)),
+            if let Some(init) = &param.initializer {
+                let default = self.eval(init, 0);
+                // A defaulted parameter is optional at the call site.
+                let val = match value_type(&default) {
+                    FieldType::Unknown => match default {
+                        Val::Ext(_) | Val::Search { .. } => Val::Opt(Box::new(default)),
+                        _ => Val::Opt(Box::new(Val::Param(id, idx))),
+                    },
+                    FieldType::Object | FieldType::Array => Val::Opt(Box::new(Val::Param(id, idx))),
+                    t => Val::Opt(Box::new(Val::Typed(t))),
+                };
+                self.bind_pattern(&param.pattern, val);
+            } else if let BindingPattern::AssignmentPattern(a) = &param.pattern {
+                let default = self.eval(&a.right, 0);
+                let val = match value_type(&default) {
+                    FieldType::Unknown => match default {
+                        Val::Ext(_) | Val::Search { .. } => Val::Opt(Box::new(default)),
+                        _ => Val::Opt(Box::new(Val::Param(id, idx))),
+                    },
+                    FieldType::Object | FieldType::Array => Val::Opt(Box::new(Val::Param(id, idx))),
+                    t => Val::Opt(Box::new(Val::Typed(t))),
+                };
+                self.bind_pattern(&a.left, val);
+            } else {
+                self.bind_pattern(&param.pattern, Val::Param(id, idx));
             }
         }
         saved
@@ -1509,19 +1519,21 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     }
 
     fn bind_pattern(&mut self, pattern: &BindingPattern<'a>, val: Val) {
-        match &pattern.kind {
-            BindingPatternKind::BindingIdentifier(id) => self.bind(id.name.as_str(), val),
-            BindingPatternKind::ObjectPattern(obj) => {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => self.bind(id.name.as_str(), val),
+            BindingPattern::ObjectPattern(obj) => {
                 for prop in &obj.properties {
                     self.bind_pattern(&prop.value, Val::Unknown);
                 }
             }
-            BindingPatternKind::ArrayPattern(arr) => {
-                for item in arr.elements.iter().flatten() {
-                    self.bind_pattern(item, Val::Unknown);
+            BindingPattern::ArrayPattern(arr) => {
+                for item in &arr.elements {
+                    if let Some(pattern) = item.as_binding_pattern() {
+                        self.bind_pattern(pattern, Val::Unknown);
+                    }
                 }
             }
-            BindingPatternKind::AssignmentPattern(a) => self.bind_pattern(&a.left, Val::Unknown),
+            BindingPattern::AssignmentPattern(a) => self.bind_pattern(&a.left, Val::Unknown),
         }
     }
 
@@ -1552,7 +1564,10 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         }
         let next = depth + 1;
         match expr {
-            Expression::StringLiteral(s) => Val::Lit(json!(s.value.as_str())),
+            Expression::StringLiteral(s) => match s.value.as_str() {
+                Some(text) => Val::Lit(json!(text)),
+                None => Val::Unknown,
+            },
             Expression::BooleanLiteral(b) => Val::Lit(json!(b.value)),
             Expression::NullLiteral(_) => Val::Lit(Value::Null),
             Expression::NumericLiteral(n) => {
@@ -1569,7 +1584,11 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             Expression::TemplateLiteral(t) => {
                 let mut parts: Vec<Part> = Vec::with_capacity(t.quasis.len() + t.expressions.len());
                 for (i, quasi) in t.quasis.iter().enumerate() {
-                    let text = quasi.value.cooked.as_ref().unwrap_or(&quasi.value.raw).as_str();
+                    let text = quasi
+                        .value
+                        .cooked
+                        .and_then(|c| c.as_str())
+                        .unwrap_or_else(|| quasi.value.raw.as_str());
                     if !text.is_empty() {
                         if let Some(Part::Text(prev_id)) = parts.last_mut() {
                             let mut combined = self.out.strings.get(*prev_id).to_string();
@@ -1692,12 +1711,13 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                 for prop in &o.properties {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(p) => match property_key(&p.key) {
-                            Some(name) if !p.computed => {
+                            Some(name) => {
                                 let val = self.eval_in(&p.value, next, scope_limit);
                                 set_field(&mut fields, name, val, false, &mut self.out.strings);
                             }
                             _ => open = true,
                         },
+                        ObjectPropertyKind::MethodProperty(_) => open = true,
                         ObjectPropertyKind::SpreadProperty(s) => {
                             let (val, conditional) =
                                 match self.eval_in(&s.argument, next, scope_limit) {
@@ -1922,7 +1942,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             .get(1)
             .and_then(Argument::as_expression)
             .map_or(Val::Unknown, |e| self.eval(e, 0));
-        let key_owned = key.value.to_string();
+        let Some(key_owned) = key.value.as_str().map(ToString::to_string) else {
+            return false;
+        };
         if let Some((target, conditional)) = self.lookup_mut(id.name.as_str())
             && let Val::Form { fields, .. } | Val::Search { fields, .. } = target
         {
@@ -1956,7 +1978,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             for el in &arr.elements {
                 let Some(expr) = el.as_expression() else { continue };
                 match expr {
-                    Expression::StringLiteral(s) if name.is_none() => name = Some(s.value.to_string()),
+                    Expression::StringLiteral(s) if name.is_none() => {
+                        name = s.value.as_str().map(ToString::to_string);
+                    }
                     Expression::NumericLiteral(_) if name.is_some() => {}
                     other => {
                         if let Some(exported) = name.take() {
@@ -1983,12 +2007,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
     fn export_expression(&mut self, exported: String, expr: &Expression<'a>) {
         let local = match expr {
             Expression::Identifier(id) => Some(id.name.as_str()),
-            Expression::ArrowFunctionExpression(a) if a.params.items.is_empty() && a.expression => {
-                match a.body.statements.first() {
-                    Some(Statement::ExpressionStatement(s)) => match &s.expression {
-                        Expression::Identifier(id) => Some(id.name.as_str()),
-                        _ => None,
-                    },
+            Expression::ArrowFunctionExpression(a) if a.params.items.is_empty() => {
+                match a.get_expression() {
+                    Some(Expression::Identifier(id)) => Some(id.name.as_str()),
                     _ => None,
                 }
             }
@@ -2034,18 +2055,16 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             let mut method_val: Option<Option<Cow<'static, str>>> = None;
             let mut body_val = None;
             for prop in &o.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = prop
-                    && !p.computed
-                {
+                if let ObjectPropertyKind::ObjectProperty(p) = prop {
                     let key_str = match &p.key {
                         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-                        PropertyKey::StringLiteral(s) => Some(s.value.as_str()),
+                        PropertyKey::StaticStringLiteral(s) => s.value.as_str(),
                         _ => None,
                     };
                     match key_str {
                         Some("method") => {
                             if let Expression::StringLiteral(s) = &p.value {
-                                method_val = Some(Some(intern_http_method(s.value.as_str())));
+                                method_val = s.value.as_str().map(|m| Some(intern_http_method(m)));
                             } else {
                                 method_val = Some(match self.eval(&p.value, 1) {
                                     Val::Lit(Value::String(m)) => Some(intern_http_method(&m)),
@@ -2230,11 +2249,11 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
 
     fn walk_arrow(&mut self, it: &'p ArrowFunctionExpression<'a>, id: FnId) {
         let saved = self.enter_function(id, &it.params);
-        self.walk_function_body(&it.body);
-        if it.expression
-            && let Some(Statement::ExpressionStatement(s)) = it.body.statements.first()
-        {
-            let val = self.eval(&s.expression, 0);
+        if let Some(body) = it.get_function_body() {
+            self.walk_function_body(body);
+        } else if let Some(expr) = it.get_expression() {
+            self.walk_expression(expr);
+            let val = self.eval(expr, 0);
             self.record_return(val);
         }
         self.leave_function(saved);
@@ -2245,12 +2264,12 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             ast.record_variable_declarator(it);
         }
         let Some(init) = &it.init else {
-            if let BindingPatternKind::BindingIdentifier(id) = &it.id.kind {
+            if let BindingPattern::BindingIdentifier(id) = &it.id {
                 self.bind(id.name.as_str(), Val::Unknown);
             }
             return;
         };
-        if let BindingPatternKind::BindingIdentifier(name) = &it.id.kind {
+        if let BindingPattern::BindingIdentifier(name) = &it.id {
             // Bind functions before visiting so recursion and later calls see the same id.
             match init {
                 Expression::ArrowFunctionExpression(arrow) => {
@@ -2390,24 +2409,22 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
         }
     }
 
-    fn walk_export_named_declaration(&mut self, it: &'p ExportNamedDeclaration<'a>) {
-        if let Some(decl) = &it.declaration {
-            self.walk_declaration(decl);
-        }
+    fn walk_export_declaration(&mut self, it: &'p ExportDeclaration<'a>) {
+        self.walk_declaration(&it.declaration);
         let Some(scope) = self.scopes.last_mut() else {
             return;
         };
         match &it.declaration {
-            Some(Declaration::FunctionDeclaration(f)) => {
+            Declaration::FunctionDeclaration(f) => {
                 if let Some(id) = &f.id {
                     scope
                         .pending_exports
                         .push((Cow::Borrowed(id.name.as_str()), id.name.as_str()));
                 }
             }
-            Some(Declaration::VariableDeclaration(v)) => {
+            Declaration::VariableDeclaration(v) => {
                 for d in &v.declarations {
-                    if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id {
                         scope
                             .pending_exports
                             .push((Cow::Borrowed(id.name.as_str()), id.name.as_str()));
@@ -2416,6 +2433,12 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
             }
             _ => {}
         }
+    }
+
+    fn walk_export_named_declaration(&mut self, it: &'p ExportNamedDeclaration<'a>) {
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
         for spec in &it.specifiers {
             if let (ModuleExportName::IdentifierReference(local), exported) =
                 (&spec.local, spec.exported.name())
@@ -2525,6 +2548,7 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     }
                 }
             },
+            Statement::ExportDeclaration(e) => self.walk_export_declaration(e),
             Statement::ExportNamedDeclaration(e) => self.walk_export_named_declaration(e),
             Statement::ImportDeclaration(it) => {
                 for spec in it.specifiers.iter().flatten() {
@@ -2646,6 +2670,9 @@ impl<'p, 'a> Walker<'p, 'a, '_, '_> {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(p) => {
                             self.walk_expression(&p.value);
+                        }
+                        ObjectPropertyKind::MethodProperty(m) => {
+                            self.walk_function(&m.value);
                         }
                         ObjectPropertyKind::SpreadProperty(s) => {
                             self.walk_expression(&s.argument);
@@ -2932,7 +2959,7 @@ fn set_field(
 fn property_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-        PropertyKey::StringLiteral(s) => Some(s.value.to_string()),
+        PropertyKey::StaticStringLiteral(s) => s.value.as_str().map(ToString::to_string),
         _ => None,
     }
 }

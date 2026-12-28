@@ -3,7 +3,7 @@
 use cli_anything_evidence::{ErrorKind, ToolError};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, BinaryOperator, BindingPatternKind, CallExpression,
+    Argument, ArrayExpressionElement, BinaryOperator, BindingPattern, CallExpression,
     ChainElement, ClassBody, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression,
     FunctionBody, JSXAttributeItem, JSXAttributeValue, JSXChild, JSXElement, JSXExpression,
     NewExpression, ObjectPropertyKind, PropertyKey, Statement, TemplateLiteral,
@@ -117,7 +117,6 @@ pub(crate) fn with_parsed_js_program<R>(
 ) -> Result<R, ToolError> {
     let base_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::tsx());
     let parse_opts = ParseOptions {
-        parse_regular_expression: false,
         preserve_parens: false,
         ..ParseOptions::default()
     };
@@ -129,10 +128,10 @@ pub(crate) fn with_parsed_js_program<R>(
             let parsed = Parser::new(guard.0, source, primary_type)
                 .with_options(parse_opts)
                 .parse();
-            if !parsed.panicked {
+            if !parsed.fatal_error {
                 return Ok(f(&parsed.program));
             }
-            parsed.errors.first().map_or_else(
+            parsed.diagnostics.first().map_or_else(
                 || "unrecoverable syntax error".to_string(),
                 ToString::to_string,
             )
@@ -144,7 +143,7 @@ pub(crate) fn with_parsed_js_program<R>(
         let fallback_parsed = Parser::new(guard.0, source, fallback_type)
             .with_options(parse_opts)
             .parse();
-        if fallback_parsed.panicked {
+        if fallback_parsed.fatal_error {
             return Err(ToolError::new(
                 ErrorKind::Usage,
                 format!("failed to parse JS/TS source '{filename}': {first_err}"),
@@ -288,7 +287,7 @@ impl<'a> AstEndpointExtractor<'a> {
 
     pub(crate) fn record_variable_declarator(&mut self, item: &oxc_ast::ast::VariableDeclarator<'a>) {
         if let Some(init) = &item.init
-            && let BindingPatternKind::BindingIdentifier(ident) = &item.id.kind
+            && let BindingPattern::BindingIdentifier(ident) = &item.id
         {
             let var_name = ident.name.as_str();
             if let Some(val) = extract_url_or_path_expr(init, &self.string_consts) {
@@ -432,11 +431,8 @@ impl<'a> AstEndpointExtractor<'a> {
                     }
                 }
             },
-            Statement::ExportNamedDeclaration(e) => {
-                if let Some(decl) = &e.declaration {
-                    self.walk_declaration(decl);
-                }
-            }
+            Statement::ExportDeclaration(e) => self.walk_declaration(&e.declaration),
+            Statement::ExportNamedDeclaration(_) => {}
             _ => {}
         }
     }
@@ -503,7 +499,13 @@ impl<'a> AstEndpointExtractor<'a> {
                 }
             }
             Expression::AwaitExpression(a) => self.walk_expression(&a.argument),
-            Expression::ArrowFunctionExpression(f) => self.walk_function_body(&f.body),
+            Expression::ArrowFunctionExpression(f) => {
+                if let Some(body) = f.get_function_body() {
+                    self.walk_function_body(body);
+                } else if let Some(expr) = f.get_expression() {
+                    self.walk_expression(expr);
+                }
+            }
             Expression::FunctionExpression(f) => {
                 if let Some(body) = &f.body {
                     self.walk_function_body(body);
@@ -566,6 +568,11 @@ impl<'a> AstEndpointExtractor<'a> {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(p) => {
                             self.walk_expression(&p.value);
+                        }
+                        ObjectPropertyKind::MethodProperty(m) => {
+                            if let Some(body) = &m.value.body {
+                                self.walk_function_body(body);
+                            }
                         }
                         ObjectPropertyKind::SpreadProperty(s) => {
                             self.walk_expression(&s.argument);
@@ -923,12 +930,11 @@ fn extract_nuxt_url_arg<'a>(
     }
     // Support reactive getter form: `useFetch(() => `/api/items/${id}`, { method: 'POST' })`
     if let Expression::ArrowFunctionExpression(arrow) = expr {
-        if arrow.expression
-            && let Some(Statement::ExpressionStatement(stmt)) = arrow.body.statements.first()
-        {
-            return extract_url_or_path_expr(&stmt.expression, consts);
+        if let Some(expr) = arrow.get_expression() {
+            return extract_url_or_path_expr(expr, consts);
         }
-        if let Some(Statement::ReturnStatement(ret)) = arrow.body.statements.first()
+        if let Some(body) = arrow.get_function_body()
+            && let Some(Statement::ReturnStatement(ret)) = body.statements.first()
             && let Some(arg) = &ret.argument
         {
             return extract_url_or_path_expr(arg, consts);
@@ -1052,7 +1058,7 @@ fn extract_url_or_path_expr<'a>(
     consts: &FxHashMap<&str, String>,
 ) -> Option<Cow<'a, str>> {
     match expr {
-        Expression::StringLiteral(s) => Some(Cow::Borrowed(s.value.as_str())),
+        Expression::StringLiteral(s) => s.value.as_str().map(Cow::Borrowed),
         Expression::Identifier(id) => consts.get(id.name.as_str()).map(|v| Cow::Owned(v.clone())),
         Expression::TemplateLiteral(t) => Some(Cow::Owned(render_template_literal(t, consts))),
         Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => {
@@ -1099,8 +1105,10 @@ fn collect_concat_parts(
             collect_concat_parts(&b.right, consts, out, has_literal);
         }
         Expression::StringLiteral(s) => {
-            *has_literal = true;
-            out.push(s.value.as_str().to_string());
+            if let Some(text) = s.value.as_str() {
+                *has_literal = true;
+                out.push(text.to_string());
+            }
         }
         Expression::Identifier(id) => {
             if let Some(val) = consts.get(id.name.as_str()) {
@@ -1133,8 +1141,8 @@ fn render_template_literal_into(
         let segment = quasi
             .value
             .cooked
-            .as_ref()
-            .map_or_else(|| quasi.value.raw.as_str(), |c| c.as_str());
+            .and_then(|c| c.as_str())
+            .unwrap_or_else(|| quasi.value.raw.as_str());
         out.push_str(segment);
         if let Some(expr) = tpl.expressions.get(idx) {
             if let Expression::Identifier(id) = expr
@@ -1189,7 +1197,7 @@ fn extract_object_string_prop<'a>(
                 if let ObjectPropertyKind::ObjectProperty(p) = prop {
                     let matches_key = match &p.key {
                         PropertyKey::StaticIdentifier(id) => id.name.as_str() == key_name,
-                        PropertyKey::StringLiteral(s) => s.value.as_str() == key_name,
+                        PropertyKey::StaticStringLiteral(s) => s.value.as_str() == Some(key_name),
                         _ => false,
                     };
                     if matches_key {
