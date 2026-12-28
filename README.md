@@ -49,6 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/maci0/cli-anything/main/install.sh 
 | Document | Purpose |
 | :--- | :--- |
 | [Architecture](docs/ARCHITECTURE.md) | Layered crate DAG, Determinism-First boundary, Wire IR, Auth Graph, workspace layout, security model |
+| [SG rental walkthrough](docs/WALKTHROUGH-SG-RENTALS.md) | Per-site synthesize/generate/run, filters, listing details, photo URLs, `--plain`, Kitty images, official accessibility cookies, HAR/cookie-jar import |
 | [Gauntlet Standards](docs/research/GAUNTLET-STANDARDS.md) | Synthesis of all `maci0/gauntlet` standards, 71 review prompts, and `cli-anything` enforcement mapping |
 | [Ecosystem Analysis](docs/research/ECOSYSTEM-ANALYSIS.md) | Deep research synthesis of REA, Craft Anything, Rust Anything, CLI-Anything, `clig`, `clispec` v0.3 |
 | [Brainstorm: What You're Missing](docs/BRAINSTORM-WHAT-YOU-ARE-MISSING.md) | Blind spots, 7 wire-fidelity traps, mobile API shortcut, Gauntlet CLI hardening, agent guardrails |

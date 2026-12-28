@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `cli-anything-inspect`: recover listing details, photo URLs, RSC cards, OpenGraph/JSON-LD detail pages, and public JSON search APIs; infer listing `get` commands from observed listing URLs.
+- `cli-anything-codegen`: generated CLIs send standard `User-Agent`/`Accept`/`Accept-Language`, parse the same listing envelopes, accept listing id or URL on detail `get`, emit linear `--plain` text, optionally render listing photos with `--images kitty` / `--kitty-images`, and accept user-supplied sessions via `<CLI>_COOKIE`, `<CLI>_COOKIE_JAR`, or `--cookie-jar` (Netscape `cookies.txt` or session config). Cookie values stay off argv. CAPTCHA relay, Kitty CAPTCHA rendering, and challenge bypass stay out of the CLI.
+- `docs/WALKTHROUGH-SG-RENTALS.md`: per-site synthesize/generate/run steps, filters, details, photo URLs, `--plain`, Kitty listing photos, official accessibility options, and HAR/cookie-jar import for human-challenge sites.
 - `cli-anything-inspect`: recover public SSR listing payloads from Next.js `__NEXT_DATA__` and schema.org `ItemList`/`CollectionPage` JSON-LD (including nested `pageProps` collections), seed `GET` page endpoints with observed query keys, and keep discovery alive when first-party JS bundles return bot challenges.
 - `cli-anything-inspect`: infer HAR HTML listing schemas from the same SSR payloads; challenge-only HAR captures exit `RC=11` (`bot_challenge_required`).
 - `cli-anything-codegen`: generated CLIs parse SSR HTML into JSON listing envelopes and map HTML 403/429 or challenge pages to `bot_challenge_required`.

@@ -1,0 +1,29 @@
+{
+  "data": {
+    "sections": [
+      {
+        "listings": [
+          {
+            "id": "abc123",
+            "listing_url": "/singapore/rent/property/sea-view-abc123",
+            "photo_url": "https://pic2.99.co/v3/sea-view.jpg",
+            "photos": [
+              {
+                "url": "https://pic2.99.co/v3/sea-view-2.jpg",
+                "caption": "Living room facing the sea"
+              }
+            ],
+            "attributes": {
+              "price": 3800,
+              "bedrooms": 2,
+              "bathrooms": 1,
+              "area_size": 646,
+              "area_size_formatted": "646 sqft"
+            },
+            "title": "Sea view apartment"
+          }
+        ]
+      }
+    ]
+  }
+}
