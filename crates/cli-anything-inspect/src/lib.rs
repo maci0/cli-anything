@@ -7,6 +7,7 @@ pub mod cdp;
 pub mod desktop;
 pub mod fuse;
 pub mod graphql;
+pub mod html_forms;
 pub mod ipc_pipes;
 pub mod js_ast;
 pub mod js_shapes;
@@ -15,8 +16,8 @@ pub mod taint;
 pub mod web_frontend;
 
 pub use cdp::{
-    HydrationExtraction, SsrPageExtraction, extract_next_data_value, extract_ssr_page_json,
-    extract_web_hydration,
+    HydrationExtraction, SsrPageExtraction, extract_html_document_payload, extract_next_data_value,
+    extract_ssr_page_json, extract_web_hydration,
 };
 pub use desktop::{
     AsarReport, MacosAppReport, NativeBinaryReport, PersistedFormatReport,
@@ -31,6 +32,10 @@ pub use desktop::{
 };
 pub use fuse::{FusionConflict, FusionResult, fuse_specs};
 pub use graphql::{parse_apq_manifest, synthesize_from_graphql_sdl};
+pub use html_forms::{
+    extract_git_clone_urls, extract_html_csrf_signals, extract_html_forms, extract_openapi_document_urls, extract_ssh_remotes,
+    looks_like_openapi_document,
+};
 pub use ipc_pipes::{
     DiscoveredDevice, NamedPipeSpec, list_adb_devices, list_ios_simulators, normalize_ipc_endpoint,
     parse_adb_devices_output, parse_ios_simulators_json,
@@ -1150,6 +1155,18 @@ pub fn synthesize_from_openapi(
     spec_json: &str,
     policy: PolicyMode,
 ) -> Result<SynthesisBundle, ToolError> {
+    synthesize_from_openapi_with_origin(cli_name, source_name, spec_json, policy, None)
+}
+
+/// Like [`synthesize_from_openapi`], using `fetch_origin` as `base_url` when the document
+/// declares no `servers`/`host` (typical of specs fetched from a live site).
+pub fn synthesize_from_openapi_with_origin(
+    cli_name: &str,
+    source_name: &str,
+    spec_json: &str,
+    policy: PolicyMode,
+    fetch_origin: Option<&str>,
+) -> Result<SynthesisBundle, ToolError> {
     let val = parse_spec_document(spec_json)?;
 
     // Detect AsyncAPI, GraphQL Introspection JSON, and Postman Collection v2.1 before OpenAPI.
@@ -1172,7 +1189,15 @@ pub fn synthesize_from_openapi(
         ));
     }
 
-    let (base_url, has_explicit_server) = resolve_openapi_base_url(&val);
+    let (mut base_url, mut has_explicit_server) = resolve_openapi_base_url(&val);
+    if !has_explicit_server
+        && let Some(origin) = fetch_origin
+            .map(str::trim)
+            .filter(|o| o.starts_with("https://") || o.starts_with("http://"))
+    {
+        base_url = origin.trim_end_matches('/').to_string();
+        has_explicit_server = true;
+    }
 
     let title = val
         .get("info")
@@ -1180,7 +1205,19 @@ pub fn synthesize_from_openapi(
         .and_then(serde_json::Value::as_str)
         .unwrap_or(cli_name);
 
-    let (auth, auth_alternatives) = infer_openapi_auth_flows(&val, cli_name, &base_url);
+    let (mut auth, mut auth_alternatives) = infer_openapi_auth_flows(&val, cli_name, &base_url);
+    if matches!(auth, AuthFlow::None)
+        && let Some(login) = infer_openapi_password_login(&val)
+    {
+        auth = login;
+    } else if let Some(login) = infer_openapi_password_login(&val)
+        && !matches!(auth, AuthFlow::PasswordLogin { .. })
+        && !auth_alternatives
+            .iter()
+            .any(|a| matches!(a, AuthFlow::PasswordLogin { .. }))
+    {
+        auth_alternatives.push(login);
+    }
 
     let mut ledger = EvidenceLedger::new();
     let mut endpoints = Vec::new();
@@ -1752,6 +1789,8 @@ fn resolve_openapi_ref<'a>(
 }
 
 pub(crate) fn to_kebab_flag(name: &str) -> String {
+    let array_suffix = name.ends_with("[]");
+    let name = name.strip_suffix("[]").unwrap_or(name);
     let mut out = String::with_capacity(name.len() + 2);
     out.push_str("--");
     let mut prev_sep = true;
@@ -1774,10 +1813,12 @@ pub(crate) fn to_kebab_flag(name: &str) -> String {
         out.pop();
     }
     if out == "--" {
-        "--param".to_string()
-    } else {
-        out
+        out = "--param".to_string();
     }
+    if array_suffix {
+        out.push_str("-list");
+    }
+    out
 }
 
 fn map_json_schema_type_str(t: &str) -> Option<String> {
@@ -1980,7 +2021,12 @@ fn extract_openapi_params(
                     .get("required")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
-                let param_type = openapi_schema_type(root, param.get("schema").or(Some(*param)));
+                let mut param_type = openapi_schema_type(root, param.get("schema").or(Some(*param)));
+                if location == ParamLocation::Query
+                    && (param_type == "array" || name.ends_with("[]"))
+                {
+                    param_type = "string[]".to_string();
+                }
                 let description = param
                     .get("description")
                     .and_then(serde_json::Value::as_str)
@@ -2422,6 +2468,75 @@ fn parse_security_scheme_entry(
         }
         _ => None,
     }
+}
+
+fn infer_openapi_password_login(root: &serde_json::Value) -> Option<AuthFlow> {
+    let paths = root.get("paths").and_then(serde_json::Value::as_object)?;
+    for (path, item) in paths {
+        let lower = path.to_ascii_lowercase();
+        let is_login = lower.split('/').any(|s| {
+            matches!(
+                s,
+                "login" | "signin" | "sign-in" | "log-in" | "authenticate" | "session" | "sessions"
+            )
+        });
+        if !is_login
+            || lower.contains("signup")
+            || lower.contains("register")
+            || lower.contains("sso")
+        {
+            continue;
+        }
+        let item = resolve_openapi_ref(root, item);
+        let Some(op) = item.get("post") else {
+            continue;
+        };
+        let (params, media_type) = extract_openapi_params(root, path, None, op);
+        let body: Vec<&ParamSpec> = params
+            .iter()
+            .filter(|p| p.location == ParamLocation::Body)
+            .collect();
+        let password = body.iter().find(|p| {
+            crate::js_shapes::is_password_name(&p.name)
+                && !p.name.to_ascii_lowercase().contains("confirm")
+        })?;
+        let username = body.iter().find(|p| {
+            matches!(
+                p.name.to_ascii_lowercase().as_str(),
+                "username"
+                    | "user_name"
+                    | "email"
+                    | "login"
+                    | "user"
+                    | "identifier"
+                    | "emailorusername"
+            )
+        })?;
+        let mut static_fields = Vec::new();
+        for param in &body {
+            if param.name == username.name || param.name == password.name {
+                continue;
+            }
+            if let Some(default) = &param.default {
+                static_fields.push((param.name.clone(), default.clone()));
+            } else if param.name.eq_ignore_ascii_case("next") {
+                static_fields.push((param.name.clone(), serde_json::json!("/")));
+            }
+        }
+        let form_urlencoded = media_type
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("application/x-www-form-urlencoded"));
+        return Some(AuthFlow::PasswordLogin {
+            login_path: path.clone(),
+            username_field: username.name.clone(),
+            password_field: password.name.clone(),
+            password_md5: false,
+            static_fields,
+            bearer: false,
+            form_urlencoded,
+        });
+    }
+    None
 }
 
 fn infer_openapi_auth_flows(
@@ -8637,6 +8752,47 @@ service Publisher {
         assert_eq!(b2.target.base_url, "https://api.example.com");
         assert_eq!(b2.target.unknowns.len(), 1);
         assert_eq!(b2.target.unknowns[0].kind, "base_url");
+        let b3 = synthesize_from_openapi_with_origin(
+            "live-cli",
+            "https://live.example.test/openapi.json",
+            empty_servers,
+            PolicyMode::CleanRoom,
+            Some("https://live.example.test"),
+        )
+        .unwrap();
+        assert_eq!(b3.target.base_url, "https://live.example.test");
+        assert!(b3.target.unknowns.iter().all(|u| u.kind != "base_url"));
+    }
+
+    #[test]
+    fn openapi_infers_form_urlencoded_password_login_and_array_query_flags() {
+        let spec = include_str!("../../../fixtures/html-session/openapi.json");
+        let bundle = synthesize_from_openapi_with_origin(
+            "session-cli",
+            "openapi.json",
+            spec,
+            PolicyMode::CleanRoom,
+            Some("https://session.test"),
+        )
+        .unwrap();
+        assert_eq!(bundle.target.base_url, "https://session.test");
+        assert!(matches!(
+            bundle.target.auth,
+            AuthFlow::PasswordLogin {
+                ref login_path,
+                form_urlencoded: true,
+                ..
+            } if login_path == "/login"
+        ));
+        let rpc = bundle
+            .target
+            .endpoints
+            .iter()
+            .find(|e| e.path_template == "/rpc")
+            .unwrap();
+        assert!(rpc.params.iter().any(|p| p.name == "arg[]"
+            && p.cli_flag == "--arg-list"
+            && p.param_type == "string[]"));
     }
 
     #[test]

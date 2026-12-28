@@ -8,7 +8,7 @@ Living status document tracking deterministic synthesis, codegen, and `gate` ver
 
 | Category | Formats / Inputs | Status | Notes |
 |---|---|---|---|
-| **Live Web SPAs & MPAs** | `https://...` (Next.js, Nuxt, SvelteKit, Astro, Remix, React Router v7, TanStack Start, Angular, Vue/Vite, HTMX, HTML POST forms, GraphQL, WebSocket/SSE, ATProto `/xrpc/`) | Supported | Honors `<base href>`, `<script type="importmap">`, inline `import()`, Astro islands, TanStack manifests; recovers JS request shapes (`js_shapes.rs`) and password login |
+| **Live Web SPAs & MPAs** | `https://...` (Next.js, Nuxt, SvelteKit, Astro, Remix, React Router v7, TanStack Start, Angular, Vue/Vite, HTMX, HTML forms with fields/CSRF, SSR tables/comments, GraphQL, WebSocket/SSE, ATProto `/xrpc/`, published `/openapi.json` and Swagger UI) | Supported | Honors `<base href>`, `<script type="importmap">`, inline `import()`, Astro islands, TanStack manifests; recovers JS/HTML request shapes, password login (JSON or form-urlencoded), and live OpenAPI fused onto the fetch origin |
 | **API Specifications** | OpenAPI 3.0/3.1 (JSON & YAML 1.2), Swagger 2.0, AsyncAPI 2.x/3.0, WSDL 1.1/2.0 SOAP XML, gRPC `.proto` (`google.api.http`), GraphQL SDL & Introspection JSON, Postman v2.1, HAR 1.2 | Supported | Pure-Rust parsers; 100% pass rate across 30+ enterprise specs (Stripe, GitHub, Kubernetes, OpenAI, DigitalOcean, CircleCI, Google APIs) |
 | **Android & iOS Mobile** | `.apk` (Dalvik DEX, Flutter AOT, React Native Hermes, Xamarin `XABA`/LZ4, Rust/Go/C++ JNI `.so`), `.ipa` (Mach-O, `Info.plist`, binary plist, Flutter/RN) | Supported (`--policy authorized-deep`) | Extracts Google/OAuth2 scopes (`googleapis.com/auth/*`, `mail.google.com`), Retrofit/OkHttp/Ktor routes |
 | **Desktop Installers & Binaries** | macOS `.dmg`, `.pkg` (XAR + `pbzx` + `odc` CPIO), `.app.zip`, `.app`; Linux `.deb` (`gz`/`xz`/`zst`/`bz2`), `.rpm` (`newc` & v4.12+ `07070X` stripped CPIO), `.AppImage`; Windows `.zip`/`.exe`/`.nupkg`; Electron `app.asar`; Tauri v1/v2; PyInstaller; standalone `.bz2`/`.xz`/`.zst` | Supported (`--policy authorized-deep`) | Pure-Rust decompression (`flate2`, `ruzstd`, `lzma-rust2`, `bzip2-rs`) with full BCJ filter support |
@@ -19,7 +19,7 @@ Living status document tracking deterministic synthesis, codegen, and `gate` ver
 | Scheme | Detection & Codegen | Notes |
 |---|---|---|
 | `OAuth2Pkce` (Multi-IdP) | Google (`accounts.google.com/gsi/client`, `/o/oauth2`, `googleapis.com/auth/*`), GitHub (`/login/oauth/authorize`), Microsoft/Entra ID (`login.microsoftonline.com`), Apple (`appleid.apple.com`), Discord (`discord.com/api/oauth2`), plus OpenAPI/mobile OAuth2 | Emitted as primary `auth` or in `auth_alternatives` |
-| `PasswordLogin` | Detected from JS login request shapes (`js_shapes.rs`) | Generates `auth login --username <U> --password-stdin` with `0600` session storage and cookie rotation |
+| `PasswordLogin` | Detected from JS login request shapes (`js_shapes.rs`), HTML login forms, or OpenAPI `POST` login bodies | Generates `auth login --username <U> --password-stdin` with `0600` session storage, cookie rotation, optional form-urlencoded bodies, and login-page CSRF preflight |
 | `BrowserSession` | CSRF headers, `credentials: "include"`, `/login` / `/auth/` / POST form actions | `COOKIE` env var + `auth status` |
 | `BearerToken` / `ApiKey` / `BasicAuth` / `MutualTls` / `HmacSigning` | OpenAPI multi-auth, JS bundles, mobile & native binaries | Runtime fallback across `auth_alternatives` and full `--dry-run` redaction |
 

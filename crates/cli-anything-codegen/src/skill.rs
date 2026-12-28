@@ -1,6 +1,6 @@
 use cli_anything_ir::{
     AuthFlow, Cardinality, CliSpecDocument, Effects, EndpointSpec, PaginationStyle, ParamLocation,
-    Severity, TargetSpec,
+    Severity, TargetSpec, remap_reserved_cli_flag,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -356,9 +356,7 @@ fn render_minimal_skill_inner(target: &TargetSpec, spec: Option<&CliSpecDocument
         header.push_str(&auth);
         header.push('\n');
     }
-    header.push_str(
-        "Output: auto-JSON when piped; `-o toon` for lists; JSON errors on stderr.\n",
-    );
+    header.push_str("Output: auto-JSON when piped; `-o toon` for lists; JSON errors on stderr.\n");
     header.push_str(&format!(
         "Flags/types: run `{cli} schema [cmd]` (offline, zero auth).\n"
     ));
@@ -366,7 +364,8 @@ fn render_minimal_skill_inner(target: &TargetSpec, spec: Option<&CliSpecDocument
     let recipes = build_recipes(target, spec);
     let gotchas = build_gotchas(target, &env_prefix);
 
-    let base_table_header = "\n## Commands\n| Command | Effects | Notes |\n| :--- | :--- | :--- |\n";
+    let base_table_header =
+        "\n## Commands\n| Command | Effects | Notes |\n| :--- | :--- | :--- |\n";
     let base_words = count_words(&header)
         + count_words(base_table_header)
         + count_words(&recipes)
@@ -498,7 +497,11 @@ pub fn render_workflows_reference(target: &TargetSpec) -> String {
                 ep.method,
                 ep.path_template,
                 effect_name(ep.effects),
-                if ep.destructive { "yes (`--yes`)" } else { "no" }
+                if ep.destructive {
+                    "yes (`--yes`)"
+                } else {
+                    "no"
+                }
             );
         }
         out.push('\n');
@@ -567,9 +570,16 @@ fn render_compact_auth_line(target: &TargetSpec, cli: &str, env_prefix: &str) ->
     }
     let first = env_tokens.first()?;
     if env_tokens.len() == 1 {
-        Some(format!("Auth: set {first} env var. Check: `{cli} auth status`."))
+        Some(format!(
+            "Auth: set {first} env var. Check: `{cli} auth status`."
+        ))
     } else {
-        let alts: Vec<&str> = env_tokens.iter().skip(1).take(3).map(String::as_str).collect();
+        let alts: Vec<&str> = env_tokens
+            .iter()
+            .skip(1)
+            .take(3)
+            .map(String::as_str)
+            .collect();
         Some(format!(
             "Auth: set {first} (or {}). Check: `{cli} auth status`.",
             alts.join(", ")
@@ -623,12 +633,20 @@ fn append_workflow_auth_rows(
         AuthFlow::PasswordLogin { login_path, .. } => {
             for (name, meaning) in [
                 ("USERNAME", "Default username for `auth login`"),
-                ("PASSWORD", "Password for `auth login` when `--password-stdin` is absent"),
-                ("COOKIE", "Session cookie header overriding the stored session"),
+                (
+                    "PASSWORD",
+                    "Password for `auth login` when `--password-stdin` is absent",
+                ),
+                (
+                    "COOKIE",
+                    "Session cookie header overriding the stored session",
+                ),
             ] {
                 let var = format!("{env_prefix}_{name}");
                 if seen_vars.insert(var.clone()) {
-                    out.push_str(&format!("| `{var}` | {meaning}{suffix} (`{login_path}`) |\n"));
+                    out.push_str(&format!(
+                        "| `{var}` | {meaning}{suffix} (`{login_path}`) |\n"
+                    ));
                 }
             }
         }
@@ -676,8 +694,7 @@ fn append_workflow_auth_rows(
 
 fn has_required_secret_flag(ep: &EndpointSpec) -> bool {
     ep.params.iter().any(|p| {
-        p.required
-            && SECRET_ARGV_FLAGS.contains(&p.cli_flag.to_ascii_lowercase().as_str())
+        p.required && SECRET_ARGV_FLAGS.contains(&p.cli_flag.to_ascii_lowercase().as_str())
     })
 }
 
@@ -795,7 +812,8 @@ fn append_required_example_flags(cmd: &mut String, ep: &EndpointSpec, max_flags:
             },
         };
         if p.cli_flag.starts_with('-') {
-            cmd.push_str(&format!(" {} {sample}", p.cli_flag));
+            let flag = remap_reserved_cli_flag(ep, &p.cli_flag);
+            cmd.push_str(&format!(" {flag} {sample}"));
         } else {
             cmd.push_str(&format!(" {sample}"));
         }
@@ -1160,8 +1178,7 @@ fn extract_recipe_unknown_commands(
             for len in (1..=max_prefix).rev() {
                 let candidate = cmd_tokens[..len].join(" ");
                 let prefixed = format!("{cli_name} {candidate}");
-                if valid_cmds.contains(candidate.as_str())
-                    || valid_cmds.contains(prefixed.as_str())
+                if valid_cmds.contains(candidate.as_str()) || valid_cmds.contains(prefixed.as_str())
                 {
                     matched = true;
                     break;
@@ -1685,21 +1702,8 @@ fn split_prose_sentences(para: &str) -> Vec<String> {
 }
 
 const DESCRIPTION_TRIGGER_CUES: &[&str] = &[
-    "use when",
-    "when ",
-    "for ",
-    "to ",
-    "run ",
-    "query",
-    "manage",
-    "create",
-    "inspect",
-    "fetch",
-    "call",
-    "api",
-    "cli",
-    "compile",
-    "operate",
+    "use when", "when ", "for ", "to ", "run ", "query", "manage", "create", "inspect", "fetch",
+    "call", "api", "cli", "compile", "operate",
 ];
 
 fn check_description_trigger_vocabulary(
@@ -1983,7 +1987,10 @@ mod tests {
         );
         let report = lint_skill(md, Some(&spec), &SkillBudget::default());
         assert!(
-            !report.findings.iter().any(|f| f.code == "SKL006" || f.code == "SKL009"),
+            !report
+                .findings
+                .iter()
+                .any(|f| f.code == "SKL006" || f.code == "SKL009"),
             "prose after ```json``` closing fence must not be parsed as shell recipe: {:?}",
             report.findings
         );

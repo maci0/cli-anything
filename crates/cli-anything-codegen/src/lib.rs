@@ -1519,6 +1519,7 @@ mod tests {
             password_md5: false,
             static_fields: Vec::new(),
             bearer: false,
+            form_urlencoded: false,
         }];
         variants.push(alt_password);
 

@@ -12,11 +12,14 @@ static RE_NEXT_DATA: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static RE_NEXT_MANIFEST: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"/_next/static/([A-Za-z0-9_-]{6,})/_(?:build|ssg)Manifest\.js"#).ok()
 });
-static RE_NEXT_RSC: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"__next_f\.push\(\[\s*\d+\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]\)"#).ok());
+static RE_NEXT_RSC: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"__next_f\.push\(\[\s*\d+\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]\)"#).ok()
+});
 static RE_JSON_LD: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>"#)
-        .ok()
+    Regex::new(
+        r#"(?is)<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>"#,
+    )
+    .ok()
 });
 static RE_NEXT_GRAPHQL: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"["'`]((?:/_next/data|/graphql)[A-Za-z0-9_./{}$:-]*)["'`]"#).ok()
@@ -29,7 +32,6 @@ pub struct HydrationExtraction {
     pub json_ld_types: Vec<String>,
     pub api_routes: Vec<String>,
 }
-
 
 /// Normalized SSR listing/search payload recovered from public HTML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,21 +206,197 @@ pub fn extract_ssr_page_json(html: &str) -> Option<SsrPageExtraction> {
     }
 
     let json_ld_items = extract_listing_json_ld_items(html);
-    if json_ld_items.is_empty() {
+    if !json_ld_items.is_empty() {
+        let mut query_keys = BTreeSet::new();
+        for key in extract_rsc_filter_keys(html) {
+            query_keys.insert(key);
+        }
+        return Some(SsrPageExtraction {
+            kind: "json_ld".to_string(),
+            query_keys: query_keys.into_iter().collect(),
+            payload: serde_json::json!({
+                "items": json_ld_items,
+                "total": json_ld_items.len(),
+            }),
+        });
+    }
+
+    extract_html_document_payload(html)
+}
+
+/// Recovers structured fields, listing tables, definition lists, and comment blocks from SSR HTML.
+pub fn extract_html_document_payload(html: &str) -> Option<SsrPageExtraction> {
+    let fields = extract_html_kv_fields(html);
+    let items = extract_html_table_items(html);
+    let comments = extract_html_comments(html);
+    if fields.is_empty() && items.is_empty() && comments.is_empty() {
         return None;
     }
-    let mut query_keys = BTreeSet::new();
-    for key in extract_rsc_filter_keys(html) {
-        query_keys.insert(key);
+    let mut payload = serde_json::Map::new();
+    if !fields.is_empty() {
+        payload.insert("fields".to_string(), serde_json::Value::Object(fields));
+    }
+    if !items.is_empty() {
+        payload.insert("total".to_string(), serde_json::json!(items.len()));
+        payload.insert("items".to_string(), serde_json::Value::Array(items));
+    }
+    if !comments.is_empty() {
+        payload.insert("comments".to_string(), serde_json::Value::Array(comments));
     }
     Some(SsrPageExtraction {
-        kind: "json_ld".to_string(),
-        query_keys: query_keys.into_iter().collect(),
-        payload: serde_json::json!({
-            "items": json_ld_items,
-            "total": json_ld_items.len(),
-        }),
+        kind: "html_document".to_string(),
+        query_keys: Vec::new(),
+        payload: serde_json::Value::Object(payload),
     })
+}
+
+fn strip_tags(raw: &str) -> String {
+    static TAG_RE: std::sync::LazyLock<Option<Regex>> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").ok());
+    let text = TAG_RE
+        .as_ref()
+        .map(|re| re.replace_all(raw, " ").into_owned())
+        .unwrap_or_else(|| raw.to_string());
+    html_unescape_basic(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn html_unescape_basic(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+fn extract_html_kv_fields(html: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut fields = serde_json::Map::new();
+    static ROW_RE: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?is)<tr\b[^>]*>\s*<th\b[^>]*>(.*?)</th>\s*<td\b[^>]*>(.*?)</td>").ok()
+    });
+    if let Some(re) = ROW_RE.as_ref() {
+        for cap in re.captures_iter(html).take(64) {
+            let key = strip_tags(cap.get(1).map(|m| m.as_str()).unwrap_or(""))
+                .trim_end_matches(':')
+                .trim()
+                .to_string();
+            let value = strip_tags(cap.get(2).map(|m| m.as_str()).unwrap_or(""));
+            if key.is_empty() || value.is_empty() || key.len() > 80 {
+                continue;
+            }
+            fields.insert(key, serde_json::Value::String(value));
+        }
+    }
+    static DL_RE: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?is)<dt\b[^>]*>(.*?)</dt>\s*<dd\b[^>]*>(.*?)</dd>").ok()
+    });
+    if let Some(re) = DL_RE.as_ref() {
+        for cap in re.captures_iter(html).take(64) {
+            let key = strip_tags(cap.get(1).map(|m| m.as_str()).unwrap_or(""))
+                .trim_end_matches(':')
+                .trim()
+                .to_string();
+            let value = strip_tags(cap.get(2).map(|m| m.as_str()).unwrap_or(""));
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            fields
+                .entry(key)
+                .or_insert(serde_json::Value::String(value));
+        }
+    }
+    fields
+}
+
+fn extract_html_table_items(html: &str) -> Vec<serde_json::Value> {
+    static TABLE_RE: std::sync::LazyLock<Option<Regex>> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?is)<table\b[^>]*>(.*?)</table>").ok());
+    static ROW_RE: std::sync::LazyLock<Option<Regex>> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr>").ok());
+    static CELL_RE: std::sync::LazyLock<Option<Regex>> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?is)<t[hd]\b[^>]*>(.*?)</t[hd]>").ok());
+    let Some(table_re) = TABLE_RE.as_ref() else {
+        return Vec::new();
+    };
+    let Some(row_re) = ROW_RE.as_ref() else {
+        return Vec::new();
+    };
+    let Some(cell_re) = CELL_RE.as_ref() else {
+        return Vec::new();
+    };
+    let mut best = Vec::new();
+    for table in table_re.captures_iter(html).take(8) {
+        let body = table.get(1).map(|m| m.as_str()).unwrap_or("");
+        let mut rows = row_re.captures_iter(body);
+        let Some(header_row) = rows.next() else {
+            continue;
+        };
+        let headers: Vec<String> = cell_re
+            .captures_iter(header_row.get(1).map(|m| m.as_str()).unwrap_or(""))
+            .map(|c| strip_tags(c.get(1).map(|m| m.as_str()).unwrap_or("")))
+            .filter(|h| !h.is_empty())
+            .collect();
+        if headers.len() < 2 {
+            continue;
+        }
+        let mut items = Vec::new();
+        for row in rows.take(100) {
+            let cells: Vec<String> = cell_re
+                .captures_iter(row.get(1).map(|m| m.as_str()).unwrap_or(""))
+                .map(|c| strip_tags(c.get(1).map(|m| m.as_str()).unwrap_or("")))
+                .collect();
+            if cells.iter().all(String::is_empty) {
+                continue;
+            }
+            // Skip key/value detail tables already captured as `fields`.
+            if cells.len() == 2
+                && body.contains("<th")
+                && !body.to_ascii_lowercase().contains("<thead")
+            {
+                items.clear();
+                break;
+            }
+            let mut rec = serde_json::Map::new();
+            for (idx, header) in headers.iter().enumerate() {
+                if let Some(value) = cells.get(idx)
+                    && !value.is_empty()
+                {
+                    rec.insert(header.clone(), serde_json::Value::String(value.clone()));
+                }
+            }
+            if !rec.is_empty() {
+                items.push(serde_json::Value::Object(rec));
+            }
+        }
+        if items.len() > best.len() {
+            best = items;
+        }
+    }
+    best
+}
+
+fn extract_html_comments(html: &str) -> Vec<serde_json::Value> {
+    static COMMENT_RE: std::sync::LazyLock<Option<Regex>> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)<(?:h[1-6]|div|article|li)\b[^>]*(?:id|class)\s*=\s*["'][^"']*comment[^"']*["'][^>]*>(.*?)</(?:h[1-6]|div|article|li)>"#,
+        )
+        .ok()
+    });
+    let Some(re) = COMMENT_RE.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for cap in re.captures_iter(html).take(50) {
+        let text = strip_tags(cap.get(1).map(|m| m.as_str()).unwrap_or(""));
+        if text.len() < 3 {
+            continue;
+        }
+        out.push(serde_json::json!({ "text": text }));
+    }
+    out
 }
 
 fn normalize_ssr_payload(
@@ -564,5 +742,28 @@ mod tests {
         let extracted = extract_ssr_page_json(html).unwrap();
         assert_eq!(extracted.payload["items"][0]["project_name"], "Town");
         assert_eq!(extracted.payload["total"], 1);
+    }
+
+    #[test]
+    fn html_tables_definition_lists_and_comments_are_recovered() {
+        let html = r#"
+            <table id="pkginfo"><tr><th>Description:</th><td>Example package</td></tr></table>
+            <table class="results"><thead><tr><th>Name</th><th>Version</th></tr></thead>
+            <tr><td>demo</td><td>1.0</td></tr></table>
+            <h4 id="comment-1" class="comment-header">alice commented</h4>
+        "#;
+        let extracted = extract_ssr_page_json(html).unwrap();
+        assert_eq!(extracted.kind, "html_document");
+        assert_eq!(
+            extracted.payload["fields"]["Description"],
+            "Example package"
+        );
+        assert_eq!(extracted.payload["items"][0]["Name"], "demo");
+        assert!(
+            extracted.payload["comments"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("alice")
+        );
     }
 }
